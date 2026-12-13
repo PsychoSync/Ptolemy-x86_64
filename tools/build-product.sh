@@ -7,9 +7,11 @@ if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then python3 tools/check-product-engine.py "
 # and codesign never meets a stale file's extended attributes.
 rm -rf build/Ptolemy.app
 mkdir -p build/product/modules build/Ptolemy.app/Contents/MacOS build/Ptolemy.app/Contents/Resources
+ARCH=${PT_ARCH:-$(uname -m)}
+TARGET="${ARCH}-apple-macos15"
 # About Ptolemy and its puzzle: Objective-C shared with the engine and Ptolemy Tools (guest/agent/about.h).
-clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target arm64-apple-macos15 -c guest/agent/about.h -o build/product/about.o
-swiftc -swift-version 5 -target arm64-apple-macos15 -O -module-cache-path "$PWD/build/product/modules" \
+clang -x objective-c -fobjc-arc -O2 -Wall -Wextra -Werror -target "$TARGET" -c guest/agent/about.h -o build/product/about.o
+swiftc -swift-version 5 -target "$TARGET" -O -module-cache-path "$PWD/build/product/modules" \
     product/InstallCore.swift product/Launcher.swift product/PtolemyApp.swift product/SelfTest.swift product/Snapshot.swift \
     product/main.swift build/product/about.o \
     -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \

@@ -4,6 +4,7 @@
 from fractions import Fraction as Q
 import os
 from pathlib import Path
+import platform
 import random
 import struct
 import subprocess
@@ -113,7 +114,7 @@ run(
         'xcrun',
         'clang',
         '-arch',
-        'arm64',
+        os.environ.get('PT_ARCH', platform.machine()),
         '-std=gnu11',
         '-D_DARWIN_C_SOURCE',
         '-O2',

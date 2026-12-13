@@ -298,7 +298,11 @@ void optics_frontend_wake(PtRadeon *d) { /* any thread */
 /* Device lock (cp_thread only; without it every call below is a no-op). Holds are short: one CP packet or one access,
  * so a caller spins first (the CP thread lets go within microseconds) and blocks only behind a long one (a GPU wait). */
 static void relax(void) {
+#if defined(__aarch64__)
     __asm__ volatile("yield");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause");
+#endif
 }
 static int try_take(PtRadeon *d) { /* 0: held; otherwise the holder is in a long hold */
     for (unsigned i = 0; i < 4096; i++) {

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
-#if !defined(__APPLE__) || !defined(__arm64__) || !defined(__OBJC__) || !defined(__cplusplus)
-#error "Radeon2 is an Apple Silicon Metal backend, compiled as Objective-C++."
+// TODO(x86_64-phase2): verify full Intel/AMD discrete GPU Metal compatibility
+#if !defined(__APPLE__) || (!defined(__arm64__) && !defined(__x86_64__)) || !defined(__OBJC__) || !defined(__cplusplus)
+#error "Radeon2 is an Apple Silicon / macOS Metal backend, compiled as Objective-C++."
 #endif
 #import <Metal/Metal.h>
 #include <stdint.h>

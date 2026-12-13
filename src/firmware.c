@@ -40,17 +40,7 @@
 extern char **environ;
 
 #include "smp.h"
-CPU *pt_hv_init(int);
-CPU *pt_hv_add_cpu(void);
-void pt_hv_cpu_thread(int);
-void pt_hv_map(void *, uint32_t, uint64_t, int);
-void pt_hv_stats(void);
-void jit_prof_stall(uint64_t gap_ns);
-void jit_prof_session(void);
-void pt_hv_unmap(uint32_t, uint64_t);
-int pt_hv_protect(uint64_t, uint64_t, unsigned);
-uint64_t pt_hv_cntvct(void);
-void pt_hv_vtimer_shift(uint64_t ns);
+#include "exec_backend.h"
 static PtClock clock_model;
 /* The second G4 (PT_CPUS=2, machine()): its CPU structure, the event that ends its sleep, its decrementer (clock1; the
  * timebase is one, clock_model's). It stays in reset until the kernel pulses its line on KeyLargo (smp_gpio). CPU 0 keeps
@@ -330,7 +320,6 @@ static void voodoo_present(uint64_t now);
  * from its CD, tools/extract-3dfx-driver.py), which Open Firmware publishes. The Radeon stays on the host as the window's
  * presenter (pt_radeon_monitor) and leaves the bus. The board does not place the card: a region over the PCI window,
  * behind every other device's, hands each address to the card, which answers its own BARs (positive decode). */
-uint32_t pt_hv_mmio_ppc(uint32_t *lr); /* epicycle/hvf.c, development */
 static PtVsa100 vsa_chip[2];
 static FILE *vsa_rec_file; /* PT_VSA_TRACE (vsa_rec below) */
 static uint64_t vsa_rec_ns, vsa_rec_frames[2];
@@ -1027,7 +1016,6 @@ static uint32_t irq(CPU *c, uint32_t ack) {
         }
     }
     {
-        extern int jit_stats_on;
         static uint64_t snap_at, t0;
         if (jit_stats_on && now >= snap_at) {
             if (!t0)
@@ -2551,7 +2539,11 @@ static void load_rom(uint8_t *ram, const char *path) {
 static const char *usb_disk = NULL, *usb_save = NULL;
 static int overlay; /* --overlay, in-memory disk overlays */
 static const char *rom = 0, *disk = NULL, *nvram_path = NULL, *cd_path = NULL;
+#if PT_EXEC_HAS_HVF_JIT
 int interpreter = 0, audio = 0, product_boot = 0;
+#else
+int interpreter = 1, audio = 0, product_boot = 0;
+#endif
 unsigned ram_mb = 2048;
 const char *boot_device = NULL;
 unsigned seconds = 15;

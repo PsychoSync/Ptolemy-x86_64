@@ -40,6 +40,8 @@ static void smp_lock(void) {
             for (uint64_t began = smp_now(); t != atomic_load(&smp_serving) && smp_now() - began < smp_look;) {
 #if defined(__aarch64__)
                 __asm__ volatile("isb");
+#elif defined(__x86_64__)
+                __asm__ volatile("pause");
 #endif
             }
             pthread_mutex_lock(&smp_m);

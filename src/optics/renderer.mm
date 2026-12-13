@@ -627,8 +627,14 @@ static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const 
 }
 
 PtR2Limits pt_r2_default_limits(id<MTLDevice> device) {
+#if defined(__arm64__)
     if (!device || !device.hasUnifiedMemory)
         return {};
+#else
+    // TODO(x86_64-phase2): full discrete GPU storage-mode audit for non-unified x86_64 GPUs
+    if (!device)
+        return {};
+#endif
     uint64_t working = device.recommendedMaxWorkingSetSize;
     if (!working)
         working = NSProcessInfo.processInfo.physicalMemory / 2;
@@ -840,11 +846,20 @@ struct R2Slice {
                          error:(NSError **)error {
     if (!(self = [super init]))
         return nil;
+#if defined(__arm64__)
     if (!device || !device.hasUnifiedMemory || !limits.maxBatches || limits.maxBatches > 16 || !limits.maxJobs ||
         limits.maxJobs > 65536 || !limits.batchBytes || limits.residentBytes < limits.batchBytes) {
         fail(error, @"Invalid Apple Silicon device or explicit resource limits");
         return nil;
     }
+#else
+    // TODO(x86_64-phase2): full discrete GPU storage-mode audit for non-unified x86_64 GPUs
+    if (!device || !limits.maxBatches || limits.maxBatches > 16 || !limits.maxJobs || limits.maxJobs > 65536 ||
+        !limits.batchBytes || limits.residentBytes < limits.batchBytes) {
+        fail(error, @"Invalid Metal device or explicit resource limits");
+        return nil;
+    }
+#endif
     const char *reasons = getenv("OPTICS_PASS_REASONS");
     _passReasons = reasons && atoi(reasons) != 0;
     _owner = pthread_self();
@@ -1811,7 +1826,12 @@ void store_start(id<MTLDevice> device) {
                                                                                 height:h
                                                                              mipmapped:n > 1];
     d.mipmapLevelCount = n;
+#if defined(__arm64__)
     d.storageMode = MTLStorageModeShared;
+#else
+    // TODO(x86_64-phase2): full discrete GPU storage-mode audit for non-unified x86_64 GPUs
+    d.storageMode = _device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+#endif
     d.usage = MTLTextureUsageShaderRead;
     d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     id<MTLTexture> tex = [_device newTextureWithDescriptor:d];

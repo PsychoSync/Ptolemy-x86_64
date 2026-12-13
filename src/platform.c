@@ -431,6 +431,8 @@ int pt_event_wait(PtEvent *e, uint64_t observed, uint64_t ns) {
             return 1;
 #if defined(__aarch64__)
         __asm__ volatile("isb"); /* a pause between two looks */
+#elif defined(__x86_64__)
+        __asm__ volatile("pause");
 #endif
     }
     clock_gettime(CLOCK_MONOTONIC, &ts);

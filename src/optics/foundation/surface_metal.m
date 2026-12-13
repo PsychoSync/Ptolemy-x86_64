@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#if !defined(__APPLE__) || !defined(__arm64__)
-#error "Apple Silicon macOS only"
+// TODO(x86_64-phase2): verify MSAA and sample positions on Intel/AMD GPUs
+#if !defined(__APPLE__) || (!defined(__arm64__) && !defined(__x86_64__))
+#error "Apple macOS only"
 #endif
 #import "surface_metal.h"
 #include "resolve.h"
