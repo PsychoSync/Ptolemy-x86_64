@@ -1,0 +1,836 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Differential & coherency test suite for the x86_64 userspace JIT vs epicycle/interp.c. */
+#include "exec_backend.h"
+#include "ppc.h"
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    RAM_BYTES = 512 * 1024,
+    CODE_BASE = 0x10000u,
+    DATA_BASE = 0x20000u,
+    VRAM_BASE = 0x40000u,
+    HTAB_BASE = 0x60000u,
+    MAX_STEPS = 200000
+};
+
+int sys_call(CPU *c) {
+    if (c->gpr[0] == 0xDEAD0001u) {
+        c->halted = 1;
+        return 0;
+    }
+    ppc_exception(c, 0xC00, c->pc, 0);
+    return 0;
+}
+
+static inline uint32_t insn_d(uint32_t op, uint32_t d, uint32_t a, int32_t imm) {
+    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((uint32_t)imm & 0xFFFFu);
+}
+
+static inline uint32_t insn_x(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t xo, int rc) {
+    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((xo & 0x3FFu) << 1) |
+           (uint32_t)(rc & 1);
+}
+
+static inline uint32_t insn_xo(uint32_t d, uint32_t a, uint32_t b, int oe, uint32_t xo, int rc) {
+    return (31u << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((uint32_t)(oe & 1) << 10) |
+           ((xo & 0x1FFu) << 1) | (uint32_t)(rc & 1);
+}
+
+static inline uint32_t insn_rlw(uint32_t op, uint32_t s, uint32_t a, uint32_t sh, uint32_t mb, uint32_t me, int rc) {
+    return (op << 26) | ((s & 31) << 21) | ((a & 31) << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) |
+           ((me & 31) << 1) | (uint32_t)(rc & 1);
+}
+
+static inline uint32_t insn_a(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t xo, int rc) {
+    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((c & 31) << 6) |
+           ((xo & 31u) << 1) | (uint32_t)(rc & 1);
+}
+
+static inline uint32_t insn_b(int32_t li_bytes, int aa, int lk) {
+    return (18u << 26) | ((uint32_t)li_bytes & 0x03FFFFFCu) | ((uint32_t)(aa & 1) << 1) | (uint32_t)(lk & 1);
+}
+
+static inline uint32_t insn_bc(uint32_t bo, uint32_t bi, int32_t bd_bytes, int aa, int lk) {
+    return (16u << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | ((uint32_t)bd_bytes & 0xFFFCu) |
+           ((uint32_t)(aa & 1) << 1) | (uint32_t)(lk & 1);
+}
+
+static inline uint32_t insn_xl(uint32_t bo, uint32_t bi, uint32_t xo, int lk) {
+    return (19u << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | ((xo & 0x3FFu) << 1) | (uint32_t)(lk & 1);
+}
+
+static uint32_t insn_mfspr(uint32_t d, uint32_t spr) {
+    uint32_t s = ((spr & 31u) << 5) | ((spr >> 5) & 31u);
+    return (31u << 26) | ((d & 31) << 21) | (s << 11) | (339u << 1);
+}
+
+static uint32_t insn_mtspr(uint32_t spr, uint32_t s) {
+    uint32_t f = ((spr & 31u) << 5) | ((spr >> 5) & 31u);
+    return (31u << 26) | ((s & 31) << 21) | (f << 11) | (467u << 1);
+}
+
+static uint32_t insn_halt_seq[3];
+
+static void __attribute__((constructor)) init_halt_seq(void) {
+    insn_halt_seq[0] = insn_d(15, 0, 0, (int32_t)(int16_t)0xDEADu); /* lis r0, 0xDEAD */
+    insn_halt_seq[1] = insn_d(24, 0, 0, 0x0001);                     /* ori r0, r0, 1 */
+    insn_halt_seq[2] = 17u << 26 | 2u;                               /* sc */
+}
+
+static void write_insns(uint8_t *ram, uint32_t addr, const uint32_t *insns, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        wbe32(ram + addr + 4 * i, insns[i]);
+}
+
+static void write_insns_halt(uint8_t *ram, uint32_t addr, const uint32_t *insns, size_t n) {
+    write_insns(ram, addr, insns, n);
+    write_insns(ram, addr + (uint32_t)(4 * n), insn_halt_seq, 3);
+}
+
+static void install_vec_stubs(uint8_t *ram) {
+    static const uint32_t vecs[] = {0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xC00, 0xD00};
+    for (size_t i = 0; i < sizeof vecs / sizeof vecs[0]; i++)
+        write_insns(ram, vecs[i], insn_halt_seq, 3);
+}
+
+static uint8_t *alloc_ram(void) {
+    void *p = NULL;
+    assert(posix_memalign(&p, 4096, RAM_BYTES) == 0 && p != NULL);
+    memset(p, 0, RAM_BYTES);
+    return (uint8_t *)p;
+}
+
+static void init_cpu_common(CPU *c, uint8_t *ram, void (*setup)(CPU *, uint8_t *)) {
+    memset(c, 0, sizeof *c);
+    memset(ram, 0, RAM_BYTES);
+    c->mem = ram;
+    c->preg[0] = (PRegion){0, RAM_BYTES, ram, 0};
+    c->npreg = 1;
+    c->sys = 1;
+    c->spr[287] = 0x80030102u; /* 7447A */
+    c->msr = MSR_FP | MSR_VEC;
+    c->pc = CODE_BASE;
+    install_vec_stubs(ram);
+    if (setup)
+        setup(c, ram);
+}
+
+static uint64_t f64_bits(double d) {
+    uint64_t b;
+    memcpy(&b, &d, 8);
+    return b;
+}
+
+static void assert_cpu_equal(const char *name, const CPU *ref, const CPU *dut, const uint8_t *ref_ram,
+                             const uint8_t *dut_ram) {
+    if (ref->halted != dut->halted) {
+        fprintf(stderr, "FAIL [%s]: halted ref=%d dut=%d\n", name, ref->halted, dut->halted);
+        abort();
+    }
+    if (ref->pc != dut->pc || ref->icount != dut->icount || ref->msr != dut->msr || ref->lr != dut->lr ||
+        ref->ctr != dut->ctr || ref->so != dut->so || ref->ca != dut->ca || ref->ov != dut->ov ||
+        xer_get(ref) != xer_get(dut) || cr_get(ref) != cr_get(dut) ||
+        ref->spr[SPR_SRR0] != dut->spr[SPR_SRR0] || ref->spr[SPR_SRR1] != dut->spr[SPR_SRR1] ||
+        ref->spr[SPR_DAR] != dut->spr[SPR_DAR] || ref->spr[SPR_DSISR] != dut->spr[SPR_DSISR] ||
+        ref->fpscr != dut->fpscr) {
+        fprintf(stderr,
+                "FAIL [%s]: scalar state mismatch:\n"
+                "  pc      ref=%08x dut=%08x\n"
+                "  icount  ref=%llu dut=%llu\n"
+                "  msr     ref=%08x dut=%08x\n"
+                "  cr      ref=%08x dut=%08x\n"
+                "  lr      ref=%08x dut=%08x  ctr ref=%08x dut=%08x\n"
+                "  xer     ref=%08x dut=%08x (so=%u/%u ca=%u/%u ov=%u/%u)\n"
+                "  srr0    ref=%08x dut=%08x  srr1 ref=%08x dut=%08x\n"
+                "  dar     ref=%08x dut=%08x  dsisr ref=%08x dut=%08x\n"
+                "  fpscr   ref=%08x dut=%08x\n",
+                name, ref->pc, dut->pc, (unsigned long long)ref->icount, (unsigned long long)dut->icount, ref->msr,
+                dut->msr, cr_get(ref), cr_get(dut), ref->lr, dut->lr, ref->ctr, dut->ctr, xer_get(ref),
+                xer_get(dut), ref->so, dut->so, ref->ca, dut->ca, ref->ov, dut->ov, ref->spr[SPR_SRR0],
+                dut->spr[SPR_SRR0], ref->spr[SPR_SRR1], dut->spr[SPR_SRR1], ref->spr[SPR_DAR], dut->spr[SPR_DAR],
+                ref->spr[SPR_DSISR], dut->spr[SPR_DSISR], ref->fpscr, dut->fpscr);
+        abort();
+    }
+    for (int i = 0; i < 32; i++) {
+        if (ref->gpr[i] != dut->gpr[i]) {
+            fprintf(stderr, "FAIL [%s]: r%d ref=%08x dut=%08x (pc=%08x)\n", name, i, ref->gpr[i], dut->gpr[i],
+                    ref->pc);
+            abort();
+        }
+    }
+    for (int i = 0; i < 32; i++) {
+        uint64_t rb = f64_bits(ref->fpr[i]), db = f64_bits(dut->fpr[i]);
+        if (rb != db) {
+            fprintf(stderr, "FAIL [%s]: f%d ref=%016llx dut=%016llx\n", name, i, (unsigned long long)rb,
+                    (unsigned long long)db);
+            abort();
+        }
+    }
+    if (memcmp(ref_ram, dut_ram, RAM_BYTES) != 0) {
+        for (size_t off = 0; off < RAM_BYTES; off += 4) {
+            if (memcmp(ref_ram + off, dut_ram + off, 4) != 0) {
+                fprintf(stderr, "FAIL [%s]: RAM mismatch at %06zx ref=%08x dut=%08x\n", name, off,
+                        be32(ref_ram + off), be32(dut_ram + off));
+                abort();
+            }
+        }
+    }
+}
+
+static void run_diff(const char *name, const uint32_t *insns, size_t ninsns, void (*setup)(CPU *, uint8_t *),
+                     int flush_first) {
+    static CPU *ref, *dut;
+    static uint8_t *ref_ram, *dut_ram;
+    if (!ref) {
+        ref = calloc(1, sizeof *ref);
+        dut = calloc(1, sizeof *dut);
+        ref_ram = alloc_ram();
+        dut_ram = alloc_ram();
+    }
+    if (flush_first)
+        pt_x64_jit_flush();
+
+    init_cpu_common(ref, ref_ram, setup);
+    memcpy(dut, ref, sizeof *dut);
+    memcpy(dut_ram, ref_ram, RAM_BYTES);
+    dut->mem = dut_ram;
+    dut->preg[0] = (PRegion){0, RAM_BYTES, dut_ram, 0};
+    if (insns && ninsns) {
+        write_insns_halt(ref_ram, CODE_BASE, insns, ninsns);
+        write_insns_halt(dut_ram, CODE_BASE, insns, ninsns);
+    }
+
+    int steps = 0;
+    while (!ref->halted && steps++ < MAX_STEPS)
+        interp_step(ref);
+    ppc_fp_settle(ref);
+    if (!ref->halted) {
+        fprintf(stderr, "FAIL [%s]: interpreter did not halt within %d steps (pc=%08x)\n", name, MAX_STEPS, ref->pc);
+        abort();
+    }
+
+    jit_run(dut);
+    assert_cpu_equal(name, ref, dut, ref_ram, dut_ram);
+}
+
+/* --- Seed helpers --- */
+static void seed_int_regs(CPU *c, uint8_t *ram) {
+    (void)ram;
+    c->gpr[1] = DATA_BASE + 0x1000u;
+    c->gpr[2] = 0x80000000u;
+    c->gpr[3] = 0x7FFFFFFFu;
+    c->gpr[4] = 0xFFFFFFFFu;
+    c->gpr[5] = 0x12345678u;
+    c->gpr[6] = 0x87654321u;
+    c->gpr[7] = 0u;
+    c->gpr[8] = 1u;
+    c->gpr[9] = 31u;
+    c->gpr[10] = 32u;
+    c->gpr[11] = 63u;
+    c->gpr[12] = 0x80000001u;
+    c->gpr[13] = DATA_BASE + 0x100u;
+    c->gpr[14] = 0xFEDCBA98u;
+    c->gpr[15] = 17u;
+}
+
+static void test_integer_alu(void) {
+    const uint32_t prog[] = {
+            insn_d(14, 16, 0, -1),          /* li r16, -1 */
+            insn_d(15, 17, 16, 0x1234),     /* addis r17, r16, 0x1234 */
+            insn_d(12, 18, 3, 1),           /* addic r18, r3, 1 (CA=0) */
+            insn_d(13, 19, 4, 1),           /* addic. r19, r4, 1 (CA=1, cr0) */
+            insn_d(8, 20, 5, -1),           /* subfic r20, r5, -1 */
+            insn_xo(21, 3, 8, 1, 266, 1),   /* addo. r21, r3, r8 (SO=0 -> SO=1!) */
+            insn_xo(22, 5, 6, 0, 266, 1),   /* add. r22, r5, r6 (keeps sticky SO=1) */
+            insn_xo(23, 2, 4, 1, 40, 1),    /* subfo. r23, r2, r4 */
+            insn_xo(24, 5, 6, 0, 10, 1),    /* addc. r24, r5, r6 */
+            insn_xo(25, 5, 6, 0, 138, 1),   /* adde. r25, r5, r6 */
+            insn_xo(26, 2, 0, 1, 104, 1),   /* nego. r26, r2 (INT32_MIN neg -> OV=1) */
+            insn_xo(27, 4, 0, 0, 234, 1),   /* addme. r27, r4 */
+            insn_xo(28, 7, 0, 0, 202, 1),   /* addze. r28, r7 */
+            insn_xo(29, 5, 6, 0, 8, 1),     /* subfc. r29, r5, r6 */
+            insn_xo(30, 5, 6, 0, 136, 1),   /* subfe. r30, r5, r6 */
+            insn_xo(31, 4, 0, 0, 232, 1),   /* subfme. r31, r4 */
+            insn_xo(16, 7, 0, 0, 200, 1),   /* subfze. r16, r7 */
+            insn_d(7, 17, 14, -777),        /* mulli r17, r14, -777 */
+            insn_xo(18, 14, 5, 1, 235, 1),  /* mullwo. r18, r14, r5 */
+            insn_xo(19, 14, 5, 0, 75, 1),   /* mulhw. r19, r14, r5 */
+            insn_xo(20, 14, 5, 0, 11, 1),   /* mulhwu. r20, r14, r5 */
+            insn_xo(21, 2, 4, 1, 491, 1),   /* divwo. INT32_MIN / -1 */
+            insn_xo(22, 5, 7, 1, 491, 1),   /* divwo. x / 0 */
+            insn_xo(23, 4, 15, 0, 459, 1),  /* divwu. 0xFFFFFFFF / 17 */
+            insn_xo(24, 5, 7, 1, 459, 1),   /* divwu. x / 0 */
+    };
+    run_diff("int_alu_so_mul_div", prog, sizeof prog / sizeof prog[0], seed_int_regs, 1);
+
+    const uint32_t logic_shift[] = {
+            insn_d(28, 16, 14, 0x5A5A),     /* andi. */
+            insn_d(29, 17, 14, 0xA5A5),     /* andis. */
+            insn_d(24, 18, 7, 0x1234),      /* ori */
+            insn_d(25, 19, 18, 0xABCD),     /* oris */
+            insn_d(26, 20, 19, 0x5555),     /* xori */
+            insn_d(27, 21, 20, 0xFFFF),     /* xoris */
+            insn_x(31, 5, 22, 6, 28, 1),    /* and. */
+            insn_x(31, 5, 23, 6, 60, 1),    /* andc. */
+            insn_x(31, 5, 24, 6, 444, 1),   /* or. */
+            insn_x(31, 5, 25, 6, 412, 1),   /* orc. */
+            insn_x(31, 5, 26, 6, 316, 1),   /* xor. */
+            insn_x(31, 5, 27, 6, 476, 1),   /* nand. */
+            insn_x(31, 5, 28, 6, 124, 1),   /* nor. */
+            insn_x(31, 5, 29, 6, 284, 1),   /* eqv. */
+            insn_x(31, 5, 30, 0, 954, 1),   /* extsb. */
+            insn_x(31, 6, 31, 0, 922, 1),   /* extsh. */
+            insn_x(31, 7, 16, 0, 26, 1),    /* cntlzw. (0) */
+            insn_x(31, 2, 17, 0, 26, 1),    /* cntlzw. (0x80000000) */
+            insn_x(31, 5, 18, 9, 24, 1),    /* slw. (31) */
+            insn_x(31, 5, 19, 10, 24, 1),   /* slw. (32 -> 0) */
+            insn_x(31, 6, 20, 9, 536, 1),   /* srw. (31) */
+            insn_x(31, 6, 21, 10, 536, 1),  /* srw. (32 -> 0) */
+            insn_x(31, 2, 22, 10, 792, 1),  /* sraw. (>= 32, neg) */
+            insn_x(31, 6, 23, 15, 792, 1),  /* sraw. (17, neg) */
+            insn_x(31, 5, 24, 15, 792, 1),  /* sraw. (17, pos) */
+            insn_x(31, 6, 25, 0, 824, 1),   /* srawi. sh=0 (clears CA!) */
+            insn_x(31, 6, 26, 17, 824, 1),  /* srawi. sh=17 (sets CA) */
+            insn_rlw(21, 14, 27, 13, 25, 6, 1),  /* rlwinm. wrap mask mb>me */
+            insn_rlw(21, 5, 28, 0, 8, 8, 1),     /* rlwinm. mb==me */
+            insn_rlw(20, 5, 27, 7, 20, 10, 1),   /* rlwimi. wrap mask */
+            insn_rlw(23, 14, 29, 15, 28, 4, 1),  /* rlwnm. reg sh=17 */
+    };
+    run_diff("logic_shift_rotate", logic_shift, sizeof logic_shift / sizeof logic_shift[0], seed_int_regs, 1);
+}
+
+static void test_cr_spr_branch(void) {
+    const uint32_t prog[] = {
+            insn_d(11, 0, 2, -1),               /* cmpwi cr0, r2, -1 */
+            insn_d(10, 4, 2, 1),                /* cmplwi cr1, r2, 1 */
+            insn_x(31, 8, 5, 6, 0, 0),          /* cmp cr2, r5, r6 */
+            insn_x(31, 12, 5, 6, 32, 0),        /* cmpl cr3, r5, r6 */
+            insn_xl(2, 9, 257, 0),              /* crand 2, 9, 1 */
+            insn_xl(3, 8, 193, 0),              /* crxor 3, 8, 8 (clear) */
+            insn_xl(4, 12, 289, 0),             /* creqv 4, 12, 12 (set) */
+            insn_xl(5, 9, 129, 0),              /* crandc */
+            insn_xl(6, 9, 225, 0),              /* crnand */
+            insn_xl(7, 9, 33, 0),               /* crnor */
+            insn_xl(8, 9, 449, 0),              /* cror */
+            insn_xl(9, 10, 417, 0),             /* crorc */
+            (19u << 26) | (28u << 21) | (8u << 16) | 0u, /* mcrf cr7, cr2 */
+            insn_x(31, 16, 0, 0, 19, 0),        /* mfcr r16 */
+            (31u << 26) | (5u << 21) | (0x5Au << 12) | (144u << 1), /* mtcrf 0x5A, r5 */
+            insn_x(31, 17, 0, 0, 19, 0),        /* mfcr r17 */
+            insn_mtspr(8, 5),                   /* mtlr r5 */
+            insn_mfspr(18, 8),                  /* mflr r18 */
+            insn_d(14, 19, 0, 10),              /* li r19, 10 */
+            insn_mtspr(9, 19),                  /* mtctr r19 */
+            /* Small loop: sum r20 += CTR while bdnz */
+            insn_d(14, 20, 0, 0),               /* li r20, 0 */
+            /* +21 loop: */
+            insn_mfspr(21, 9),                  /* mfctr r21 */
+            insn_xo(20, 20, 21, 0, 266, 0),     /* add r20, r20, r21 */
+            insn_bc(16, 0, -8, 0, 0),           /* bdnz -8 */
+            /* cmpi+bc fusion (taken and not taken, LK=1) */
+            insn_d(11, 0, 20, 55),              /* cmpwi cr0, r20, 55 */
+            insn_bc(12, 2, 12, 0, 1),           /* beq+l +12 -> skips two addis */
+            insn_d(14, 20, 20, 999),            /* skipped */
+            insn_d(14, 20, 20, 777),            /* skipped */
+            insn_mfspr(22, 8),                  /* mflr r22 */
+            /* bclrl & bcctrl indirect L1 tests */
+            insn_d(15, 23, 0, (CODE_BASE + 34 * 4) >> 16),
+            insn_d(24, 23, 23, (CODE_BASE + 34 * 4) & 0xFFFF),
+            insn_mtspr(9, 23),                  /* mtctr r23 */
+            insn_xl(20, 0, 528, 1),             /* bctrl -> subtarget (+34) */
+            insn_b(12, 0, 0),                   /* b +12 (skip subtarget to +36) */
+            /* +34 subtarget: */
+            insn_d(14, 24, 0, 42),              /* li r24, 42 */
+            insn_xl(20, 0, 16, 0),              /* blr */
+            /* +36: */
+            insn_d(14, 25, 24, 1),              /* addi r25, r24, 1 */
+    };
+    (void)0;
+    run_diff("cr_spr_branch_chain", prog, sizeof prog / sizeof prog[0], seed_int_regs, 1);
+}
+
+static void setup_mem_mmu(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    for (uint32_t i = 0; i < 128; i++)
+        ram[DATA_BASE + i] = (uint8_t)(0xA0u + i);
+    /* Page-crossing bytes at 0x20FFE..0x21006 */
+    for (uint32_t i = 0; i < 16; i++)
+        ram[DATA_BASE + 0xFFCu + i] = (uint8_t)(0x10u + i);
+
+    /* Configure DBAT0 for VA 0x80000000..0x8007FFFF -> PA 0x00000000..0x0007FFFF (PP=2 RW) */
+    c->spr[536] = 0x8000000Cu | 3u; /* BEPI=0x80000000, BL=3 (512KB), Vs=1, Vp=1 */
+    c->spr[537] = 0x00000002u;      /* BRPN=0, PP=2 (R/W) */
+
+    /* Configure HTAB at HTAB_BASE (64 KiB, HTABMASK=0 -> SDR1 = HTAB_BASE) */
+    c->spr[SPR_SDR1] = HTAB_BASE;
+    c->sr[1] = 0x000ABC00u; /* VSID = 0xABC for EA 0x10000000..0x1FFFFFFF */
+    c->sr[2] = 0x000DEF00u; /* VSID = 0xDEF for EA 0x20000000..0x2FFFFFFF (mtsr test) */
+    /* Map VA 0x10022000 -> PA 0x00022000 (RW) & VA 0x10023000 -> PA 0x00023000 (RO, PP=3) */
+    uint32_t vsid = 0x000ABC00u & 0xFFFFFFu;
+    for (int p = 0; p < 2; p++) {
+        uint32_t ea = 0x10022000u + (uint32_t)p * 0x1000u;
+        uint32_t api = (ea >> 22) & 0x3Fu;
+        uint32_t hash = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+        uint32_t pte_addr = HTAB_BASE + hash * 64u;
+        uint32_t w0 = 0x80000000u | (vsid << 7) | api;
+        uint32_t w1 = (DATA_BASE + 0x2000u + (uint32_t)p * 0x1000u) | (p == 0 ? 2u : 3u); /* PP=2 RW, PP=3 RO */
+        wbe32(ram + pte_addr, w0);
+        wbe32(ram + pte_addr + 4, w1);
+    }
+    /* Map VSID 0xDEF for EA 0x10022000 (after mtsr 1, rX changes SR1 -> 0xDEF) -> PA 0x00023000 */
+    {
+        uint32_t vsid2 = 0x000DEF00u;
+        uint32_t ea = 0x10022000u;
+        uint32_t api = (ea >> 22) & 0x3Fu;
+        uint32_t hash = (vsid2 ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+        uint32_t pte_addr = HTAB_BASE + hash * 64u;
+        wbe32(ram + pte_addr, 0x80000000u | (vsid2 << 7) | api);
+        wbe32(ram + pte_addr + 4, (DATA_BASE + 0x3000u) | 2u);
+    }
+    wbe32(ram + DATA_BASE + 0x2000u, 0xCAFEBABEu);
+    wbe32(ram + DATA_BASE + 0x3000u, 0x11223344u);
+    /* Map CODE_BASE in IBAT0 for IR=1 execution (VA 0x00000000..0x0007FFFF -> PA 0x00000000) */
+    c->spr[528] = 0x0000000Cu | 3u;
+    c->spr[529] = 0x00000002u;
+    c->bgen++;
+    c->srgen++;
+}
+
+static void test_mem_and_mmu(void) {
+    /* Real mode load/store + indexed + update + byte-reversed + cross-page */
+    const uint32_t real_ls[] = {
+            insn_d(15, 3, 0, DATA_BASE >> 16),
+            insn_d(34, 16, 3, 5),            /* lbz r16, 5(r3) */
+            insn_d(40, 17, 3, 6),            /* lhz r17, 6(r3) */
+            insn_d(42, 18, 3, 6),            /* lha r18, 6(r3) */
+            insn_d(32, 19, 3, 8),            /* lwz r19, 8(r3) */
+            insn_d(33, 20, 3, 12),           /* lwzu r20, 12(r3) */
+            insn_d(14, 4, 0, 16),
+            insn_x(31, 21, 3, 4, 534, 0),    /* lwbrx */
+            insn_x(31, 22, 3, 4, 790, 0),    /* lhbrx */
+            insn_x(31, 21, 3, 4, 662, 0),    /* stwbrx r21, r3, r4 */
+            insn_x(31, 22, 3, 4, 918, 0),    /* sthbrx r22, r3, r4 */
+            insn_d(38, 16, 3, 32),           /* stb */
+            insn_d(44, 17, 3, 34),           /* sth */
+            insn_d(37, 19, 3, 36),           /* stwu */
+            /* Unaligned cross-page lwz/stw at DATA_BASE + 0xFFF */
+            insn_d(15, 5, 0, (DATA_BASE + 0xFFFu) >> 16),
+            insn_d(24, 5, 5, (DATA_BASE + 0xFFFu) & 0xFFFFu),
+            insn_d(32, 23, 5, 0),            /* lwz cross-page */
+            insn_d(36, 23, 5, 4),            /* stw */
+    };
+    run_diff("mem_real_all", real_ls, sizeof real_ls / sizeof real_ls[0], setup_mem_mmu, 1);
+
+    /* Virtual mode DR=1/IR=1: BAT, HTAB R/C bit update, and RO DSI preserving rA on stwu */
+    const uint32_t mmu_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),     /* mfmsr r16 */
+            insn_d(24, 16, 16, MSR_IR | MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),    /* mtmsr r16 */
+            insn_xl(0, 0, 150, 0),           /* isync */
+            /* DBAT load/store */
+            insn_d(15, 3, 0, (int32_t)(int16_t)0x8002u),
+            insn_d(32, 17, 3, 0),            /* lwz r17, 0(r3) */
+            insn_d(36, 17, 3, 0x40),         /* stw r17, 0x40(r3) */
+            /* HTAB RW PTE load & store (sets R & C bits in HTAB!) */
+            insn_d(15, 4, 0, 0x1002),
+            insn_d(24, 4, 4, 0x2000),
+            insn_d(32, 18, 4, 0),            /* lwz -> sets R */
+            insn_d(37, 18, 4, 16),           /* stwu -> sets C and updates r4 */
+            /* HTAB RO PTE load succeeds, then stwu faults DSI at 0x300 leaving r5 unchanged! */
+            insn_d(15, 5, 0, 0x1002),
+            insn_d(24, 5, 5, 0x3000),
+            insn_d(32, 19, 5, 0),
+            insn_d(37, 19, 5, 8),            /* stwu -> DSI! r5 MUST stay 0x10023000! */
+    };
+    run_diff("mmu_bat_htab_dsi", mmu_prog, sizeof mmu_prog / sizeof mmu_prog[0], setup_mem_mmu, 1);
+}
+
+static int g_guard_hits;
+static int test_env_guard(CPU *c, uint32_t pa, uint64_t va, int wr, uint64_t srr0, uint32_t exec) {
+    (void)c;
+    (void)pa;
+    (void)va;
+    (void)wr;
+    (void)srr0;
+    (void)exec;
+    g_guard_hits++;
+    return 0; /* emulate guard allowing access without disabling protection */
+}
+
+static void setup_vram_guard(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    for (int i = 0; i < 64; i++)
+        wbe32(ram + VRAM_BASE + 4 * i, (uint32_t)(0x5000u + i));
+    c->env_guard = test_env_guard;
+}
+
+static void test_protected_vram_coherency(void) {
+    CPU *ref = calloc(1, sizeof *ref), *dut = calloc(1, sizeof *dut);
+    uint8_t *ref_ram = alloc_ram(), *dut_ram = alloc_ram();
+
+    pt_x64_jit_flush();
+    pt_hv_unmap(0, 0x100000u);
+    pt_hv_map(dut_ram + VRAM_BASE, VRAM_BASE, 0x4000u, 0);
+
+    const uint32_t prog[] = {
+            insn_d(15, 3, 0, VRAM_BASE >> 16),          /* lis r3, 0x4 -> 0x40000 (unguarded) */
+            insn_d(15, 4, 0, (VRAM_BASE + 0x1000u) >> 16),
+            insn_d(24, 4, 4, 0x1000u),                  /* r4 = 0x41000 (guarded!) */
+            insn_d(14, 5, 0, 8),                        /* li r5, 8 */
+            insn_mtspr(9, 5),                           /* mtctr r5 */
+            /* Loop (+5..+9): touch unguarded r3 and guarded r4 repeatedly */
+            insn_d(32, 16, 3, 0),
+            insn_d(36, 16, 3, 0x10),
+            insn_d(32, 17, 4, 0),
+            insn_d(36, 17, 4, 0x10),
+            insn_bc(16, 0, -16, 0, 0),                  /* bdnz -16 */
+    };
+
+    /* Phase A: both pages unprotected (0 guard hits) */
+    init_cpu_common(ref, ref_ram, setup_vram_guard);
+    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    g_guard_hits = 0;
+    while (!ref->halted)
+        interp_step(ref);
+    g_guard_hits = 0;
+    jit_run(dut);
+    assert(g_guard_hits == 0);
+    assert_cpu_equal("vram_unprotected_warm", ref, dut, ref_ram, dut_ram);
+
+    /* Phase B: protect 0x41000 with prot=0 -> every single load & store (16 total) MUST trap! */
+    pt_hv_protect(VRAM_BASE + 0x1000u, 0x1000u, 0);
+    init_cpu_common(ref, ref_ram, setup_vram_guard);
+    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    g_guard_hits = 0;
+    while (!ref->halted)
+        interp_step(ref);
+    g_guard_hits = 0;
+    jit_run(dut);
+    assert(g_guard_hits == 16);
+    assert_cpu_equal("vram_guarded_rw_traps", ref, dut, ref_ram, dut_ram);
+
+    /* Phase C: prot=1 (RO) -> 8 write traps, 0 read traps */
+    pt_hv_protect(VRAM_BASE + 0x1000u, 0x1000u, 1);
+    init_cpu_common(ref, ref_ram, setup_vram_guard);
+    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    g_guard_hits = 0;
+    while (!ref->halted)
+        interp_step(ref);
+    g_guard_hits = 0;
+    jit_run(dut);
+    assert(g_guard_hits == 8);
+    assert_cpu_equal("vram_guarded_wo_traps", ref, dut, ref_ram, dut_ram);
+
+    /* Phase D: unprotect (prot=3) -> 0 traps again */
+    pt_hv_protect(VRAM_BASE + 0x1000u, 0x1000u, 3);
+    init_cpu_common(ref, ref_ram, setup_vram_guard);
+    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
+    g_guard_hits = 0;
+    while (!ref->halted)
+        interp_step(ref);
+    g_guard_hits = 0;
+    jit_run(dut);
+    assert(g_guard_hits == 0);
+    assert_cpu_equal("vram_unprotected_restored", ref, dut, ref_ram, dut_ram);
+
+    pt_hv_unmap(VRAM_BASE, 0x4000u);
+    free(ref_ram);
+    free(dut_ram);
+    free(ref);
+    free(dut);
+}
+
+static void test_smc_icbi_tlbie(void) {
+    /* Self-modifying code on the SAME page via stw + dcbst + icbi + isync */
+    const uint32_t prog[] = {
+            insn_d(15, 3, 0, (CODE_BASE + 9 * 4) >> 16),
+            insn_d(24, 3, 3, (CODE_BASE + 9 * 4) & 0xFFFFu),
+            insn_d(15, 4, 0, 0x38A0u),        /* lis r4, 0x38A0 */
+            insn_d(24, 4, 4, 0x007Bu),        /* ori r4, r4, 0x007B -> li r5, 123 */
+            insn_d(36, 4, 3, 0),              /* stw r4, 0(r3) */
+            insn_x(31, 0, 0, 3, 54, 0),       /* dcbst r0, r3 */
+            insn_x(31, 0, 0, 3, 982, 0),      /* icbi r0, r3 */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_d(14, 5, 0, 1),              /* li r5, 1 */
+            insn_d(14, 5, 0, 222),            /* +9: overwritten with `li r5, 123` */
+    };
+    run_diff("smc_icbi_isync", prog, sizeof prog / sizeof prog[0], seed_int_regs, 1);
+}
+
+static void setup_tlbie(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint32_t vsid = 0x000ABC00u & 0xFFFFFFu;
+    uint32_t ea = 0x10022000u;
+    uint32_t hash = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    c->gpr[28] = 0x80000000u + HTAB_BASE + hash * 64u;
+    c->gpr[29] = (DATA_BASE + 0x3000u) | 2u; /* RW PA 0x23000 */
+}
+
+static void test_tlbie_diff(void) {
+    const uint32_t tlbie_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),      /* mfmsr r16 */
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),     /* mtmsr r16 (DR=1) */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_d(15, 4, 0, 0x1002),
+            insn_d(24, 4, 4, 0x2000),
+            insn_d(32, 18, 4, 0),             /* warm TLB read -> 0xCAFEBABE */
+            insn_d(36, 29, 28, 4),            /* update PTE PA to 0x23000 */
+            insn_x(31, 0, 0, 4, 306, 0),      /* tlbie r4 */
+            insn_x(31, 0, 0, 0, 598, 0),      /* sync */
+            insn_d(32, 19, 4, 0),             /* re-read VA -> 0x11223344 */
+    };
+    run_diff("mmu_tlbie_invalidate", tlbie_prog, sizeof tlbie_prog / sizeof tlbie_prog[0], setup_tlbie, 1);
+
+    /* mtsr test: switch SR1 from 0xABC (0x22000=0xCAFEBABE) to 0xDEF (0x23000=0x11223344) */
+    const uint32_t mtsr_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),      /* mfmsr r16 */
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),     /* mtmsr r16 (DR=1) */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_d(15, 4, 0, 0x1002),
+            insn_d(24, 4, 4, 0x2000),
+            insn_d(32, 18, 4, 0),             /* read under SR1=0xABC -> 0xCAFEBABE */
+            insn_d(15, 5, 0, 0x000D),
+            insn_d(24, 5, 5, 0xEF00),
+            (31u << 26) | (5u << 21) | (1u << 16) | (210u << 1), /* mtsr 1, r5 */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_d(32, 19, 4, 0),             /* read under SR1=0xDEF -> 0x11223344 */
+    };
+    run_diff("mmu_mtsr_invalidate", mtsr_prog, sizeof mtsr_prog / sizeof mtsr_prog[0], setup_mem_mmu, 1);
+}
+
+static void setup_fp(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    static const uint64_t fvals[] = {
+            0x0000000000000000ull, /* +0.0 */
+            0x8000000000000000ull, /* -0.0 */
+            0x3FF8000000000000ull, /* 1.5 */
+            0xC004000000000000ull, /* -2.5 */
+            0x3FE5555560000000ull, /* single-exact ~1.333333 */
+            0x4029000000000000ull, /* 12.5 */
+            0x7FF0000000000000ull, /* +Inf */
+            0xFFF0000000000000ull, /* -Inf */
+            0x7FF8000000001234ull, /* QNaN payload */
+            0x7FF0000000005678ull, /* SNaN payload */
+            0x41EFFFFFFFE00000ull, /* 2147483647.0 */
+            0xC1F0000000000000ull, /* -2147483648.0 */
+    };
+    for (size_t i = 0; i < sizeof fvals / sizeof fvals[0]; i++)
+        memcpy(&c->fpr[i], &fvals[i], 8);
+    /* Single precision patterns in RAM for lfs / stfs tests */
+    static const uint32_t svals[] = {
+            0x00000000u, /* +0.0f */
+            0x80000000u, /* -0.0f */
+            0x3F800000u, /* 1.0f */
+            0xC0200000u, /* -2.5f */
+            0x00000001u, /* min subnormal */
+            0x7F800000u, /* +Inf */
+            0x7F801234u, /* SNaN with payload */
+            0x7FC04321u, /* QNaN with payload */
+    };
+    for (size_t i = 0; i < sizeof svals / sizeof svals[0]; i++)
+        wbe32(ram + DATA_BASE + 4 * i, svals[i]);
+}
+
+static void test_scalar_fp(void) {
+    const uint32_t prog[] = {
+            insn_d(15, 3, 0, DATA_BASE >> 16),
+            /* lfs + lfsu + stfs + stfsu + lfd + stfd + stfiwx */
+            insn_d(48, 12, 3, 0),            /* lfs f12, 0(r3) */
+            insn_d(48, 13, 3, 4),            /* lfs f13, 4(r3) (-0.0f) */
+            insn_d(48, 14, 3, 16),           /* lfs f14, 16(r3) (subnormal) */
+            insn_d(49, 15, 3, 24),           /* lfsu f15, 24(r3) (SNaN) */
+            insn_d(50, 16, 3, 4),            /* lfd f16, 4(r3) */
+            insn_d(52, 14, 3, 0x40),         /* stfs f14, 0x40(r3) (denormal) */
+            insn_d(53, 9, 3, 0x48),          /* stfsu f9, 0x48(r3) (SNaN double) */
+            insn_d(54, 8, 3, 0x50),          /* stfd f8, 0x50(r3) */
+            insn_d(14, 4, 0, 0x60),
+            insn_x(31, 10, 3, 4, 983, 0),    /* stfiwx f10, r3, r4 */
+            /* fmr/fneg/fabs/fnabs/fsel */
+            insn_x(63, 17, 0, 8, 72, 0),     /* fmr f17, f8 */
+            insn_x(63, 18, 0, 9, 40, 0),     /* fneg f18, f9 */
+            insn_x(63, 19, 0, 3, 264, 0),    /* fabs f19, f3 */
+            insn_x(63, 20, 0, 2, 136, 0),    /* fnabs f20, f2 */
+            insn_a(63, 21, 1, 2, 3, 23, 0),  /* fsel f21, f1(-0.0), f2, f3 */
+            insn_a(63, 22, 8, 2, 3, 23, 0),  /* fsel f22, f8(NaN), f2, f3 */
+            /* Single + double arith & FMA */
+            insn_a(63, 23, 2, 0, 5, 21, 0),  /* fadd f23, f2, f5 */
+            insn_a(63, 24, 2, 0, 3, 20, 0),  /* fsub f24, f2, f3 */
+            insn_a(63, 25, 2, 3, 0, 25, 0),  /* fmul f25, f2, f3 */
+            insn_a(63, 26, 5, 0, 2, 18, 0),  /* fdiv f26, f5, f2 */
+            insn_a(59, 27, 4, 0, 2, 21, 0),  /* fadds */
+            insn_a(59, 28, 4, 0, 3, 20, 0),  /* fsubs */
+            insn_a(59, 29, 4, 2, 0, 25, 0),  /* fmuls */
+            insn_a(59, 30, 5, 0, 4, 18, 0),  /* fdivs */
+            insn_a(63, 31, 2, 3, 5, 29, 0),  /* fmadd f31, f2, f5, f3 */
+            insn_a(59, 12, 4, 3, 5, 28, 0),  /* fmsubs */
+            insn_a(63, 13, 2, 3, 5, 31, 0),  /* fnmadd */
+            insn_a(63, 14, 2, 3, 5, 30, 0),  /* fnmsub */
+            insn_x(63, 15, 0, 23, 12, 0),    /* frsp f15, f23 */
+            insn_x(63, 16, 0, 10, 14, 0),    /* fctiw f16, f10 */
+            insn_x(63, 17, 0, 11, 15, 0),    /* fctiwz f17, f11 */
+            /* fcmpu + fcmpo (ordered + NaN) */
+            insn_x(63, 4, 2, 5, 0, 0),       /* fcmpu cr1, f2, f5 */
+            insn_x(63, 8, 8, 2, 0, 0),       /* fcmpu cr2, f8(NaN), f2 */
+            insn_x(63, 12, 9, 2, 32, 0),     /* fcmpo cr3, f9(SNaN), f2 */
+            /* FPSCR: mffs + mtfsfi + mtfsf */
+            insn_x(63, 18, 0, 0, 583, 0),    /* mffs f18 */
+            (63u << 26) | (24u << 21) | (2u << 12) | (134u << 1), /* mtfsfi 6, 2 (RZ rounding) */
+            insn_a(63, 19, 2, 0, 5, 18, 0),  /* fdiv under RZ */
+            insn_x(63, 20, 0, 0, 583, 0),    /* mffs f20 */
+    };
+    run_diff("scalar_fp_all", prog, sizeof prog / sizeof prog[0], setup_fp, 1);
+}
+
+static void setup_fp_off(CPU *c, uint8_t *ram) {
+    setup_fp(c, ram);
+    c->msr &= ~MSR_FP;
+}
+
+static void test_exceptions_and_fallbacks(void) {
+    /* MSR_FP=0 -> 0x800 exception */
+    const uint32_t fp_off[] = {
+            insn_d(14, 16, 0, 7),
+            insn_a(63, 1, 2, 0, 3, 21, 0),   /* fadd -> FP unavail 0x800 */
+    };
+    run_diff("exc_fp_unavail", fp_off, sizeof fp_off / sizeof fp_off[0], setup_fp_off, 1);
+
+    /* Illegal opcode -> 0x700 */
+    const uint32_t ill[] = {insn_d(14, 16, 0, 9), 0x00000000u};
+    run_diff("exc_illegal", ill, sizeof ill / sizeof ill[0], seed_int_regs, 1);
+
+    /* twi not-taken then taken -> 0x700 */
+    const uint32_t trap_prog[] = {
+            insn_d(3, 4, 8, 0),              /* twi 4 (GT), r8(1), 0 -> taken! */
+    };
+    run_diff("exc_twi_taken", trap_prog, sizeof trap_prog / sizeof trap_prog[0], seed_int_regs, 1);
+
+    /* Fallback instructions: lwarx/stwcx., lmw/stmw, dcbz */
+    const uint32_t fb_prog[] = {
+            insn_d(15, 3, 0, DATA_BASE >> 16),
+            insn_d(14, 4, 0, 0x80),
+            insn_x(31, 16, 3, 4, 20, 0),     /* lwarx r16, r3, r4 */
+            insn_d(14, 17, 16, 1),
+            insn_x(31, 17, 3, 4, 150, 1),    /* stwcx. r17, r3, r4 (succeeds) */
+            insn_d(47, 20, 3, 0x200),        /* stmw r20, 0x200(r3) */
+            insn_d(46, 20, 3, 0x200),        /* lmw r20, 0x200(r3) */
+            insn_x(31, 0, 3, 4, 1014, 0),    /* dcbz r3, r4 */
+    };
+    run_diff("fallback_lwarx_lmw_dcbz", fb_prog, sizeof fb_prog / sizeof fb_prog[0], seed_int_regs, 1);
+}
+
+static uint64_t rng_state = 0x123456789ABCDEF0ull;
+static uint32_t xr32(void) {
+    uint64_t x = rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng_state = x;
+    return (uint32_t)((x * 0x2545F4914F6CDD1Dull) >> 32);
+}
+
+static void setup_rand(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    setup_fp(c, ram);
+    for (uint32_t r = 1; r < 32; r++)
+        c->gpr[r] = xr32();
+    /* Keep r1/r2/r3 as valid base pointers inside DATA_BASE for safe loads/stores */
+    c->gpr[1] = DATA_BASE + 0x400u;
+    c->gpr[2] = DATA_BASE + 0x800u;
+    c->gpr[3] = DATA_BASE + 0xC00u;
+    for (uint32_t i = 0; i < 4096; i += 4)
+        wbe32(ram + DATA_BASE + i, xr32());
+}
+
+static void test_random_stress(void) {
+    uint32_t prog[32];
+    for (int iter = 0; iter < 2400; iter++) {
+        size_t n = 0;
+        while (n < 18) {
+            uint32_t pick = xr32() % 10u;
+            uint32_t d = 4 + (xr32() % 28u);
+            uint32_t a = 4 + (xr32() % 28u);
+            uint32_t b = 4 + (xr32() % 28u);
+            int rc = (int)(xr32() & 1u);
+            int oe = (int)(xr32() & 1u);
+            if (pick == 0) {
+                uint32_t ops[] = {14, 15, 12, 13, 8, 24, 25, 26, 27, 28, 29, 7};
+                uint32_t op = ops[xr32() % (sizeof ops / sizeof ops[0])];
+                prog[n++] = insn_d(op, d, a, (int16_t)(xr32() & 0xFFFFu));
+            } else if (pick == 1) {
+                static const uint32_t xos[] = {266, 40, 10, 8, 138, 136, 235, 75, 11, 491, 459};
+                prog[n++] = insn_xo(d, a, b, oe, xos[xr32() % (sizeof xos / sizeof xos[0])], rc);
+            } else if (pick == 2) {
+                static const uint32_t xos[] = {28, 60, 444, 412, 316, 476, 124, 284, 24, 536, 792};
+                prog[n++] = insn_x(31, a, d, b, xos[xr32() % (sizeof xos / sizeof xos[0])], rc);
+            } else if (pick == 3) {
+                uint32_t sh = xr32() & 31u, mb = xr32() & 31u, me = xr32() & 31u;
+                uint32_t op = (xr32() & 1u) ? 21u : ((xr32() & 1u) ? 20u : 23u);
+                prog[n++] = insn_rlw(op, a, d, sh, mb, me, rc);
+            } else if (pick == 4) {
+                uint32_t base = 1 + (xr32() % 3u);
+                int16_t off = (int16_t)((int)(xr32() % 256u) - 128);
+                static const uint32_t lsops[] = {32, 34, 40, 42, 36, 38, 44};
+                uint32_t op = lsops[xr32() % (sizeof lsops / sizeof lsops[0])];
+                prog[n++] = insn_d(op, d, base, off);
+            } else if (pick == 5 && n + 2 < 18) {
+                /* Forward cmpi/cmp + bc skipping 1 instruction */
+                uint32_t crf = xr32() & 7u;
+                prog[n++] = (xr32() & 1u) ? insn_d(11, crf << 2, a, (int16_t)(xr32() & 0xFFu))
+                                           : insn_x(31, crf << 2, a, b, 0, 0);
+                uint32_t bo = (xr32() & 1u) ? 12u : 4u;
+                uint32_t bi = (crf << 2) | (xr32() % 3u);
+                prog[n++] = insn_bc(bo, bi, 8, 0, (int)(xr32() & 1u));
+                prog[n++] = insn_d(14, d, a, 123);
+            } else if (pick == 6 && n + 2 < 18) {
+                /* Small forward b or bl + blr */
+                prog[n++] = insn_b(8, 0, 1); /* bl +8 */
+                prog[n++] = insn_b(8, 0, 0); /* skip target */
+                prog[n++] = insn_xl(20, 0, 16, 0); /* blr */
+            } else if (pick == 7) {
+                /* Scalar FP op avoiding FMA/SNaN undef bits */
+                uint32_t fd = 1 + (xr32() % 11u), fa = 1 + (xr32() % 11u), fb = 1 + (xr32() % 11u);
+                uint32_t op = (xr32() & 1u) ? 59u : 63u;
+                static const uint32_t xos[] = {18, 20, 21, 25};
+                uint32_t xo = xos[xr32() % 4u];
+                prog[n++] = insn_a(op, fd, fa, xo == 25 ? 0 : fb, xo == 25 ? fb : 0, xo, 0);
+            } else {
+                prog[n++] = insn_x(31, a, d, 0, (xr32() & 1u) ? 954u : ((xr32() & 1u) ? 922u : 26u), rc);
+            }
+        }
+        char label[48];
+        snprintf(label, sizeof label, "rand_%04d", iter);
+        run_diff(label, prog, n, setup_rand, 1);
+    }
+}
+
+int main(void) {
+    printf("x86_64-jit-diff: starting (PT_MAXBLK=%s, PT_NOLINK=%s)...\n",
+           getenv("PT_MAXBLK") ? getenv("PT_MAXBLK") : "default",
+           getenv("PT_NOLINK") ? getenv("PT_NOLINK") : "0");
+    test_integer_alu();
+    test_cr_spr_branch();
+    test_mem_and_mmu();
+    test_protected_vram_coherency();
+    test_smc_icbi_tlbie();
+    test_tlbie_diff();
+    test_scalar_fp();
+    test_exceptions_and_fallbacks();
+    test_random_stress();
+    printf("x86_64-jit-diff: ALL PASSED\n");
+    return 0;
+}

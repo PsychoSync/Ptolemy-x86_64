@@ -92,7 +92,7 @@ if [ "$ARCH" = "arm64" ]; then
 else
     clang -std=gnu11 -D_DARWIN_C_SOURCE -DPT_NO_MAIN $g5flags -O2 -Iinclude -I"$E" \
         src/firmware.c "$D"/export.o "$D"/agent.o "$D"/agent_guest.o "$D"/video_guest.o "$D"/video_macos.o -framework VideoToolbox \
-        "$E"/exec_interp_stub.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
+        "$E"/exec_interp_stub.c "$E"/jit_x86_64.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
         "$D"/stand_window_macos.o "$D"/display_macos.o "$D"/guest_window_macos.o "$D"/net_macos.o "$D"/web_macos.o "$D"/antikythera_macos.o "$D"/antikythera_egress.o "$D"/antikythera_movie.o "$D"/font.o "$D"/font-html.o "$D"/camera_macos.o \
         -framework CoreText -framework WebKit -framework Network -framework Carbon -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
         -framework vmnet -framework ImageIO -framework CoreGraphics -framework AudioUnit -framework AudioToolbox -framework CoreAudio \

@@ -6,8 +6,13 @@
 
 #if defined(__arm64__) || defined(__aarch64__)
 #define PT_EXEC_HAS_HVF_JIT 1
+#define PT_EXEC_HAS_X86_64_JIT 0
+#elif defined(__x86_64__)
+#define PT_EXEC_HAS_HVF_JIT 0
+#define PT_EXEC_HAS_X86_64_JIT 1
 #else
 #define PT_EXEC_HAS_HVF_JIT 0
+#define PT_EXEC_HAS_X86_64_JIT 0
 #endif
 
 CPU *pt_hv_init(int sys);
@@ -28,6 +33,14 @@ void jit_prof_stall(uint64_t gap_ns);
 void jit_prof_session(void);
 
 #if !PT_EXEC_HAS_HVF_JIT
-/* Software page-protection query for non-HVF builds (prot bit 1: read, bit 2: write). */
+/* Software page-protection and region generation queries for non-HVF builds (prot bit 1: read, bit 2: write). */
 unsigned pt_hv_page_prot(uint64_t ipa);
+int pt_hv_has_regions(void);
+uint64_t pt_hv_prot_gen(void);
+void pt_hv_set_protect_cb(void (*cb)(void));
+#endif
+
+#if PT_EXEC_HAS_X86_64_JIT
+void pt_x64_jit_stats(void);
+void pt_x64_jit_flush(void);
 #endif

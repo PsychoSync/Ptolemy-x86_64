@@ -2539,11 +2539,12 @@ static void load_rom(uint8_t *ram, const char *path) {
 static const char *usb_disk = NULL, *usb_save = NULL;
 static int overlay; /* --overlay, in-memory disk overlays */
 static const char *rom = 0, *disk = NULL, *nvram_path = NULL, *cd_path = NULL;
-#if PT_EXEC_HAS_HVF_JIT
+#if PT_EXEC_HAS_HVF_JIT || PT_EXEC_HAS_X86_64_JIT
 int interpreter = 0, audio = 0, product_boot = 0;
 #else
 int interpreter = 1, audio = 0, product_boot = 0;
 #endif
+int no_hvf = !PT_EXEC_HAS_HVF_JIT;
 unsigned ram_mb = 2048;
 const char *boot_device = NULL;
 unsigned seconds = 15;
@@ -2665,6 +2666,8 @@ int main(int argc, char **argv) {
             }
         } else if (!strcmp(argv[i], "--interpreter"))
             interpreter = 1;
+        else if (!strcmp(argv[i], "--no-hvf"))
+            no_hvf = 1;
         else if (!strcmp(argv[i], "--nvram") && i + 1 < argc)
             nvram_path = argv[++i];
         else if (!strcmp(argv[i], "--cd") && i + 1 < argc) {
@@ -2771,7 +2774,7 @@ int main(int argc, char **argv) {
             usb_save = argv[++i];
         else {
             fprintf(stderr,
-                    "Usage: %s --rom FILE [--seconds N] [--trace NEW.jsonl] [--interpreter] [--devices] [--voodoo] [--pointer-as-mouse] [--network-gmac] [--disk-readonly RAW] [--audio] [--network-shared | --network-socket PATH | --network-user] [--nvram FILE] [--ram-mb 512..2048] [--boot] [--boot-device OF-PATH] [--cd RAW-ISO-OR-RDISK] [--radeon | --radeon-fast] [--vram-mb 128|256] [--radeon-id 4966] [--cpu 750|7400|7447a|7455] [--usb-disk CLONED-RAW] [--input-script FILE] [--agent-socket PRIVATE-PATH] [--shots DIR SECONDS] [--window] [--of NAME=VALUE]... [--boot-cd] [--disk CLONED-RAW] [--overlay] [--usb-save NEW-RAW]\n",
+                    "Usage: %s --rom FILE [--seconds N] [--trace NEW.jsonl] [--interpreter] [--no-hvf] [--devices] [--voodoo] [--pointer-as-mouse] [--network-gmac] [--disk-readonly RAW] [--audio] [--network-shared | --network-socket PATH | --network-user] [--nvram FILE] [--ram-mb 512..2048] [--boot] [--boot-device OF-PATH] [--cd RAW-ISO-OR-RDISK] [--radeon | --radeon-fast] [--vram-mb 128|256] [--radeon-id 4966] [--cpu 750|7400|7447a|7455] [--usb-disk CLONED-RAW] [--input-script FILE] [--agent-socket PRIVATE-PATH] [--shots DIR SECONDS] [--window] [--of NAME=VALUE]... [--boot-cd] [--disk CLONED-RAW] [--overlay] [--usb-save NEW-RAW]\n",
                     argv[0]);
             return 2;
         }

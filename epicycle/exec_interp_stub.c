@@ -24,12 +24,17 @@ typedef struct {
 } PtInterpRegion;
 
 extern int fp_fr_on;
+#if !PT_EXEC_HAS_X86_64_JIT
 int jit_stats_on = 0;
+#endif
 
 static CPU *cpus[PT_SMP_MAX];
 static PT_CPU_LOCAL CPU *current_cpu;
 static int num_cpus;
 static _Atomic uint64_t vtimer_shift = 0;
+static _Atomic uint64_t prot_gen = 1;
+static _Atomic int active_regions = 0;
+static void (*protect_cb)(void);
 static pthread_mutex_t region_lock = PTHREAD_MUTEX_INITIALIZER;
 static PtInterpRegion regions[PT_INTERP_MAX_REGIONS];
 
@@ -104,25 +109,37 @@ void pt_hv_map(void *host, uint32_t base, uint64_t size, int ro) {
         .npages = npages,
         .active = 1,
     };
+    atomic_fetch_add(&active_regions, 1);
+    atomic_fetch_add(&prot_gen, 1);
+    void (*cb)(void) = protect_cb;
     pthread_mutex_unlock(&region_lock);
+    if (cb)
+        cb();
 }
 
 void pt_hv_unmap(uint32_t base, uint64_t size) {
     pthread_mutex_lock(&region_lock);
+    void (*cb)(void) = NULL;
     for (int i = 0; i < PT_INTERP_MAX_REGIONS; i++) {
         if (regions[i].active && regions[i].base == base && regions[i].size == size) {
             free(regions[i].page_prot);
             memset(&regions[i], 0, sizeof regions[i]);
+            atomic_fetch_sub(&active_regions, 1);
+            atomic_fetch_add(&prot_gen, 1);
+            cb = protect_cb;
             break;
         }
     }
     pthread_mutex_unlock(&region_lock);
+    if (cb)
+        cb();
 }
 
 int pt_hv_protect(uint64_t ipa, uint64_t size, unsigned prot) {
     if (!size || (ipa & (PT_INTERP_PAGE_SIZE - 1)) || (size & (PT_INTERP_PAGE_SIZE - 1)))
         return -1;
     int rc = -1;
+    void (*cb)(void) = NULL;
     pthread_mutex_lock(&region_lock);
     for (int i = 0; i < PT_INTERP_MAX_REGIONS; i++) {
         PtInterpRegion *r = &regions[i];
@@ -133,11 +150,29 @@ int pt_hv_protect(uint64_t ipa, uint64_t size, unsigned prot) {
         uint8_t val = (uint8_t)(prot & 3u);
         for (size_t k = 0; k < count; k++)
             r->page_prot[first + k] = val;
+        atomic_fetch_add(&prot_gen, 1);
+        cb = protect_cb;
         rc = 0;
         break;
     }
     pthread_mutex_unlock(&region_lock);
+    if (cb)
+        cb();
     return rc;
+}
+
+void pt_hv_set_protect_cb(void (*cb)(void)) {
+    pthread_mutex_lock(&region_lock);
+    protect_cb = cb;
+    pthread_mutex_unlock(&region_lock);
+}
+
+int pt_hv_has_regions(void) {
+    return atomic_load(&active_regions) > 0;
+}
+
+uint64_t pt_hv_prot_gen(void) {
+    return atomic_load(&prot_gen);
 }
 
 unsigned pt_hv_page_prot(uint64_t ipa) {
@@ -177,11 +212,15 @@ void pt_hv_stats(void) {
         return;
     for (int i = 0; i < num_cpus; i++) {
         if (cpus[i])
-            fprintf(stderr, "ptolemy: interpreter cpu%d executed %llu instructions\n", i,
+            fprintf(stderr, "ptolemy: cpu%d executed %llu instructions\n", i,
                     (unsigned long long)cpus[i]->icount);
     }
+#if PT_EXEC_HAS_X86_64_JIT
+    pt_x64_jit_stats();
+#endif
 }
 
+#if !PT_EXEC_HAS_X86_64_JIT
 void jit_run(CPU *c) {
     current_cpu = c;
     while (!c->halted) {
@@ -200,4 +239,5 @@ void jit_prof_stall(uint64_t gap_ns) {
 
 void jit_prof_session(void) {
 }
+#endif
 #endif

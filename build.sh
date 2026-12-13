@@ -44,6 +44,13 @@ clang -O2 -std=gnu11 -Iepicycle tests/g4-decode-runner.c epicycle/interp.c epicy
 clang -O2 -std=gnu11 -Iepicycle tests/altivec-runner.c epicycle/altivec.c -o build/test-altivec-runner
 # The sign of an exact zero from vmaddfp and vnmsubfp, with the interpreter built as the engine builds it.
 clang -O2 -std=gnu11 -Iepicycle tests/vnmsubfp-zero.c epicycle/altivec.c -o build/test-vnmsubfp-zero
+if [ "$(uname -m)" = "x86_64" ]; then
+    clang -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude -I"$E" tests/x86_64-jit-diff.c \
+        "$E"/jit_x86_64.c "$E"/exec_interp_stub.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c \
+        -lm -pthread -o build/test-x86_64-jit-diff
+    clang -std=gnu11 -O2 -I"$E" tests/epicycle/regress.c \
+        "$E"/interp.c "$E"/mmu.c "$E"/altivec.c -lm -o build/test-epicycle-regress
+fi
 # The engine with Optics, its tests and the link audit.
 # build-optics also runs the host device protocol/sanitizer contracts and device tests (tools/check_S4.py).
 sh tools/build-optics.sh
@@ -81,5 +88,11 @@ if [ "${1-}" = "--test" ]; then
     ./build/test-voodoo1
     ./build/test-voodoo1-fan
     for t in core pair of 2d 3d texture overlay cmdfifo cmdfifo-wrap lfb-alias pipe gpu texmath view 3d-batches; do ./build/test-vsa100-$t || exit 1; done
+    if [ "$(uname -m)" = "x86_64" ]; then
+        ./build/test-x86_64-jit-diff
+        PT_MAXBLK=1 ./build/test-x86_64-jit-diff
+        PT_NOLINK=1 ./build/test-x86_64-jit-diff
+        ./build/test-epicycle-regress
+    fi
     PYTHONDONTWRITEBYTECODE=1 python3 tests/g4-coverage.py build/test-g4-decode
 fi
