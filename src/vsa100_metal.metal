@@ -55,3 +55,58 @@ fragment PtVsaWords pt_vsa_pixel(PtVsaCorner in [[stage_in]], uint old_color [[c
     out.aux = p.aux;
     return out;
 }
+
+// Discrete-GPU path (no framebuffer fetch): direct shared buffer read/write ordered by split render passes.
+fragment void pt_vsa_pixel_buf16(PtVsaCorner in [[stage_in]],
+                                 device ushort *color_buf [[buffer(6)]],
+                                 device ushort *aux_buf [[buffer(7)]],
+                                 constant PtVsaTarget &target [[buffer(2)]],
+                                 const device PtVsaTri *tris [[buffer(0)]],
+                                 const device PtVsaState *states [[buffer(1)]],
+                                 device atomic_uint *add [[buffer(3)]],
+                                 const device PtVsaTmuTable *tables [[buffer(4)]],
+                                 const device uint8_t *ram [[buffer(5)]]) {
+    uint2 pos = uint2(in.position.xy);
+    uint idx = pos.y * target.width + pos.x;
+    uint old_color = color_buf[idx];
+    uint old_aux = aux_buf[idx];
+    const device PtVsaTri *t = &tris[in.triangle];
+    PtVsaPixel p = pt_vsa_pipe_surface(t, &states[t->state], tables, ram, int(pos.x), int(pos.y),
+                                       old_color, old_aux);
+    for (uint k = 0; k < 6; k++)
+        if (p.flags & (uint(PT_VSA_PX_CHROMA_FAIL) << k))
+            atomic_fetch_add_explicit(&add[k], 1, memory_order_relaxed);
+    if (p.flags & PT_VSA_PX_ADVANCE)
+        atomic_fetch_add_explicit(&add[PT_VSA_ADD_STIPPLE], 1, memory_order_relaxed);
+    if (p.color != old_color)
+        color_buf[idx] = ushort(p.color);
+    if (p.aux != old_aux)
+        aux_buf[idx] = ushort(p.aux);
+}
+
+fragment void pt_vsa_pixel_buf32(PtVsaCorner in [[stage_in]],
+                                 device uint *color_buf [[buffer(6)]],
+                                 device uint *aux_buf [[buffer(7)]],
+                                 constant PtVsaTarget &target [[buffer(2)]],
+                                 const device PtVsaTri *tris [[buffer(0)]],
+                                 const device PtVsaState *states [[buffer(1)]],
+                                 device atomic_uint *add [[buffer(3)]],
+                                 const device PtVsaTmuTable *tables [[buffer(4)]],
+                                 const device uint8_t *ram [[buffer(5)]]) {
+    uint2 pos = uint2(in.position.xy);
+    uint idx = pos.y * target.width + pos.x;
+    uint old_color = color_buf[idx];
+    uint old_aux = aux_buf[idx];
+    const device PtVsaTri *t = &tris[in.triangle];
+    PtVsaPixel p = pt_vsa_pipe_surface(t, &states[t->state], tables, ram, int(pos.x), int(pos.y),
+                                       old_color, old_aux);
+    for (uint k = 0; k < 6; k++)
+        if (p.flags & (uint(PT_VSA_PX_CHROMA_FAIL) << k))
+            atomic_fetch_add_explicit(&add[k], 1, memory_order_relaxed);
+    if (p.flags & PT_VSA_PX_ADVANCE)
+        atomic_fetch_add_explicit(&add[PT_VSA_ADD_STIPPLE], 1, memory_order_relaxed);
+    if (p.color != old_color)
+        color_buf[idx] = p.color;
+    if (p.aux != old_aux)
+        aux_buf[idx] = p.aux;
+}

@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
-// TODO(x86_64-phase2): verify full Intel/AMD discrete GPU Metal compatibility
 #if !defined(__APPLE__) || (!defined(__arm64__) && !defined(__x86_64__)) || !defined(__OBJC__) || !defined(__cplusplus)
-#error "Radeon2 is an Apple Silicon / macOS Metal backend, compiled as Objective-C++."
+#error "Radeon2 is a macOS Metal backend, compiled as Objective-C++."
 #endif
 #import <Metal/Metal.h>
 #include <stdint.h>
@@ -11,6 +10,7 @@ extern "C" {
 #include "foundation/msaa.h"
 #include "pixel.h"
 }
+#import "foundation/gpu_caps.h"
 
 /* Normalized backend ABI 1. NOT a fake R300 register or Tiger GLD interface.
  * The device frontend supplies the exact VAP/RS/format/ownership contract.
@@ -25,6 +25,7 @@ typedef struct {
 /* Conservative starting budget, not a performance promise. Explicit benchmark
  * limits remain fixed and recorded; never change guest time or FP precision. */
 PtR2Limits pt_r2_default_limits(id<MTLDevice>);
+OpticsGPUCaps pt_r2_gpu_caps(id<MTLDevice>);
 typedef struct {
     uint16_t offset;
     uint8_t components, format; /* 1..4; raw_vertex.h formats (0 LE float, 1 BE float, 2 UNORM8). */
@@ -140,6 +141,7 @@ typedef struct {
 @end
 
 @interface PtR2Renderer : NSObject
+@property(nonatomic, readonly) OpticsGPUCaps gpuCaps;
 - (instancetype)initWithDevice:(id<MTLDevice>)device limits:(PtR2Limits)limits error:(NSError **)error;
 /* Serial queue ownership survives libdispatch worker-thread migration. Create
  * and use on this queue. nil retains the dedicated-pthread contract above. */

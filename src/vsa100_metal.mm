@@ -11,6 +11,7 @@
 extern "C" {
 #include "pt_vsa100_gpu.h"
 }
+#import "gpu_caps.h"
 
 /* pt_vsa100_pipe.h and vsa100_metal.metal as one string (tools/build-optics.sh). */
 static const char kSource[] =
@@ -29,6 +30,8 @@ static const char kSource[] =
     int failed; /* a batch since the last wait */
     uint32_t done[PT_VSA_ADDS]; /* the counters of the batches waited for since */
     id<MTLTexture> texture[2];
+    OpticsGPUCaps caps;
+    BOOL useDirectBuffers;
     unsigned width, rows, bytes;
     const uint8_t *card; /* the memory `ram` was made of */
 }
@@ -44,19 +47,30 @@ static int surfaces(void *ctx, unsigned width, unsigned rows, unsigned bytes, vo
         MTLPixelFormat format = bytes == 4 ? MTLPixelFormatR32Uint : MTLPixelFormatR16Uint;
         NSUInteger pitch = (NSUInteger)width * bytes;
         m->width = m->rows = m->bytes = 0;
-        if (!width || !rows || pitch % [m->device minimumLinearTextureAlignmentForPixelFormat:format])
+        if (!width || !rows)
             return 0;
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                                                     width:width
-                                                                                    height:rows
-                                                                                 mipmapped:NO];
-        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        d.storageMode = MTLStorageModeShared;
-        for (unsigned i = 0; i < 2; i++) {
-            m->memory[i] = [m->device newBufferWithLength:pitch * rows options:MTLResourceStorageModeShared];
-            m->texture[i] = [m->memory[i] newTextureWithDescriptor:d offset:0 bytesPerRow:pitch];
-            if (!m->texture[i])
+        if (m->useDirectBuffers) {
+            for (unsigned i = 0; i < 2; i++) {
+                m->memory[i] = [m->device newBufferWithLength:pitch * rows options:MTLResourceStorageModeShared];
+                m->texture[i] = nil;
+                if (!m->memory[i])
+                    return 0;
+            }
+        } else {
+            if (pitch % [m->device minimumLinearTextureAlignmentForPixelFormat:format])
                 return 0;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                         width:width
+                                                                                        height:rows
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            d.storageMode = MTLStorageModeShared;
+            for (unsigned i = 0; i < 2; i++) {
+                m->memory[i] = [m->device newBufferWithLength:pitch * rows options:MTLResourceStorageModeShared];
+                m->texture[i] = [m->memory[i] newTextureWithDescriptor:d offset:0 bytesPerRow:pitch];
+                if (!m->texture[i])
+                    return 0;
+            }
         }
         m->width = width;
         m->rows = rows;
@@ -83,6 +97,24 @@ static void harvest(PtVsaMetal *m, unsigned k) {
             m->done[i] += add[i];
     }
     m->flight[k] = nil;
+}
+static void bind_encoder(id<MTLRenderCommandEncoder> e, PtVsaMetal *m, unsigned k,
+                         const void *target, size_t targetSize, int fourBytes, int direct) {
+    [e setRenderPipelineState:m->pipeline[fourBytes]];
+    [e setVertexBuffer:m->tris[k] offset:0 atIndex:0];
+    [e setVertexBuffer:m->states[k] offset:0 atIndex:1];
+    [e setVertexBytes:target length:targetSize atIndex:2];
+    [e setFragmentBuffer:m->tris[k] offset:0 atIndex:0];
+    [e setFragmentBuffer:m->states[k] offset:0 atIndex:1];
+    [e setFragmentBuffer:m->add[k] offset:0 atIndex:3];
+    [e setFragmentBuffer:m->tables[k] offset:0 atIndex:4];
+    /* a batch without textures reads neither */
+    [e setFragmentBuffer:m->ram ? m->ram : m->tables[k] offset:0 atIndex:5];
+    if (direct) {
+        [e setFragmentBytes:target length:targetSize atIndex:2];
+        [e setFragmentBuffer:m->memory[0] offset:0 atIndex:6];
+        [e setFragmentBuffer:m->memory[1] offset:0 atIndex:7];
+    }
 }
 /* One batch as one instanced draw into the targets; the command buffer is committed without a wait. */
 static int submit(void *ctx, PtVsaBatch *b) {
@@ -114,25 +146,57 @@ static int submit(void *ctx, PtVsaBatch *b) {
         memcpy(m->states[k].contents, b->state, b->states * sizeof *b->state);
         memcpy(m->tables[k].contents, b->table, b->tables * sizeof *b->table);
         memset(m->add[k].contents, 0, sizeof b->add);
-        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        for (unsigned i = 0; i < 2; i++) {
-            pass.colorAttachments[i].texture = m->texture[i];
-            pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
-            pass.colorAttachments[i].storeAction = MTLStoreActionStore;
-        }
         id<MTLCommandBuffer> commands = [m->queue commandBuffer];
+        if (!commands)
+            return 0;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (m->useDirectBuffers) {
+            pass.renderTargetWidth = m->width;
+            pass.renderTargetHeight = m->rows;
+            pass.defaultRasterSampleCount = 1;
+        } else {
+            for (unsigned i = 0; i < 2; i++) {
+                pass.colorAttachments[i].texture = m->texture[i];
+                pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
+                pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+            }
+        }
         id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
-        [e setRenderPipelineState:m->pipeline[b->bytes == 4]];
-        [e setVertexBuffer:m->tris[k] offset:0 atIndex:0];
-        [e setVertexBuffer:m->states[k] offset:0 atIndex:1];
-        [e setVertexBytes:&target length:sizeof target atIndex:2];
-        [e setFragmentBuffer:m->tris[k] offset:0 atIndex:0];
-        [e setFragmentBuffer:m->states[k] offset:0 atIndex:1];
-        [e setFragmentBuffer:m->add[k] offset:0 atIndex:3];
-        [e setFragmentBuffer:m->tables[k] offset:0 atIndex:4];
-        /* a batch without textures reads neither */
-        [e setFragmentBuffer:m->ram ? m->ram : m->tables[k] offset:0 atIndex:5];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:b->tris];
+        bind_encoder(e, m, k, &target, sizeof target, b->bytes == 4, m->useDirectBuffers);
+        if (m->useDirectBuffers) {
+            /* Non-overlapping triangles share an instanced draw; an overlapping box starts a fresh render pass
+             * so earlier fragment writes to the shared buffers are visible to later reads on discrete GPUs. */
+            PtVsaBox boxes[64];
+            unsigned nboxes = 0, runStart = 0;
+            for (unsigned i = 0; i < b->tris; i++) {
+                PtVsaBox box = pt_vsa_tri_rows(&b->tri[i], &b->state[b->tri[i].state]);
+                int overlap = nboxes == 64;
+                for (unsigned j = 0; !overlap && j < nboxes; j++)
+                    overlap = !(box.x1 < boxes[j].x0 || boxes[j].x1 < box.x0 ||
+                                box.y1 < boxes[j].y0 || boxes[j].y1 < box.y0);
+                if (overlap) {
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle
+                                 vertexStart:0
+                                 vertexCount:3
+                               instanceCount:i - runStart
+                                baseInstance:runStart];
+                    [e endEncoding];
+                    e = [commands renderCommandEncoderWithDescriptor:pass];
+                    bind_encoder(e, m, k, &target, sizeof target, b->bytes == 4, 1);
+                    nboxes = 0;
+                    runStart = i;
+                }
+                boxes[nboxes++] = box;
+            }
+            if (b->tris > runStart)
+                [e drawPrimitives:MTLPrimitiveTypeTriangle
+                             vertexStart:0
+                             vertexCount:3
+                           instanceCount:b->tris - runStart
+                            baseInstance:runStart];
+        } else {
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:b->tris];
+        }
         [e endEncoding];
         [commands commit];
         m->flight[k] = commands;
@@ -156,21 +220,32 @@ int pt_vsa100_metal(PtVsaGpuBackend *out) {
     @autoreleasepool {
         static id<MTLDevice> device; /* the system's device, as Optics and the window use */
         static id<MTLRenderPipelineState> built[2]; /* the shader is built once, for both cards */
+        static OpticsGPUCaps cachedCaps;
+        static BOOL cachedUseDirect;
         PtVsaMetal *m = [PtVsaMetal new];
         NSError *error = nil;
-        if (!device)
+        if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            cachedCaps = optics_gpu_caps(device);
+            cachedUseDirect = !(cachedCaps.hasUnifiedMemory && cachedCaps.supportsFramebufferFetch);
+        }
         m->device = device;
-        if (!built[0] || !built[1]) {
+        m->caps = cachedCaps;
+        m->useDirectBuffers = cachedUseDirect;
+        if ((!built[0] || !built[1]) && device) {
             MTLCompileOptions *options = [MTLCompileOptions new];
             options.mathMode = MTLMathModeSafe;
             id<MTLLibrary> library = [device newLibraryWithSource:@(kSource) options:options error:&error];
             for (unsigned i = 0; i < 2 && library; i++) {
                 MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
                 d.vertexFunction = [library newFunctionWithName:@"pt_vsa_corner"];
-                d.fragmentFunction = [library newFunctionWithName:@"pt_vsa_pixel"];
-                d.colorAttachments[0].pixelFormat = d.colorAttachments[1].pixelFormat =
-                        i ? MTLPixelFormatR32Uint : MTLPixelFormatR16Uint;
+                if (cachedUseDirect) {
+                    d.fragmentFunction = [library newFunctionWithName:i ? @"pt_vsa_pixel_buf32" : @"pt_vsa_pixel_buf16"];
+                } else {
+                    d.fragmentFunction = [library newFunctionWithName:@"pt_vsa_pixel"];
+                    d.colorAttachments[0].pixelFormat = d.colorAttachments[1].pixelFormat =
+                            i ? MTLPixelFormatR32Uint : MTLPixelFormatR16Uint;
+                }
                 built[i] = [device newRenderPipelineStateWithDescriptor:d error:&error];
             }
         }

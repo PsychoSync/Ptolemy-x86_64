@@ -6,6 +6,7 @@
 #import "../guest/agent/about.h" /* About Ptolemy, with its puzzle; shared with the launcher and Ptolemy Tools */
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import "gpu_caps.h"
 #include "stand_window.h"
 #include "pt_agent.h"
 #include "pt_boot_mode.h"
@@ -1267,6 +1268,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
 @end
 @implementation PTStandPresenter {
     id<MTLDevice> _dev;
+    OpticsGPUCaps _caps;
     id<MTLCommandQueue> _queue;
     id<MTLRenderPipelineState> _pipe, _pipeTexture, _pipeCopy, _pipeLarge;
     unsigned _shownInternal;
@@ -1295,6 +1297,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     _view = view;
     _actions = actions;
     _dev = MTLCreateSystemDefaultDevice();
+    _caps = optics_gpu_caps(_dev);
     _queue = [_dev newCommandQueue];
     if (pt_env_flag("PT_COLOR_SRGB")) {
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -1354,7 +1357,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     _fxIn = _fxOut = nil;
     MTLPixelFormat format = _view.metalLayer.pixelFormat;
     id<MTLFXSpatialScaler> fx = nil;
-    if ([MTLFXSpatialScalerDescriptor supportsDevice:_dev]) {
+    if (_caps.supportsMetalFXSpatial) {
         MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
         sd.inputWidth = w;
         sd.inputHeight = h;

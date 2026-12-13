@@ -437,7 +437,8 @@ static NSString *vertexSource(NSString *source, const PtR2ShaderInterface *vi, P
 }
 /* Metal source of a fragment function: textures and samplers, the translated pixel program, alpha test, fog, depth
  * output and the R300 raster operation. */
-static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const PtR2ShaderInterface *fi, PtR2Route r) {
+static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const PtR2ShaderInterface *fi, PtR2Route r,
+                                BOOL fbFetch) {
     bool fixed = r.fog || r.textureFixed || r.stipple;
     NSMutableString *s = [NSMutableString
             stringWithString:fixed ? @"#define PT_BODY_ARGS constant PtFixed &pt_fx\n"
@@ -538,8 +539,14 @@ static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const 
                      "        constant PtAlpha &alpha [[buffer(1)]]"];
     if (fixed)
         [s appendString:@", constant PtFixed &pt_fx [[buffer(2)]]"];
-    if (r.rop)
-        [s appendString:@", float4 pt_dst [[color(0)]]"];
+    if (r.rop) {
+        if (fbFetch)
+            [s appendString:@", float4 pt_dst [[color(0)]]"];
+        else if (r.sampleCount > 1)
+            [s appendString:@", texture2d_ms<float, access::read> pt_dst_tex [[texture(16)]], uint pt_sample_id [[sample_id]]"];
+        else
+            [s appendString:@", texture2d<float, access::read> pt_dst_tex [[texture(16)]]"];
+    }
     for (unsigned j = 0; j < 16; j++)
         if (us->textures & (1u << j))
             [s appendFormat:@", texture%@<float> tx%u [[texture(%u)]], sampler sp%u [[sampler(%u)]]",
@@ -612,6 +619,10 @@ static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const 
             [terms addObject:@"(s & ~d)"];
         if (code & 8)
             [terms addObject:@"(s & d)"];
+        if (!fbFetch)
+            [s appendString:r.sampleCount > 1
+                                    ? @"    float4 pt_dst = pt_dst_tex.read(uint2(v.position.xy), pt_sample_id);\n"
+                                    : @"    float4 pt_dst = pt_dst_tex.read(uint2(v.position.xy));\n"];
         [s appendFormat:@"{\n"
                          "    uint4 s = uint4(rint(saturate(o.color) * 255.0f)), d = uint4(rint(saturate(pt_dst) * 255.0f));\n"
                          "    o.color = float4((%@) & 255u) / 255.0f;\n"
@@ -627,14 +638,8 @@ static NSString *fragmentSource(NSString *source, const PtR2ShaderIR *us, const 
 }
 
 PtR2Limits pt_r2_default_limits(id<MTLDevice> device) {
-#if defined(__arm64__)
-    if (!device || !device.hasUnifiedMemory)
-        return {};
-#else
-    // TODO(x86_64-phase2): full discrete GPU storage-mode audit for non-unified x86_64 GPUs
     if (!device)
         return {};
-#endif
     uint64_t working = device.recommendedMaxWorkingSetSize;
     if (!working)
         working = NSProcessInfo.processInfo.physicalMemory / 2;
@@ -642,6 +647,9 @@ PtR2Limits pt_r2_default_limits(id<MTLDevice> device) {
             NSProcessInfo.processInfo.physicalMemory >= (UINT64_C(16) << 30) ? UINT64_C(1) << 30 : UINT64_C(512) << 20;
     uint64_t resident = std::min(ceiling, std::max(UINT64_C(64) << 20, working / 8));
     return {2, 4096, resident, std::min(UINT64_C(64) << 20, resident / 8)};
+}
+OpticsGPUCaps pt_r2_gpu_caps(id<MTLDevice> device) {
+    return optics_gpu_caps(device);
 }
 
 @interface R2Lease : NSObject {
@@ -722,6 +730,8 @@ struct R2Slice {
     unsigned scale;
     id<MTLTexture> reduced;
     R2Lease *reducedLease;
+    id<MTLTexture> ropCopy;
+    R2Lease *ropCopyLease;
     BOOL stale;
 }
 @end
@@ -776,6 +786,7 @@ struct R2Slice {
 @implementation PtR2Renderer {
     std::shared_ptr<Runtime> _runtime;
     id<MTLDevice> _device;
+    OpticsGPUCaps _caps;
     id<MTLCommandQueue> _queue;
     PtR2MetalResolver *_resolver;
     id<MTLComputePipelineState> _unpack, _unpack3d;
@@ -846,26 +857,18 @@ struct R2Slice {
                          error:(NSError **)error {
     if (!(self = [super init]))
         return nil;
-#if defined(__arm64__)
-    if (!device || !device.hasUnifiedMemory || !limits.maxBatches || limits.maxBatches > 16 || !limits.maxJobs ||
-        limits.maxJobs > 65536 || !limits.batchBytes || limits.residentBytes < limits.batchBytes) {
-        fail(error, @"Invalid Apple Silicon device or explicit resource limits");
-        return nil;
-    }
-#else
-    // TODO(x86_64-phase2): full discrete GPU storage-mode audit for non-unified x86_64 GPUs
     if (!device || !limits.maxBatches || limits.maxBatches > 16 || !limits.maxJobs || limits.maxJobs > 65536 ||
         !limits.batchBytes || limits.residentBytes < limits.batchBytes) {
         fail(error, @"Invalid Metal device or explicit resource limits");
         return nil;
     }
-#endif
     const char *reasons = getenv("OPTICS_PASS_REASONS");
     _passReasons = reasons && atoi(reasons) != 0;
     _owner = pthread_self();
     _limits = limits;
     _runtime = std::make_shared<Runtime>();
     _device = device;
+    _caps = optics_gpu_caps(device);
     const char *cache = getenv("OPTICS_BIND_CACHE");
     _cacheBindings = !cache || atoi(cache) != 0;
     const char *split = getenv("OPTICS_RENDER_OWNER");
@@ -944,6 +947,9 @@ struct R2Slice {
     }
     store_start(device);
     return self;
+}
+- (OpticsGPUCaps)gpuCaps {
+    return _caps;
 }
 - (void)adoptOwner {
     if (!_ownerQueue)
@@ -1290,7 +1296,8 @@ void store_start(id<MTLDevice> device) {
                         skipped++;
                         continue;
                     }
-                    for (NSString *source in @[ vertexSource(vb, &vi, r), fragmentSource(fb, us.get(), &fi, r) ]) {
+                    BOOL fbFetch = optics_gpu_caps(device).supportsFramebufferFetch;
+                    for (NSString *source in @[ vertexSource(vb, &vi, r), fragmentSource(fb, us.get(), &fi, r, fbFetch) ]) {
                         if ([done containsObject:source])
                             continue;
                         [done addObject:source];
@@ -1330,7 +1337,8 @@ void store_start(id<MTLDevice> device) {
     if (!vbody || !fbody)
         return NO;
     BOOL waiting = NO;
-    for (NSString *source in @[ vertexSource(vbody, vi, r), fragmentSource(fbody, us, fi, r) ]) {
+    for (NSString *source in @[ vertexSource(vbody, vi, r),
+                                fragmentSource(fbody, us, fi, r, _caps.supportsFramebufferFetch) ]) {
         {
             std::lock_guard<std::mutex> g(_libLock);
             if (_libraries[source] || [_failedSources containsObject:source])
@@ -1452,7 +1460,8 @@ void store_start(id<MTLDevice> device) {
     p->textureMask = us->textures;
     p->vertexConstantBytes = constantBytes(pvs);
     p->fragmentConstantBytes = constantBytes(us);
-    NSString *vertexMSL = vertexSource(vbody, vi, r), *fragmentMSL = fragmentSource(fbody, us, fi, r);
+    NSString *vertexMSL = vertexSource(vbody, vi, r),
+             *fragmentMSL = fragmentSource(fbody, us, fi, r, _caps.supportsFramebufferFetch);
     MTLCompileOptions *options = compileOptions();
     /* Programs that differ only in blend, write mask or other pipeline state have the same vertex or fragment MSL
      * (Halo compiled 888 programs in 38 s before this); each source is compiled once (a bounded table,
@@ -1567,7 +1576,8 @@ void store_start(id<MTLDevice> device) {
                                                               height:s.color.height
                                                            mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageRenderTarget;
+    d.usage = _caps.hasUnifiedMemory ? MTLTextureUsageRenderTarget
+                                     : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     if (s.samples.count > 1) {
         d.textureType = MTLTextureType2DMultisample;
@@ -1826,12 +1836,7 @@ void store_start(id<MTLDevice> device) {
                                                                                 height:h
                                                                              mipmapped:n > 1];
     d.mipmapLevelCount = n;
-#if defined(__arm64__)
-    d.storageMode = MTLStorageModeShared;
-#else
-    // TODO(x86_64-phase2): full discrete GPU storage-mode audit for non-unified x86_64 GPUs
-    d.storageMode = _device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
-#endif
+    d.storageMode = _caps.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
     d.usage = MTLTextureUsageShaderRead;
     d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     id<MTLTexture> tex = [_device newTextureWithDescriptor:d];
@@ -1912,7 +1917,8 @@ void store_start(id<MTLDevice> device) {
                                                               height:th
                                                            mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageRenderTarget;
+    d.usage = _caps.hasUnifiedMemory ? MTLTextureUsageRenderTarget
+                                     : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     d.hazardTrackingMode = MTLHazardTrackingModeTracked;
     id<MTLTexture> tex = [_device newTextureWithDescriptor:d];
     if (!tex) {
@@ -1962,6 +1968,8 @@ void store_start(id<MTLDevice> device) {
     t->surface = big->surface;
     t->depth = big->depth;
     t->lease = big->lease;
+    t->ropCopy = nil;
+    t->ropCopyLease = nil;
     t->scale = _scale;
     if (!t->initialized)
         return YES;
@@ -2733,8 +2741,53 @@ void store_start(id<MTLDevice> device) {
             fconstants = [self upload:fc ?: zero bytes:p->fragmentConstantBytes error:error];
     if (!vb.lease || !ib.lease || !vconstants.lease || !fconstants.lease)
         return NO;
+    if (p->route.rop && !_caps.supportsFramebufferFetch) {
+        [self endRender:6];
+        id<MTLTexture> colorTex = t->surface.color;
+        if (!t->ropCopy || t->ropCopy.width != colorTex.width || t->ropCopy.height != colorTex.height ||
+            t->ropCopy.sampleCount != colorTex.sampleCount) {
+            t->ropCopy = nil;
+            t->ropCopyLease = nil;
+            MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:colorTex.width
+                                                                                         height:colorTex.height
+                                                                                      mipmapped:NO];
+            rd.storageMode = MTLStorageModePrivate;
+            rd.usage = MTLTextureUsageShaderRead;
+            rd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+            if (colorTex.sampleCount > 1) {
+                rd.textureType = MTLTextureType2DMultisample;
+                rd.sampleCount = colorTex.sampleCount;
+            }
+            id<MTLTexture> copy = [_device newTextureWithDescriptor:rd];
+            if (!copy)
+                return fail(error, @"ROP destination copy allocation failed");
+            R2Lease *lease = [self charge:copy.allocatedSize error:error];
+            if (!lease)
+                return NO;
+            lease->texture = copy;
+            t->ropCopy = copy;
+            t->ropCopyLease = lease;
+        }
+        id<MTLBlitCommandEncoder> blit = [_batch blitCommandEncoder];
+        if (!blit)
+            return fail(error, @"ROP destination blit encoder failed");
+        [blit copyFromTexture:colorTex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(colorTex.width, colorTex.height, 1)
+                        toTexture:t->ropCopy
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        [_leases addObject:t->ropCopyLease];
+    }
     if (![self renderTarget:t clearMask:0 color:MTLClearColorMake(0, 0, 0, 0) depth:1 stencil:0 error:error])
         return NO;
+    if (p->route.rop && !_caps.supportsFramebufferFetch)
+        [_encoder setFragmentTexture:t->ropCopy atIndex:16];
     BOOL fresh = !_cacheBindings || !_bindingsValid;
     if (fresh || _boundProgram != p) {
         [_encoder setRenderPipelineState:p->pipeline];

@@ -120,10 +120,9 @@ test('optics-dxt')
 test('optics-colour-formats')
 test('optics-lines-blend')
 test('optics-pvs-math', cpp=True)
+test('optics-discrete-metal', cpp=True)
 test('optics-us-fp24')
-# TODO(x86_64-phase2): investigate depth-growth blit copy parity on x86_64 discrete/Intel Metal GPUs
-if arch == 'arm64':
-    test('optics-depth-growth', {'OPTICS_DEPTH_CAPACITY': '1'}, {'OPTICS_DEPTH_CAPACITY': '0'})
+test('optics-depth-growth', {'OPTICS_DEPTH_CAPACITY': '1'}, {'OPTICS_DEPTH_CAPACITY': '0'})
 test('optics-depth-io', {'OPTICS_DEPTH_IO': '2'}, {'OPTICS_DEPTH_IO': '0'})
 # The complete depth contract also runs with FIFO Metal ownership enabled; then the product's on-demand export.
 run([b / 'optics-depth-io'], {'OPTICS_DEPTH_IO': '2', 'OPTICS_RENDER_OWNER': '1'})

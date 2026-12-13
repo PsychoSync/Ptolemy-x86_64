@@ -42,7 +42,7 @@ clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -c src/input_macos.m -o "$D
         src/vsa100_metal.metal
     echo ')PTVSA"'
 } > "$D/vsa100_metal_source.inc"
-clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -I"$D" -c src/vsa100_metal.mm -o "$D/vsa100_metal.o"
+clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -I"$P/foundation" -I"$D" -c src/vsa100_metal.mm -o "$D/vsa100_metal.o"
 rm -f "$D/libptdevices.a"
 ar rcs "$D/libptdevices.a" $dev "$D/input_macos.o" "$D/vsa100_metal.o"
 # Antikythera's scripts as bytes for antikythera_macos.m: mirror_js[] runs in the Mac's WebKit, client_js[] in the guest.
@@ -52,7 +52,7 @@ clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -c src/antikythera/egress.m
 clang -O2 -Wall -Wextra -Werror -c src/antikythera/font.c -o "$D/font.o"
 clang -fobjc-arc -O2 -Wall -Wextra -Werror -c src/antikythera/font-html.m -o "$D/font-html.o"
 for unit in stand_window_macos display_macos guest_window_macos net_macos web_macos antikythera_macos camera_macos; do
-    clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -I"$D" -c "src/$unit.m" -o "$D/$unit.o"
+    clang -fobjc-arc -O2 -Wall -Wextra -Werror -Iinclude -I"$P/foundation" -I"$D" -c "src/$unit.m" -o "$D/$unit.o"
 done
 clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c src/agent.c -o "$D/agent.o" -pthread
 clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c src/export.c -o "$D/export.o" -pthread
@@ -200,10 +200,7 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     for t in gpu 3d; do
         clang -std=c11 -O2 -Wall -Wextra -Werror -DPT_VSA_GPU=2 -Iinclude -Isrc tests/vsa100-$t.c src/vsa100*.c "$D/vsa100_metal.o" \
             -framework Metal -framework Foundation -lc++ -o build/test-vsa100-$t-metal
-        # TODO(x86_64-phase2): fix VSA-100 Metal discrete-GPU buffer/raster parity on x86_64 (failed case 900000)
-        if [ "$ARCH" = "arm64" ]; then
-            build/test-vsa100-$t-metal
-        fi
+        build/test-vsa100-$t-metal
     done
 fi
 # Link audit: the engine links system frameworks only (no GLib, shader cross-compilers, pixman or Vulkan).

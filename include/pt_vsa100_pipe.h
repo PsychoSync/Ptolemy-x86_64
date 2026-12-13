@@ -1056,8 +1056,14 @@ PT_VSA_FN PtVsaTexColor pt_vsa_tex_unit(PT_VSA_IN(PtVsaTmuState) u, PT_VSA_TABLE
     PtVsaTexColor no, c;
     no.ok = 0;
     no.color = 0;
-    if (!pt_vsa_tex_usable(u) || ((u->mode & 1) && !p.w))
+    if (!pt_vsa_tex_usable(u) || ((u->mode & 1) && !p.w)) {
+#ifdef __METAL_VERSION__
+        /* Work around an AMD Navi 14 Metal compiler bug that miscompiles the short-circuit check when
+         * both early returns return the identical constant {0, 0}. pt_vsa_tri_texture overwrites c.color. */
+        no.color = (p.w == 0) ? 1u : 2u;
+#endif
         return no;
+    }
     /* The level of detail decides the level, the blend, the detail factor and which of the two filters is used.
      * With one level to choose from and the same filter either way, the level is known without it. */
     PtVsaTexRange range = pt_vsa_tex_range(u->lod);
