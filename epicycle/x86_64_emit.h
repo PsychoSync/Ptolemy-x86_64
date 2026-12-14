@@ -198,6 +198,12 @@ static inline void x64_ret(X64Buf *b) {
     x64_emit8(b, 0xC3);
 }
 
+static inline void x64_vmcall(X64Buf *b) {
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0x01);
+    x64_emit8(b, 0xC1);
+}
+
 static inline void x64_push_r64(X64Buf *b, int r) {
     if (r >= 8)
         x64_emit8(b, 0x41);
@@ -430,6 +436,13 @@ static inline void x64_movzx_r32_m16(X64Buf *b, int dst, int base, int32_t disp)
     x64_rex(b, 0, dst, 0, base);
     x64_emit8(b, 0x0F);
     x64_emit8(b, 0xB7);
+    x64_modrm_mem(b, dst, base, disp);
+}
+
+static inline void x64_movsx_r32_m16(X64Buf *b, int dst, int base, int32_t disp) {
+    x64_rex(b, 0, dst, 0, base);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xBF);
     x64_modrm_mem(b, dst, base, disp);
 }
 
@@ -916,6 +929,76 @@ static inline void x64_movbe_store64_sib(X64Buf *b, int base, int idx, int scale
         x64_mov_rr64(b, tmp, src);
         x64_bswap64(b, tmp);
         x64_mov_sib_mr64(b, base, idx, scale, disp, tmp);
+    }
+}
+
+static inline void x64_movbe_load16_m(X64Buf *b, int dst, int base, int32_t disp) {
+    if (b->has_movbe) {
+        x64_emit8(b, 0x66);
+        x64_rex(b, 0, dst, 0, base);
+        x64_emit8(b, 0x0F);
+        x64_emit8(b, 0x38);
+        x64_emit8(b, 0xF0);
+        x64_modrm_mem(b, dst, base, disp);
+    } else {
+        x64_movzx_r32_m16(b, dst, base, disp);
+        x64_rol_ri16(b, dst, 8);
+    }
+}
+
+static inline void x64_movbe_load64_m(X64Buf *b, int dst, int base, int32_t disp) {
+    if (b->has_movbe) {
+        x64_rex(b, 1, dst, 0, base);
+        x64_emit8(b, 0x0F);
+        x64_emit8(b, 0x38);
+        x64_emit8(b, 0xF0);
+        x64_modrm_mem(b, dst, base, disp);
+    } else {
+        x64_mov_rm64(b, dst, base, disp);
+        x64_bswap64(b, dst);
+    }
+}
+
+static inline void x64_movbe_store16_m(X64Buf *b, int base, int32_t disp, int src, int tmp) {
+    if (b->has_movbe) {
+        x64_emit8(b, 0x66);
+        x64_rex(b, 0, src, 0, base);
+        x64_emit8(b, 0x0F);
+        x64_emit8(b, 0x38);
+        x64_emit8(b, 0xF1);
+        x64_modrm_mem(b, src, base, disp);
+    } else {
+        x64_movzx_r32_r16(b, tmp, src);
+        x64_rol_ri16(b, tmp, 8);
+        x64_mov_mr16(b, base, disp, tmp);
+    }
+}
+
+static inline void x64_movbe_store32_m(X64Buf *b, int base, int32_t disp, int src, int tmp) {
+    if (b->has_movbe) {
+        x64_rex(b, 0, src, 0, base);
+        x64_emit8(b, 0x0F);
+        x64_emit8(b, 0x38);
+        x64_emit8(b, 0xF1);
+        x64_modrm_mem(b, src, base, disp);
+    } else {
+        x64_mov_rr32(b, tmp, src);
+        x64_bswap32(b, tmp);
+        x64_mov_mr32(b, base, disp, tmp);
+    }
+}
+
+static inline void x64_movbe_store64_m(X64Buf *b, int base, int32_t disp, int src, int tmp) {
+    if (b->has_movbe) {
+        x64_rex(b, 1, src, 0, base);
+        x64_emit8(b, 0x0F);
+        x64_emit8(b, 0x38);
+        x64_emit8(b, 0xF1);
+        x64_modrm_mem(b, src, base, disp);
+    } else {
+        x64_mov_rr64(b, tmp, src);
+        x64_bswap64(b, tmp);
+        x64_mov_mr64(b, base, disp, tmp);
     }
 }
 

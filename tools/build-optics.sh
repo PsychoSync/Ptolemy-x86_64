@@ -92,13 +92,13 @@ if [ "$ARCH" = "arm64" ]; then
 else
     clang -std=gnu11 -D_DARWIN_C_SOURCE -DPT_NO_MAIN $g5flags -O2 -Iinclude -I"$E" \
         src/firmware.c "$D"/export.o "$D"/agent.o "$D"/agent_guest.o "$D"/video_guest.o "$D"/video_macos.o -framework VideoToolbox \
-        "$E"/exec_interp_stub.c "$E"/jit_x86_64.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
+        "$E"/hvf_x86_64.c "$E"/jit_x86_64.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c $g5sources "$D"/libptdevices.a -force_load "$O/liboptics.a" $hvfobjs \
         "$D"/stand_window_macos.o "$D"/display_macos.o "$D"/guest_window_macos.o "$D"/net_macos.o "$D"/web_macos.o "$D"/antikythera_macos.o "$D"/antikythera_egress.o "$D"/antikythera_movie.o "$D"/font.o "$D"/font-html.o "$D"/camera_macos.o \
-        -framework CoreText -framework WebKit -framework Network -framework Carbon -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
+        -framework Hypervisor -framework CoreText -framework WebKit -framework Network -framework Carbon -framework AppKit -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation \
         -framework vmnet -framework ImageIO -framework CoreGraphics -framework AudioUnit -framework AudioToolbox -framework CoreAudio \
         -framework AVFoundation -framework CoreMedia -framework CoreVideo -lc++ \
         -Wl,-map,"$O/link.map" $icns $plist -o "$OUT"
-    codesign --force --sign - "$OUT"
+    codesign --force --sign - --entitlements "$E"/hv.entitlements "$OUT"
 fi
 if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     sh tools/check_R1.sh
@@ -181,7 +181,7 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     clang $CF -g -fsanitize=thread tests/optics-gpu-wait.c $CORE -o build/test-optics-gpu-wait
     TSAN_OPTIONS=halt_on_error=1 build/test-optics-gpu-wait 2>build/test-optics-gpu-wait.log || { cat build/test-optics-gpu-wait.log; exit 1; }
     TSAN_OPTIONS=halt_on_error=1 build/test-optics-gpu-wait held 2>>build/test-optics-gpu-wait.log || { cat build/test-optics-gpu-wait.log; exit 1; }
-    if [ "$ARCH" = "arm64" ]; then
+    if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "x86_64" ]; then
         # Fast VRAM on real HVF stage-2 protection; the argument run bypasses the protection (negative control).
         clang $CF tests/optics-guard-hvf.c $CORE "$P/cpu_access.c" "$P/cpu_guard.c" -framework Hypervisor -o build/test-optics-guard-hvf
         codesign --force --sign - --entitlements "$E"/hv.entitlements build/test-optics-guard-hvf

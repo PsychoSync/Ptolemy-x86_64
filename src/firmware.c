@@ -2544,7 +2544,7 @@ int interpreter = 0, audio = 0, product_boot = 0;
 #else
 int interpreter = 1, audio = 0, product_boot = 0;
 #endif
-int no_hvf = !PT_EXEC_HAS_HVF_JIT;
+int no_hvf = !(PT_EXEC_HAS_HVF_JIT || PT_EXEC_HAS_X86_64_JIT);
 unsigned ram_mb = 2048;
 const char *boot_device = NULL;
 unsigned seconds = 15;
@@ -2910,6 +2910,9 @@ static int machine(void) {
      * parallel (to tell a defect of the second CPU's bring-up from one of concurrency). */
     int two = getenv("PT_CPUS") && atoi(getenv("PT_CPUS")) == 2 && cpu_model && !cpu970 && !interpreter;
     pt_smp_init(1 + two, pt_env_flag("PT_SMP_SERIAL"), smp_boundary);
+#if PT_EXEC_HAS_X86_64_JIT
+    pt_hv_set_disabled(no_hvf || interpreter);
+#endif
     CPU *c = cpu0 = pt_hv_init(1);
     if (two) {
         cpu1 = pt_hv_add_cpu();

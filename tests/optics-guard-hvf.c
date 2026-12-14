@@ -18,7 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#if !defined(__x86_64__)
 #include <libkern/OSCacheControl.h>
+#else
+#include <Hypervisor/hv.h>
+#include <Hypervisor/hv_vmx.h>
+#endif
 
 #define CK(x)                                      \
     do {                                           \
@@ -37,8 +42,12 @@ enum {
     TEX = 0x10000,
     LANE = 0x14000
 };
+#if defined(__x86_64__)
+static hv_vcpuid_t vcpu;
+#else
 static hv_vcpu_t vcpu;
 static hv_vcpu_exit_t *vx;
+#endif
 
 /* Board side, as src/firmware.c does it. */
 static uint8_t *mapped;
@@ -115,6 +124,53 @@ static void own_surface(void) {
     assert(pt_r2_io_write_begin(io, SURF, 4096, &surf_own) == PT_R2_IO_OK);
 }
 
+#if defined(__x86_64__)
+static uint8_t *code;
+static uint64_t cap2ctrl(uint64_t cap, uint64_t desired) {
+    return (desired | (uint32_t)cap) & (uint32_t)(cap >> 32);
+}
+static hv_return_t wctrl(hv_vcpuid_t v, uint32_t f, hv_vmx_capability_t cap_id, uint64_t desired) {
+    uint64_t a0 = 0, a1 = ~0ULL;
+    if (hv_vmx_vcpu_get_cap_write_vmcs(v, f, &a0, &a1) == HV_SUCCESS)
+        return hv_vmx_vcpu_write_vmcs(v, f, (desired | a0) & a1);
+    uint64_t cap = 0;
+    CK(hv_vmx_read_capability(cap_id, &cap));
+    return hv_vmx_vcpu_write_vmcs(v, f, cap2ctrl(cap, desired));
+}
+enum { OP_LDR32 = 0, OP_STR32 = 16, OP_STR8 = 32 };
+static unsigned run(uint32_t op, uint64_t off) {
+    CK(hv_vcpu_write_register(vcpu, HV_X86_RDI, VRAM_IPA + off));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_RIP, CODE + op));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_RFLAGS, 0x2ULL));
+    unsigned faults = 0;
+    for (;;) {
+        CK(hv_vcpu_run_until(vcpu, HV_DEADLINE_FOREVER));
+        uint64_t reason = 0;
+        CK(hv_vmx_vcpu_read_vmcs(vcpu, VMCS_RO_EXIT_REASON, &reason));
+        reason &= 0xFFFFu;
+        if (reason == VMX_REASON_VMCALL)
+            return faults;
+        if (reason == VMX_REASON_IRQ || reason == VMX_REASON_VMX_TIMER_EXPIRED)
+            continue;
+        assert(reason == VMX_REASON_EPT_VIOLATION);
+        uint64_t gpa = 0, qual = 0, gva = 0, at = 0;
+        CK(hv_vmx_vcpu_read_vmcs(vcpu, VMCS_GUEST_PHYSICAL_ADDRESS, &gpa));
+        CK(hv_vmx_vcpu_read_vmcs(vcpu, VMCS_RO_EXIT_QUALIFIC, &qual));
+        CK(hv_vmx_vcpu_read_vmcs(vcpu, VMCS_RO_GUEST_LIN_ADDR, &gva));
+        CK(hv_vcpu_read_register(vcpu, HV_X86_RIP, &at));
+        assert(route && gpa >= VRAM_IPA);
+        faults++;
+        assert(faults < 8);
+        int g = route(route_device, gpa - VRAM_IPA, gva, (qual & 2) ? 1 : 0, at, 0);
+        assert(g == 1);
+    }
+}
+static uint64_t x(unsigned r) {
+    uint64_t v = 0;
+    CK(hv_vcpu_read_register(vcpu, r == 1 ? HV_X86_RCX : HV_X86_RDX, &v));
+    return v;
+}
+#else
 static uint32_t *code;
 static unsigned slot;
 /* Run one instruction (then brk #0) with x0 = VRAM_IPA+off; stage-2 faults go through the product route. */
@@ -161,6 +217,7 @@ static uint64_t x(unsigned r) {
     CK(hv_vcpu_get_reg(vcpu, HV_REG_X0 + r, &v));
     return v;
 }
+#endif
 static void gpu_write(uint64_t off, const char *b) {
     assert(optics_frontend_gpu_write(dev, off, b, 4));
 }
@@ -183,6 +240,149 @@ int main(int argc, char **argv) {
            1); /* the default; a caller's =0 (diagnostic switch) must not turn this test into a no-op */
     static const OpticsExecutor ex = {.materialize = materialize};
     optics_frontend_set_executor(&ex);
+#if defined(__x86_64__)
+    CK(hv_vm_create(HV_VM_DEFAULT));
+    uint8_t *low = mmap(NULL, 0x40000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    assert(low != MAP_FAILED);
+    CK(hv_vm_map(low, 0, 0x40000, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    code = low + CODE;
+    /* Stubs at CODE+0 (mov ecx, [rdi]; vmcall), +16 (mov [rdi], edx; vmcall), +32 (mov [rdi], dl; vmcall) */
+    memcpy(code + OP_LDR32, "\x8B\x0F\x0F\x01\xC1", 5);
+    memcpy(code + OP_STR32, "\x89\x17\x0F\x01\xC1", 5);
+    memcpy(code + OP_STR8, "\x88\x17\x0F\x01\xC1", 5);
+    /* GDT + TSS at VEC (0x20000); 2 MiB identity page tables at PT (0x30000) */
+    uint64_t *gdt = (uint64_t *)(low + VEC);
+    gdt[1] = 0x00AF9A000000FFFFULL;
+    gdt[2] = 0x00CF92000000FFFFULL;
+    uint64_t tss = VEC + 0x100;
+    gdt[3] = 0x00008B0000000067ULL | ((tss & 0x00FFFFFFULL) << 16) | ((tss & 0xFF000000ULL) << 32);
+    *(uint16_t *)(low + tss + 102) = 104;
+    uint64_t *pml4 = (uint64_t *)(low + PT);
+    uint64_t *pdpt = (uint64_t *)(low + PT + 0x1000);
+    uint64_t *pd0 = (uint64_t *)(low + PT + 0x2000);
+    uint64_t *pd2 = (uint64_t *)(low + PT + 0x3000);
+    pml4[0] = (PT + 0x1000) | 3ULL;
+    pdpt[0] = (PT + 0x2000) | 3ULL;
+    pdpt[2] = (PT + 0x3000) | 3ULL;
+    for (uint64_t i = 0; i < 512; i++) {
+        pd0[i] = (i << 21) | 0x83ULL;
+        pd2[i] = ((2ULL << 30) | (i << 21)) | 0x83ULL;
+    }
+    uint8_t *ram = calloc(1, 1 << 20);
+    assert(ram);
+    PtRadeonConfig c = {.ram = {ram, 1 << 20, NULL},
+                        .direct_map = board_map,
+                        .vram_protect = board_protect,
+                        .vram_guard = board_guard};
+    assert(!pt_radeon_create(&dev, &c));
+    mmio(0x0b00, 2u << 20); /* SURFACE_CNTL: aperture 0 32-bit swap; the view is mapped, all closed */
+    assert(mapped && route);
+    CK(hv_vcpu_create(&vcpu, HV_VCPU_DEFAULT));
+    static const uint32_t native_msrs[] = {
+            HV_MSR_IA32_STAR, HV_MSR_IA32_LSTAR, HV_MSR_IA32_CSTAR, HV_MSR_IA32_FMASK, HV_MSR_IA32_FS_BASE,
+            HV_MSR_IA32_GS_BASE, HV_MSR_IA32_KERNEL_GS_BASE, HV_MSR_IA32_SYSENTER_CS, HV_MSR_IA32_SYSENTER_ESP,
+            HV_MSR_IA32_SYSENTER_EIP};
+    for (size_t i = 0; i < sizeof native_msrs / sizeof native_msrs[0]; i++)
+        CK(hv_vcpu_enable_native_msr(vcpu, native_msrs[i], 1));
+    CK(wctrl(vcpu, VMCS_CTRL_PIN_BASED, HV_VMX_CAP_PINBASED, 0));
+    CK(wctrl(vcpu, VMCS_CTRL_CPU_BASED, HV_VMX_CAP_PROCBASED, CPU_BASED_HLT | CPU_BASED_SECONDARY_CTLS));
+    CK(wctrl(vcpu, VMCS_CTRL_CPU_BASED2, HV_VMX_CAP_PROCBASED2, CPU_BASED2_EPT | CPU_BASED2_UNRESTRICTED));
+    CK(wctrl(vcpu, VMCS_CTRL_VMENTRY_CONTROLS, HV_VMX_CAP_ENTRY, VMENTRY_GUEST_IA32E | VMENTRY_LOAD_EFER));
+    CK(wctrl(vcpu, VMCS_CTRL_VMEXIT_CONTROLS, HV_VMX_CAP_EXIT,
+             VMEXIT_HOST_IA32E | VMEXIT_SAVE_EFER | VMEXIT_LOAD_EFER));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_CTRL_EXC_BITMAP, (1u << 14) | (1u << 13) | (1u << 6)));
+    uint64_t cr0 = 0x80050033ULL, cr4 = (1u << 5) | (1u << 6) | (1u << 9) | (1u << 10) | (1u << 13), f0 = 0, f1 = ~0ULL;
+    if (hv_vmx_read_capability(HV_VMX_CAP_CR0_FIXED0, &f0) == HV_SUCCESS &&
+        hv_vmx_read_capability(HV_VMX_CAP_CR0_FIXED1, &f1) == HV_SUCCESS)
+        cr0 = (cr0 | f0) & f1;
+    if (hv_vmx_read_capability(HV_VMX_CAP_CR4_FIXED0, &f0) == HV_SUCCESS &&
+        hv_vmx_read_capability(HV_VMX_CAP_CR4_FIXED1, &f1) == HV_SUCCESS)
+        cr4 = (cr4 | f0) & f1;
+    CK(wctrl(vcpu, VMCS_GUEST_CR0, HV_VMX_CAP_CR0_FIXED0, cr0));
+    CK(wctrl(vcpu, VMCS_GUEST_CR4, HV_VMX_CAP_CR4_FIXED0, cr4));
+    CK(hv_vmx_vcpu_read_vmcs(vcpu, VMCS_GUEST_CR0, &cr0));
+    CK(hv_vmx_vcpu_read_vmcs(vcpu, VMCS_GUEST_CR4, &cr4));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_CR0, cr0));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_CR4, cr4));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_CR3, PT));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_CR0, cr0));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_CR4, cr4));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_CR3, PT));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_IA32_EFER, 0x500ULL));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_CS, 0x08));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_CS_LIMIT, 0xFFFFFFFFu));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_CS_AR, 0xA09Bu));
+    static const hv_x86_reg_t dregs[] = {HV_X86_DS, HV_X86_ES, HV_X86_FS, HV_X86_GS, HV_X86_SS};
+    static const uint32_t dlim[] = {VMCS_GUEST_DS_LIMIT, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_FS_LIMIT,
+                                    VMCS_GUEST_GS_LIMIT, VMCS_GUEST_SS_LIMIT};
+    static const uint32_t dar[] = {VMCS_GUEST_DS_AR, VMCS_GUEST_ES_AR, VMCS_GUEST_FS_AR,
+                                   VMCS_GUEST_GS_AR, VMCS_GUEST_SS_AR};
+    for (int i = 0; i < 5; i++) {
+        CK(hv_vcpu_write_register(vcpu, dregs[i], 0x10));
+        CK(hv_vmx_vcpu_write_vmcs(vcpu, dlim[i], 0xFFFFFFFFu));
+        CK(hv_vmx_vcpu_write_vmcs(vcpu, dar[i], 0xC093u));
+    }
+    CK(hv_vcpu_write_register(vcpu, HV_X86_TR, 0x18));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_TR_BASE, tss));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_TR_LIMIT, 0x67u));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_TR_AR, 0x008Bu));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_LDTR_AR, 0x10000u));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_GDTR_BASE, VEC));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_GDTR_LIMIT, 0x27u));
+    CK(hv_vmx_vcpu_write_vmcs(vcpu, VMCS_GUEST_DR7, 0x400ULL));
+    unsigned f;
+    gpu_write(0, "\x04\x03\x02\x01");
+    f = run(OP_LDR32, 0);
+    if (bypass) {
+        printf("optics-guard-hvf negative control: read %#llx after %u faults (%s)\n", (unsigned long long)x(1), f,
+               x(1) == 0x04030201u ? "UNEXPECTED" : "stale, detected");
+        return x(1) == 0x04030201u ? 1 : 0;
+    }
+    assert(f == 1 && x(1) == 0x04030201u);
+    f = run(OP_LDR32, 0);
+    assert(f == 0 && x(1) == 0x04030201u);
+    CK(hv_vcpu_write_register(vcpu, HV_X86_RDX, 0x0a0b0c0du));
+    f = run(OP_STR32, 4);
+    assert(f == 1);
+    assert(gpu_is(4, "\x0a\x0b\x0c\x0d"));
+    f = run(OP_LDR32, 4);
+    assert(f == 1 && x(1) == 0x0a0b0c0du);
+    own_surface();
+    f = run(OP_LDR32, SURF);
+    assert(f == 1 && x(1) == 0xa5a5a5a5u && exports == 1);
+    PtR2Io *io = optics_frontend_io(dev);
+    PtR2IoToken snap;
+    assert(pt_r2_io_snapshot(io, TEX, 16, &snap) == PT_R2_IO_OK && pt_r2_io_snapshot_valid(io, snap));
+    CK(hv_vcpu_write_register(vcpu, HV_X86_RDX, 0x5a));
+    f = run(OP_STR8, TEX);
+    assert(f == 1);
+    assert(pt_r2_io_snapshot_valid(io, snap));
+    assert(gpu_is(TEX & ~3u, "\0\0\0\x5a"));
+    assert(!pt_r2_io_snapshot_valid(io, snap));
+    pt_r2_io_release(io, snap);
+    CK(hv_vcpu_write_register(vcpu, HV_X86_RDX, 0x11223344));
+    f = run(OP_STR32, LANE);
+    assert(f == 1);
+    mmio(0x0b00, 0);
+    assert(gpu_is(LANE, "\x11\x22\x33\x44"));
+    f = run(OP_LDR32, LANE);
+    assert(f == 1 && x(1) == 0x44332211u);
+    OpticsFrontendStats s;
+    optics_frontend_stats(dev, &s);
+    printf("optics-guard-hvf: ok: CPU view faults %llu, written granules returned %llu, late syncs %llu, exports %u\n",
+           (unsigned long long)s.guard_faults, (unsigned long long)s.guard_groups, (unsigned long long)s.guard_emulated,
+           exports);
+    if (surf_watch.id)
+        pt_r2_io_release(io, surf_watch);
+    if (tex_watch.id)
+        pt_r2_io_release(io, tex_watch);
+    if (surf_own.id)
+        pt_r2_io_write_abort(io, surf_own);
+    pt_radeon_close(dev);
+    CK(hv_vcpu_destroy(vcpu));
+    CK(hv_vm_destroy());
+    return 0;
+#else
     CK(hv_vm_create(NULL));
     uint8_t *low = mmap(NULL, 0x40000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     assert(low != MAP_FAILED);
@@ -269,4 +469,5 @@ int main(int argc, char **argv) {
     CK(hv_vcpu_destroy(vcpu));
     CK(hv_vm_destroy());
     return 0;
+#endif
 }

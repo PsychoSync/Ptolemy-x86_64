@@ -182,40 +182,36 @@ static void assert_cpu_equal(const char *name, const CPU *ref, const CPU *dut, c
     }
 }
 
+static CPU *g_ref, *g_dut;
+static uint8_t *g_ref_ram, *g_dut_ram;
+static int g_use_hvf;
+
 static void run_diff(const char *name, const uint32_t *insns, size_t ninsns, void (*setup)(CPU *, uint8_t *),
                      int flush_first) {
-    static CPU *ref, *dut;
-    static uint8_t *ref_ram, *dut_ram;
-    if (!ref) {
-        ref = calloc(1, sizeof *ref);
-        dut = calloc(1, sizeof *dut);
-        ref_ram = alloc_ram();
-        dut_ram = alloc_ram();
-    }
     if (flush_first)
         pt_x64_jit_flush();
 
-    init_cpu_common(ref, ref_ram, setup);
-    memcpy(dut, ref, sizeof *dut);
-    memcpy(dut_ram, ref_ram, RAM_BYTES);
-    dut->mem = dut_ram;
-    dut->preg[0] = (PRegion){0, RAM_BYTES, dut_ram, 0};
+    init_cpu_common(g_ref, g_ref_ram, setup);
+    memcpy(g_dut, g_ref, sizeof *g_dut);
+    memcpy(g_dut_ram, g_ref_ram, RAM_BYTES);
+    g_dut->mem = g_dut_ram;
+    g_dut->preg[0] = (PRegion){0, RAM_BYTES, g_dut_ram, 0};
     if (insns && ninsns) {
-        write_insns_halt(ref_ram, CODE_BASE, insns, ninsns);
-        write_insns_halt(dut_ram, CODE_BASE, insns, ninsns);
+        write_insns_halt(g_ref_ram, CODE_BASE, insns, ninsns);
+        write_insns_halt(g_dut_ram, CODE_BASE, insns, ninsns);
     }
 
     int steps = 0;
-    while (!ref->halted && steps++ < MAX_STEPS)
-        interp_step(ref);
-    ppc_fp_settle(ref);
-    if (!ref->halted) {
-        fprintf(stderr, "FAIL [%s]: interpreter did not halt within %d steps (pc=%08x)\n", name, MAX_STEPS, ref->pc);
+    while (!g_ref->halted && steps++ < MAX_STEPS)
+        interp_step(g_ref);
+    ppc_fp_settle(g_ref);
+    if (!g_ref->halted) {
+        fprintf(stderr, "FAIL [%s]: interpreter did not halt within %d steps (pc=%08x)\n", name, MAX_STEPS, g_ref->pc);
         abort();
     }
 
-    jit_run(dut);
-    assert_cpu_equal(name, ref, dut, ref_ram, dut_ram);
+    jit_run(g_dut);
+    assert_cpu_equal(name, g_ref, g_dut, g_ref_ram, g_dut_ram);
 }
 
 /* --- Seed helpers --- */
@@ -470,12 +466,14 @@ static void setup_vram_guard(CPU *c, uint8_t *ram) {
 }
 
 static void test_protected_vram_coherency(void) {
-    CPU *ref = calloc(1, sizeof *ref), *dut = calloc(1, sizeof *dut);
-    uint8_t *ref_ram = alloc_ram(), *dut_ram = alloc_ram();
+    CPU *ref = g_ref, *dut = g_dut;
+    uint8_t *ref_ram = g_ref_ram, *dut_ram = g_dut_ram;
 
     pt_x64_jit_flush();
-    pt_hv_unmap(0, 0x100000u);
-    pt_hv_map(dut_ram + VRAM_BASE, VRAM_BASE, 0x4000u, 0);
+    if (!g_use_hvf) {
+        pt_hv_unmap(0, 0x100000u);
+        pt_hv_map(dut_ram + VRAM_BASE, VRAM_BASE, 0x4000u, 0);
+    }
 
     const uint32_t prog[] = {
             insn_d(15, 3, 0, VRAM_BASE >> 16),          /* lis r3, 0x4 -> 0x40000 (unguarded) */
@@ -493,7 +491,10 @@ static void test_protected_vram_coherency(void) {
 
     /* Phase A: both pages unprotected (0 guard hits) */
     init_cpu_common(ref, ref_ram, setup_vram_guard);
-    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    memcpy(dut, ref, sizeof *dut);
+    memcpy(dut_ram, ref_ram, RAM_BYTES);
+    dut->mem = dut_ram;
+    dut->preg[0] = (PRegion){0, RAM_BYTES, dut_ram, 0};
     write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     g_guard_hits = 0;
@@ -507,7 +508,10 @@ static void test_protected_vram_coherency(void) {
     /* Phase B: protect 0x41000 with prot=0 -> every single load & store (16 total) MUST trap! */
     pt_hv_protect(VRAM_BASE + 0x1000u, 0x1000u, 0);
     init_cpu_common(ref, ref_ram, setup_vram_guard);
-    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    memcpy(dut, ref, sizeof *dut);
+    memcpy(dut_ram, ref_ram, RAM_BYTES);
+    dut->mem = dut_ram;
+    dut->preg[0] = (PRegion){0, RAM_BYTES, dut_ram, 0};
     write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     g_guard_hits = 0;
@@ -521,7 +525,10 @@ static void test_protected_vram_coherency(void) {
     /* Phase C: prot=1 (RO) -> 8 write traps, 0 read traps */
     pt_hv_protect(VRAM_BASE + 0x1000u, 0x1000u, 1);
     init_cpu_common(ref, ref_ram, setup_vram_guard);
-    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    memcpy(dut, ref, sizeof *dut);
+    memcpy(dut_ram, ref_ram, RAM_BYTES);
+    dut->mem = dut_ram;
+    dut->preg[0] = (PRegion){0, RAM_BYTES, dut_ram, 0};
     write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     g_guard_hits = 0;
@@ -535,7 +542,10 @@ static void test_protected_vram_coherency(void) {
     /* Phase D: unprotect (prot=3) -> 0 traps again */
     pt_hv_protect(VRAM_BASE + 0x1000u, 0x1000u, 3);
     init_cpu_common(ref, ref_ram, setup_vram_guard);
-    init_cpu_common(dut, dut_ram, setup_vram_guard);
+    memcpy(dut, ref, sizeof *dut);
+    memcpy(dut_ram, ref_ram, RAM_BYTES);
+    dut->mem = dut_ram;
+    dut->preg[0] = (PRegion){0, RAM_BYTES, dut_ram, 0};
     write_insns_halt(ref_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     write_insns_halt(dut_ram, CODE_BASE, prog, sizeof prog / sizeof prog[0]);
     g_guard_hits = 0;
@@ -546,11 +556,48 @@ static void test_protected_vram_coherency(void) {
     assert(g_guard_hits == 0);
     assert_cpu_equal("vram_unprotected_restored", ref, dut, ref_ram, dut_ram);
 
-    pt_hv_unmap(VRAM_BASE, 0x4000u);
-    free(ref_ram);
-    free(dut_ram);
-    free(ref);
-    free(dut);
+    if (!g_use_hvf)
+        pt_hv_unmap(VRAM_BASE, 0x4000u);
+}
+
+static uint8_t g_mmio_mem[2][64];
+static void test_env_mmio(CPU *c, uint32_t pa, uint8_t *buf, int bytes, int store) {
+    int slot = (c == g_ref) ? 0 : 1;
+    uint32_t off = pa & 63u;
+    if (store)
+        memcpy(g_mmio_mem[slot] + off, buf, (size_t)bytes);
+    else
+        memcpy(buf, g_mmio_mem[slot] + off, (size_t)bytes);
+}
+
+static void setup_mmio_ept(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    memset(g_mmio_mem, 0, sizeof g_mmio_mem);
+    for (int i = 0; i < 64; i++)
+        g_mmio_mem[0][i] = g_mmio_mem[1][i] = (uint8_t)(0x20u + i);
+    c->env_mmio = test_env_mmio;
+}
+
+static void test_mmio_ept(void) {
+    const uint32_t prog[] = {
+            insn_d(15, 3, 0, (int32_t)(int16_t)0xF000u), /* lis r3, 0xF000 -> unmapped MMIO PA */
+            insn_d(34, 16, 3, 3),                         /* lbz r16, 3(r3) */
+            insn_d(40, 17, 3, 4),                         /* lhz r17, 4(r3) */
+            insn_d(42, 18, 3, 6),                         /* lha r18, 6(r3) */
+            insn_d(33, 19, 3, 8),                         /* lwzu r19, 8(r3) */
+            insn_d(37, 5, 3, 8),                          /* stwu r5, 8(r3) */
+            insn_d(44, 6, 3, 4),                          /* sth r6, 4(r3) */
+            insn_d(38, 12, 3, 1),                         /* stb r12, 1(r3) */
+            insn_d(14, 4, 0, 16),                         /* li r4, 16 */
+            insn_x(31, 20, 3, 4, 534, 0),                 /* lwbrx r20, r3, r4 */
+            insn_x(31, 21, 3, 4, 790, 0),                 /* lhbrx r21, r3, r4 */
+            insn_x(31, 5, 3, 4, 662, 0),                  /* stwbrx r5, r3, r4 */
+            insn_x(31, 6, 3, 4, 918, 0),                  /* sthbrx r6, r3, r4 */
+            insn_d(32, 22, 3, 16),                        /* lwz r22, 16(r3) */
+            insn_d(32, 23, 3, 0),                         /* lwz r23, 0(r3) */
+    };
+    run_diff("mmio_ept_rw", prog, sizeof prog / sizeof prog[0], setup_mmio_ept, 1);
+    assert(memcmp(g_mmio_mem[0], g_mmio_mem[1], 64) == 0);
 }
 
 static void test_smc_icbi_tlbie(void) {
@@ -818,19 +865,35 @@ static void test_random_stress(void) {
     }
 }
 
-int main(void) {
-    printf("x86_64-jit-diff: starting (PT_MAXBLK=%s, PT_NOLINK=%s)...\n",
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--hvf"))
+            g_use_hvf = 1;
+    }
+    pt_hv_set_disabled(!g_use_hvf);
+    g_dut = pt_hv_init(1);
+    if (g_use_hvf)
+        assert(pt_x64_hvf_active() == 1);
+    g_ref = calloc(1, sizeof *g_ref);
+    g_ref_ram = alloc_ram();
+    g_dut_ram = alloc_ram();
+    if (g_use_hvf)
+        pt_hv_map(g_dut_ram, 0, RAM_BYTES, 0);
+
+    printf("x86_64-jit-diff: starting (%s, PT_MAXBLK=%s, PT_NOLINK=%s)...\n",
+           g_use_hvf ? "HVF" : "userspace",
            getenv("PT_MAXBLK") ? getenv("PT_MAXBLK") : "default",
            getenv("PT_NOLINK") ? getenv("PT_NOLINK") : "0");
     test_integer_alu();
     test_cr_spr_branch();
     test_mem_and_mmu();
     test_protected_vram_coherency();
+    test_mmio_ept();
     test_smc_icbi_tlbie();
     test_tlbie_diff();
     test_scalar_fp();
     test_exceptions_and_fallbacks();
     test_random_stress();
-    printf("x86_64-jit-diff: ALL PASSED\n");
+    printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }
