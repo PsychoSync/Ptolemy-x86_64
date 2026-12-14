@@ -654,6 +654,42 @@ static void setup_tlbie(CPU *c, uint8_t *ram) {
     c->gpr[29] = (DATA_BASE + 0x3000u) | 2u; /* RW PA 0x23000 */
 }
 
+static void setup_tlbie_high_page(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint32_t vsid = 0x000ABC00u & 0xFFFFFFu;
+    uint32_t ea = 0x10356000u;
+    uint32_t api = (ea >> 22) & 0x3Fu;
+    uint32_t hash = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    uint32_t pte_addr = HTAB_BASE + hash * 64u;
+    wbe32(ram + pte_addr, 0x80000000u | (vsid << 7) | api);
+    wbe32(ram + pte_addr + 4, (DATA_BASE + 0x2000u) | 2u); /* Initially RW PA 0x22000 */
+    wbe32(ram + DATA_BASE + 0x2004u, 0xAAAAAAAAu);
+    wbe32(ram + DATA_BASE + 0x3004u, 0xBBBBBBBBu);
+    c->gpr[28] = 0x80000000u + pte_addr;
+    c->gpr[29] = (DATA_BASE + 0x3000u) | 2u; /* Remap to RW PA 0x23000 */
+}
+
+static void setup_cr3_vpid(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    const uint32_t ea = DATA_BASE + 0x4000u; /* 0x00024000 in segment 0 */
+    const uint32_t vsid1 = 0x00011100u;
+    const uint32_t vsid2 = 0x00022200u;
+    const uint32_t api = (ea >> 22) & 0x3Fu;
+    uint32_t h1 = (vsid1 ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    uint32_t h2 = (vsid2 ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    wbe32(ram + HTAB_BASE + h1 * 64u, 0x80000000u | (vsid1 << 7) | api);
+    wbe32(ram + HTAB_BASE + h1 * 64u + 4, (DATA_BASE + 0x5000u) | 2u);
+    wbe32(ram + HTAB_BASE + h2 * 64u, 0x80000000u | (vsid2 << 7) | api);
+    wbe32(ram + HTAB_BASE + h2 * 64u + 4, (DATA_BASE + 0x6000u) | 2u);
+    wbe32(ram + DATA_BASE + 0x4000u, 0x22222222u); /* Real mode PA0 */
+    wbe32(ram + DATA_BASE + 0x5000u, 0x11111111u); /* VSID1 PA1 */
+    wbe32(ram + DATA_BASE + 0x6000u, 0x33333333u); /* VSID2 PA2 */
+    c->sr[0] = vsid1;
+    c->gpr[28] = vsid1;
+    c->gpr[29] = vsid2;
+    c->gpr[30] = ea;
+}
+
 static void test_tlbie_diff(void) {
     const uint32_t tlbie_prog[] = {
             insn_x(31, 16, 0, 0, 83, 0),      /* mfmsr r16 */
@@ -669,6 +705,26 @@ static void test_tlbie_diff(void) {
             insn_d(32, 19, 4, 0),             /* re-read VA -> 0x11223344 */
     };
     run_diff("mmu_tlbie_invalidate", tlbie_prog, sizeof tlbie_prog / sizeof tlbie_prog[0], setup_tlbie, 1);
+
+    /* 7447A 64-set indexed tlbie with high EA bits zeroed (`ea & 0x3F000`) remapping a high page (>= 0x40000). */
+    const uint32_t tlbie_high_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),      /* mfmsr r16 */
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),     /* mtmsr r16 (DR=1) */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_d(15, 4, 0, 0x1035),
+            insn_d(24, 4, 4, 0x6000),         /* r4 = 0x10356000 (set 0x16) */
+            insn_d(32, 18, 4, 0),             /* warm shadow PTE -> 0xCAFEBABE */
+            insn_d(36, 29, 28, 4),            /* update HTAB PTE PA to 0x23000 */
+            insn_d(15, 5, 0, 0x0001),
+            insn_d(24, 5, 5, 0x6000),         /* r5 = 0x00016000 (only 6-bit set 0x16) */
+            insn_x(31, 0, 0, 5, 306, 0),      /* tlbie r5 */
+            insn_x(31, 0, 0, 0, 598, 0),      /* sync */
+            insn_d(32, 19, 4, 0),             /* must read 0x11223344 from 0x23000 */
+            insn_d(36, 19, 4, 4),             /* must write 0x23004, leaving 0x22004 untouched */
+    };
+    run_diff("tlbie_7447a_high_page_remap", tlbie_high_prog, sizeof tlbie_high_prog / sizeof tlbie_high_prog[0],
+             setup_tlbie_high_page, 1);
 
     /* mtsr test: switch SR1 from 0xABC (0x22000=0xCAFEBABE) to 0xDEF (0x23000=0x11223344) */
     const uint32_t mtsr_prog[] = {
@@ -686,6 +742,37 @@ static void test_tlbie_diff(void) {
             insn_d(32, 19, 4, 0),             /* read under SR1=0xDEF -> 0x11223344 */
     };
     run_diff("mmu_mtsr_invalidate", mtsr_prog, sizeof mtsr_prog / sizeof mtsr_prog[0], setup_mem_mmu, 1);
+
+    /* VPID linear TLB flush across cached CR3 transitions (real_root <-> dr1_slot1 <-> dr1_slot2). */
+    const uint32_t vpid_prog[] = {
+            insn_x(31, 20, 0, 0, 83, 0),                      /* mfmsr r20 (DR=0) */
+            insn_d(24, 20, 21, MSR_DR),                       /* ori r21, r20, MSR_DR */
+            insn_x(31, 21, 0, 0, 146, 0),                     /* mtmsr r21 (DR=1, SR0=VSID1) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 3, 30, 0),                             /* r3 = 0x11111111 */
+            insn_x(31, 20, 0, 0, 146, 0),                     /* mtmsr r20 (DR=0) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 4, 30, 0),                             /* r4 = 0x22222222 */
+            insn_x(31, 21, 0, 0, 146, 0),                     /* mtmsr r21 (DR=1, slot1 hit) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 5, 30, 0),                             /* r5 = 0x11111111 */
+            (31u << 26) | (29u << 21) | (0u << 16) | (210u << 1), /* mtsr 0, r29 (VSID2) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 6, 30, 0),                             /* r6 = 0x33333333 */
+            (31u << 26) | (28u << 21) | (0u << 16) | (210u << 1), /* mtsr 0, r28 (slot1 hit) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 7, 30, 0),                             /* r7 = 0x11111111 */
+            (31u << 26) | (29u << 21) | (0u << 16) | (210u << 1), /* mtsr 0, r29 (slot2 hit) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 8, 30, 0),                             /* r8 = 0x33333333 */
+            insn_x(31, 20, 0, 0, 146, 0),                     /* mtmsr r20 (DR=0, real_root hit) */
+            insn_xl(0, 0, 150, 0),                            /* isync */
+            insn_d(32, 9, 30, 0),                             /* r9 = 0x22222222 */
+    };
+    run_diff("cr3_switch_vpid_tlb_flush", vpid_prog, sizeof vpid_prog / sizeof vpid_prog[0], setup_cr3_vpid, 1);
+    assert(g_ref->gpr[3] == 0x11111111u && g_ref->gpr[4] == 0x22222222u && g_ref->gpr[5] == 0x11111111u &&
+           g_ref->gpr[6] == 0x33333333u && g_ref->gpr[7] == 0x11111111u && g_ref->gpr[8] == 0x33333333u &&
+           g_ref->gpr[9] == 0x22222222u);
 }
 
 static void setup_fp(CPU *c, uint8_t *ram) {
@@ -901,6 +988,18 @@ static void test_vmx_suites(void) {
             insn_x(31, 23, 21, 22, 103, 0),   /* lvx v23, r21, r22 -> DSI 0x300! */
     };
     run_diff("vmx_dsi_dirty_xmm_flush", dsi_prog, sizeof dsi_prog / sizeof dsi_prog[0], setup_vmx_dsi, 1);
+
+    /* Faulting lvx whose target vD is already dirty in the XMM cache must flush the prior value first. */
+    const uint32_t lvx_fault_dirty_vd_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),     /* mtmsr DR=1 */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_v(20, 1, 2, 0x404, 0),       /* vand v20 -> dirty v20 in XMM */
+            insn_x(31, 20, 21, 22, 103, 0),   /* lvx v20, r21, r22 -> DSI 0x300 */
+    };
+    run_diff("vmx_lvx_fault_dirty_vd", lvx_fault_dirty_vd_prog,
+             sizeof lvx_fault_dirty_vd_prog / sizeof lvx_fault_dirty_vd_prog[0], setup_vmx_dsi, 1);
 
     /* Untaken conditional bclr / bcctr must preserve dirty GPR + VR cache slots across fallthrough */
     const uint32_t untaken_bclr_prog[] = {

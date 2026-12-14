@@ -416,6 +416,29 @@ static void unmap_va_page(X64Cr3Slot *slot, uint32_t va_page) {
         pt[(va_page >> 12) & 511u] = 0;
 }
 
+static void unmap_tlb_set(X64Cr3Slot *slot, uint32_t set) {
+    if (!slot->pdpt)
+        return;
+    for (uint32_t g = 0; g < 4; g++) {
+        uint64_t pdpte = slot->pdpt[g];
+        if (!(pdpte & PTE_P))
+            continue;
+        uint64_t *pd = (uint64_t *)eng_gpa_to_host(pdpte & ~0xFFFULL);
+        if (!pd)
+            continue;
+        for (uint32_t pdi = 0; pdi < 512; pdi++) {
+            uint64_t pde = pd[pdi];
+            if (!(pde & PTE_P))
+                continue;
+            uint64_t *pt = (uint64_t *)eng_gpa_to_host(pde & ~0xFFFULL);
+            if (!pt)
+                continue;
+            for (uint32_t k = 0; k < 8; k++)
+                pt[set + (k << 6)] = 0;
+        }
+    }
+}
+
 void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
     if (!hvf_active)
         return;
@@ -433,12 +456,19 @@ void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
                 vs->dr1_slots[i].pt_gen = 0;
         } else {
             for (uint32_t i = 0; i < c->tlbie_n; i++) {
-                uint32_t off28 = c->tlbie_ea[i] & 0x0FFFF000u;
-                for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
-                    if (!vs->dr1_slots[s].pt_gen)
-                        continue;
-                    for (uint32_t seg = 0; seg < 16; seg++)
-                        unmap_va_page(&vs->dr1_slots[s], (seg << 28) | off28);
+                uint32_t entry = c->tlbie_ea[i];
+                if (entry & 1u) {
+                    uint32_t va_page = entry & ~0xFFFu;
+                    for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
+                        if (vs->dr1_slots[s].pt_gen)
+                            unmap_va_page(&vs->dr1_slots[s], va_page);
+                    }
+                } else {
+                    uint32_t set = (entry >> 12) & 63u;
+                    for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
+                        if (vs->dr1_slots[s].pt_gen)
+                            unmap_tlb_set(&vs->dr1_slots[s], set);
+                    }
                 }
             }
         }
@@ -839,6 +869,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
         vs->current_cr3 = slot->pml4_gpa;
         hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, slot->pml4_gpa);
         hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, slot->pml4_gpa);
+        need_tlbi = 1;
         atomic_fetch_add(&st_cr3_switches, 1);
     }
     if (need_tlbi)
@@ -980,6 +1011,14 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     exit(3);
                 }
                 flush_vcpu_dirty_slots(c, vs, ms);
+                if (why & 0x08000000u) {
+                    uint32_t va_page = ea & ~0xFFFu;
+                    for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
+                        if (vs->dr1_slots[s].pt_gen)
+                            unmap_va_page(&vs->dr1_slots[s], va_page);
+                    }
+                    hv_vcpu_invalidate_tlb(vs->vcpu);
+                }
                 c->pc = ms->ppc_pc;
                 c->icount += ms->icount_done + 1;
                 ppc_mmu_fault(c, ea, is_write, why);

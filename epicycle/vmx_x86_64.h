@@ -56,6 +56,8 @@ static inline int vr_write_nodirty(X64Ctx *ctx, int v, int *out_slot) {
     int s = vr_find(ctx, v);
     if (s < 0)
         s = vr_alloc_slot(ctx);
+    else if (ctx->vr_slot_dirty[s])
+        x64_movdqa_mx(&ctx->b, X64_RBP, VR_OFF(v), kVrPool[s]);
     ctx->vr_slot_guest[s] = (int8_t)v;
     ctx->vr_slot_dirty[s] = 0;
     ctx->vr_slot_age[s] = ++ctx->vr_tick;
