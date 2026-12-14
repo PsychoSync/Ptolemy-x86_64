@@ -258,8 +258,11 @@ int pt_devices_macio(PtDevices *d, uint32_t at, uint8_t *p, unsigned n, int writ
         return 0;
     }
     if (at >= 0x20000 && at < 0x22000) {
-        int e = pt_ata_mmio(&d->ata[(at - 0x20000) / 4096], at & 4095, p, n, write);
-        d->service_requested = 1;
+        PtAta *ata = &d->ata[(at - 0x20000) / 4096];
+        uint32_t reg = at & 4095;
+        int e = pt_ata_mmio(ata, reg, p, n, write);
+        if (reg != 0 || write || ata->position == 0 || ata->position >= ata->buffer_size)
+            d->service_requested = 1;
         return e;
     }
     return ENOENT;

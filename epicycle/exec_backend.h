@@ -48,10 +48,16 @@ enum {
     X64_VMCALL_FP_HELPER = 3,
     X64_VMCALL_SGL2DBL = 4,
     X64_VMCALL_DBL2SGL = 5,
-    X64_VMCALL_VMX_HELPER = 6
+    X64_VMCALL_VMX_HELPER = 6,
+    X64_VMCALL_MFTB = 7
 };
 
-enum { X64_VR_CACHE_SLOTS = 10 }; /* XMM6..XMM15 */
+enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096 }; /* XMM6..XMM15 */
+
+typedef struct {
+    uint64_t key;
+    uint64_t code;
+} X64L1Entry;
 
 typedef struct {
     _Alignas(16) uint8_t rev16[16];
@@ -118,6 +124,15 @@ static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
 }
 
 typedef struct {
+    _Atomic uint64_t rd_gen;
+    _Atomic uint64_t wr_gen;
+    uint64_t l1_epoch;
+    uint64_t pad;
+    _Alignas(16) X64VmxConsts vmx;
+    X64L1Entry l1[X64_L1_ENTRIES];
+} X64SharedArea;
+
+typedef struct {
     uint64_t rip;
     uint8_t insn_len;
     uint8_t is_load;
@@ -146,10 +161,12 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget);
 void pt_x64_hvf_kick(const CPU *c);
 
 const X64MemSite *pt_x64_jit_find_mem_site(uint64_t rip);
+uint32_t pt_x64_jit_code_gen(void);
 void pt_x64_jit_fp_helper(CPU *c, uint32_t in);
 uint64_t pt_x64_jit_sgl2dbl(uint32_t w);
 uint32_t pt_x64_jit_dbl2sgl(uint64_t b);
 int pt_x64_jit_vmx_helper(CPU *c, uint32_t in);
+uint32_t pt_x64_jit_mftb(CPU *c, int spr);
 
 void pt_x64_jit_stats(void);
 void pt_x64_jit_flush(void);

@@ -224,7 +224,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
             x64_mov_rr64(b, X64_RSI, X64_RDX);
             x64_and_ri32(b, X64_RDX, X64_TLB_ENTRIES - 1);
             x64_shl_ri32(b, X64_RDX, 4);
-            x64_or_rm64(b, X64_RSI, X64_R12, TLB_OFF(rd_gen));
+            x64_or_rm64(b, X64_RSI, X64_R12, SHARED_OFF(rd_gen));
             x64_rex(b, 1, X64_RSI, X64_RDX, X64_R12);
             x64_emit8(b, 0x39);
             x64_modrm_sib(b, X64_RSI, X64_R12, X64_RDX, 0, TLB_OFF(rd));
@@ -258,7 +258,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
             x64_mov_rr64(b, X64_RSI, X64_RDX);
             x64_and_ri32(b, X64_RDX, X64_TLB_ENTRIES - 1);
             x64_shl_ri32(b, X64_RDX, 4);
-            x64_or_rm64(b, X64_RSI, X64_R12, TLB_OFF(wr_gen));
+            x64_or_rm64(b, X64_RSI, X64_R12, SHARED_OFF(wr_gen));
             x64_rex(b, 1, X64_RSI, X64_RDX, X64_R12);
             x64_emit8(b, 0x39);
             x64_modrm_sib(b, X64_RSI, X64_R12, X64_RDX, 0, TLB_OFF(wr));
@@ -316,7 +316,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
             x64_mov_rr64(b, X64_RSI, X64_RDX);
             x64_and_ri32(b, X64_RDX, X64_TLB_ENTRIES - 1);
             x64_shl_ri32(b, X64_RDX, 4);
-            x64_or_rm64(b, X64_RSI, X64_R12, TLB_OFF(wr_gen));
+            x64_or_rm64(b, X64_RSI, X64_R12, SHARED_OFF(wr_gen));
             x64_rex(b, 1, X64_RSI, X64_RDX, X64_R12);
             x64_emit8(b, 0x39);
             x64_modrm_sib(b, X64_RSI, X64_R12, X64_RDX, 0, TLB_OFF(wr));
@@ -345,7 +345,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
             x64_mov_rr64(b, X64_RSI, X64_RDX);
             x64_and_ri32(b, X64_RDX, X64_TLB_ENTRIES - 1);
             x64_shl_ri32(b, X64_RDX, 4);
-            x64_or_rm64(b, X64_RSI, X64_R12, TLB_OFF(rd_gen));
+            x64_or_rm64(b, X64_RSI, X64_R12, SHARED_OFF(rd_gen));
             x64_rex(b, 1, X64_RSI, X64_RDX, X64_R12);
             x64_emit8(b, 0x39);
             x64_modrm_sib(b, X64_RSI, X64_R12, X64_RDX, 0, TLB_OFF(rd));
@@ -378,6 +378,28 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
     X64Buf *b = &ctx->b;
     unsigned d = (in >> 21) & 31, a = (in >> 16) & 31, breg = (in >> 11) & 31;
     unsigned creg = (in >> 6) & 31, xo = in & 2047u, low = xo & 63u;
+
+    /* VSCR move instructions: mfvscr (0x604) and mtvscr (0x644) */
+    if (xo == 0x604) {
+        int xd = vr_write(ctx, (int)d);
+        x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(vscr));
+        x64_bswap32(b, X64_RAX);
+        x64_movd_xr(b, xd, X64_RAX);
+        x64_pslldq_imm(b, xd, 12);
+        ctx->insns++;
+        return 0;
+    }
+    if (xo == 0x644) {
+        int xb = vr_read(ctx, (int)breg);
+        x64_movdqa_xx(b, X64_XMM0, xb);
+        x64_psrldq_imm(b, X64_XMM0, 12);
+        x64_movd_rx(b, X64_RAX, X64_XMM0);
+        x64_bswap32(b, X64_RAX);
+        x64_and_ri32(b, X64_RAX, 0x00010001);
+        x64_mov_mr32(b, X64_RBP, CPU_OFF(vscr), X64_RAX);
+        ctx->insns++;
+        return 0;
+    }
 
     /* Logical bitwise ops */
     if (xo == 0x404 || xo == 0x444 || xo == 0x484 || xo == 0x4c4 || xo == 0x504) {

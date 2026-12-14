@@ -17,7 +17,7 @@
 enum {
     PT_HV_MAX_REGIONS = 32,
     PT_HV_PAGE_SIZE = 4096,
-    X64_HV_DR1_SLOTS = 8,
+    X64_HV_DR1_SLOTS = 16,
     X64_HV_POOL_PAGES_PER_CPU = 3840
 };
 
@@ -30,11 +30,11 @@ enum {
 #define ENG_STACK_STRIDE 0x00008000u
 #define ENG_CPU_OFF      0x00020000u           /* 128 KiB per CPU */
 #define ENG_CPU_STRIDE   0x00020000u
-#define ENG_SHARED_OFF   0x00060000u           /* 4 KiB per CPU */
-#define ENG_SHARED_STRIDE 0x00001000u
-#define ENG_CODE_OFF     0x00080000u           /* 32 MiB shared JIT cache */
+#define ENG_SHARED_OFF   0x00060000u           /* 72 KiB per CPU (4096-entry L1 + VMX consts) */
+#define ENG_SHARED_STRIDE 0x00012000u
+#define ENG_CODE_OFF     0x000A0000u           /* 32 MiB shared JIT cache */
 #define ENG_CODE_SIZE    0x02000000u
-#define ENG_POOL_OFF     0x02080000u           /* Shadow PT pools */
+#define ENG_POOL_OFF     0x020A0000u           /* Shadow PT pools */
 
 _Static_assert(sizeof(CPU) <= ENG_CPU_STRIDE, "CPU exceeds HVF slot");
 _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER_CPU * 4096u <= X64_HV_ENG_SIZE,
@@ -57,17 +57,8 @@ _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER
 #define CR4_OSXMMEXCPT (1ULL << 10)
 #define CR4_VMXE       (1ULL << 13)
 
-/* Matches X64Tlb layout cleanly (vmx consts sit at exact offset 32). */
-typedef struct {
-    _Atomic uint64_t rd_gen;
-    _Atomic uint64_t wr_gen;
-    uint64_t l1_epoch;
-    uint64_t pad;
-    _Alignas(16) X64VmxConsts vmx;
-} X64HvShared;
-
-_Static_assert(offsetof(X64HvShared, vmx) == 32, "X64HvShared vmx offset mismatch");
-_Static_assert(sizeof(X64HvShared) <= ENG_SHARED_STRIDE, "X64HvShared exceeds shared page");
+_Static_assert(offsetof(X64SharedArea, vmx) == 32, "X64SharedArea vmx offset mismatch");
+_Static_assert(sizeof(X64SharedArea) <= ENG_SHARED_STRIDE, "X64SharedArea exceeds shared slot");
 
 typedef struct {
     int active;
@@ -76,6 +67,7 @@ typedef struct {
     int ro;
     uint8_t *prot;
     size_t npages;
+    int has_guard;
 } PtHvRegion;
 
 typedef struct {
@@ -90,6 +82,8 @@ typedef struct {
     uint64_t pt_gen;
     uint64_t used_tick;
 } X64Cr3Slot;
+
+enum { X64_MS_CACHE_SZ = 16 };
 
 typedef struct {
     _Atomic int attached;
@@ -107,8 +101,16 @@ typedef struct {
     uint32_t last_xgen;
     uint32_t last_tlbie_gen;
     uint64_t current_cr3;
+    uint64_t last_rbp;
+    uint64_t last_r12;
+    uint64_t last_rsp;
     uint32_t mmio_ppc_pc;
     uint32_t mmio_ppc_lr;
+    struct {
+        uint64_t rip;
+        uint32_t gen;
+        const X64MemSite *ms;
+    } ms_cache[X64_MS_CACHE_SZ];
 } X64VcpuState;
 
 static int hvf_disabled;
@@ -123,6 +125,10 @@ static PtHvRegion regions[PT_HV_MAX_REGIONS];
 static pthread_mutex_t region_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t attach_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t prot_gen = 1;
+static _Atomic uint64_t g_guard_min = UINT64_MAX;
+static _Atomic uint64_t g_guard_max = 0;
+static _Atomic uint32_t g_rom_min = UINT32_MAX;
+static _Atomic uint32_t g_rom_max = 0;
 static void (*protect_cb)(void);
 
 static X64VcpuState vcpu_states[PT_SMP_MAX];
@@ -215,7 +221,7 @@ static void init_gdt_and_pd(void) {
         pd[i] = (X64_HV_ENG_GPA + (i << 21)) | PTE_P | PTE_W | PTE_PS;
 
     for (int i = 0; i < PT_SMP_MAX; i++) {
-        X64HvShared *sh = (X64HvShared *)(void *)(eng_host + ENG_SHARED_OFF + (size_t)i * ENG_SHARED_STRIDE);
+        X64SharedArea *sh = (X64SharedArea *)(void *)(eng_host + ENG_SHARED_OFF + (size_t)i * ENG_SHARED_STRIDE);
         memset(sh, 0, sizeof *sh);
         pt_x64_init_vmx_consts(&sh->vmx);
     }
@@ -624,6 +630,35 @@ void pt_hv_cpu_thread(int n) {
         attach_vcpu(n);
 }
 
+static void recompute_region_bounds_locked(void) {
+    uint64_t gmin = UINT64_MAX, gmax = 0;
+    uint32_t rmin = UINT32_MAX, rmax = 0;
+    for (int i = 0; i < PT_HV_MAX_REGIONS; i++) {
+        const PtHvRegion *r = &regions[i];
+        if (!r->active)
+            continue;
+        if (r->ro) {
+            if (r->base < rmin)
+                rmin = r->base;
+            uint64_t end = (uint64_t)r->base + r->size;
+            uint32_t end32 = end > UINT32_MAX ? UINT32_MAX : (uint32_t)end;
+            if (end32 > rmax)
+                rmax = end32;
+        }
+        if (r->has_guard) {
+            if ((uint64_t)r->base < gmin)
+                gmin = (uint64_t)r->base;
+            uint64_t end = (uint64_t)r->base + r->size;
+            if (end > gmax)
+                gmax = end;
+        }
+    }
+    atomic_store_explicit(&g_guard_min, gmin, memory_order_release);
+    atomic_store_explicit(&g_guard_max, gmax, memory_order_release);
+    atomic_store_explicit(&g_rom_min, rmin, memory_order_release);
+    atomic_store_explicit(&g_rom_max, rmax, memory_order_release);
+}
+
 void pt_hv_map(void *host, uint32_t base, uint64_t size, int ro) {
     if ((base & (PT_HV_PAGE_SIZE - 1)) || (size & (PT_HV_PAGE_SIZE - 1))) {
         fprintf(stderr, "hvf_x86_64: unaligned map 0x%x size 0x%llx\n", base, (unsigned long long)size);
@@ -647,6 +682,8 @@ void pt_hv_map(void *host, uint32_t base, uint64_t size, int ro) {
             regions[i].ro = ro;
             regions[i].prot = prot;
             regions[i].npages = npages;
+            regions[i].has_guard = ro ? 1 : 0;
+            recompute_region_bounds_locked();
             atomic_fetch_add(&prot_gen, 1);
             cb = protect_cb;
             placed = 1;
@@ -678,9 +715,11 @@ void pt_hv_unmap(uint32_t base, uint64_t size) {
     for (int i = 0; i < PT_HV_MAX_REGIONS; i++) {
         if (regions[i].active && regions[i].base == base && regions[i].size == size) {
             regions[i].active = 0;
+            regions[i].has_guard = 0;
             free(regions[i].prot);
             regions[i].prot = NULL;
             regions[i].npages = 0;
+            recompute_region_bounds_locked();
             atomic_fetch_add(&prot_gen, 1);
             cb = protect_cb;
             break;
@@ -709,6 +748,10 @@ int pt_hv_protect(uint64_t ipa, uint64_t size, unsigned prot) {
         size_t count = (size_t)(size / PT_HV_PAGE_SIZE);
         uint8_t val = (uint8_t)((prot & 1u) | (prot & 2u));
         memset(r->prot + first, val, count);
+        if (val != 3 && !r->has_guard) {
+            r->has_guard = 1;
+            recompute_region_bounds_locked();
+        }
         atomic_fetch_add(&prot_gen, 1);
         cb = protect_cb;
         rc = 0;
@@ -859,6 +902,20 @@ static void flush_vcpu_dirty_slots(CPU *c, X64VcpuState *vs, const X64MemSite *m
     }
 }
 
+static inline const X64MemSite *lookup_mem_site(X64VcpuState *vs, uint64_t rip) {
+    uint32_t gen = pt_x64_jit_code_gen();
+    uint32_t idx = (uint32_t)((rip >> 2) & (X64_MS_CACHE_SZ - 1u));
+    if (vs->ms_cache[idx].gen == gen && vs->ms_cache[idx].rip == rip)
+        return vs->ms_cache[idx].ms;
+    const X64MemSite *ms = pt_x64_jit_find_mem_site(rip);
+    if (ms) {
+        vs->ms_cache[idx].rip = rip;
+        vs->ms_cache[idx].gen = gen;
+        vs->ms_cache[idx].ms = ms;
+    }
+    return ms;
+}
+
 int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
     X64VcpuState *vs = vcpu_for_cpu(c);
     cur_vcpu = vs;
@@ -875,13 +932,23 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
     if (need_tlbi)
         hv_vcpu_invalidate_tlb(vs->vcpu);
 
-    uint64_t stack_top = X64_HV_ENG_GPA + ENG_STACK_OFF + (uint64_t)(vs->idx + 1) * ENG_STACK_STRIDE;
-    hv_vcpu_write_register(vs->vcpu, HV_X86_RBP, pt_x64_hvf_cpu_gva(c));
-    hv_vcpu_write_register(vs->vcpu, HV_X86_R12, pt_x64_hvf_shared_gva(c, NULL));
+    uint64_t want_rbp = pt_x64_hvf_cpu_gva(c);
+    uint64_t want_r12 = pt_x64_hvf_shared_gva(c, NULL);
+    uint64_t want_rsp = X64_HV_ENG_GPA + ENG_STACK_OFF + (uint64_t)(vs->idx + 1) * ENG_STACK_STRIDE;
+    if (vs->last_rbp != want_rbp) {
+        vs->last_rbp = want_rbp;
+        hv_vcpu_write_register(vs->vcpu, HV_X86_RBP, want_rbp);
+    }
+    if (vs->last_r12 != want_r12) {
+        vs->last_r12 = want_r12;
+        hv_vcpu_write_register(vs->vcpu, HV_X86_R12, want_r12);
+    }
+    if (vs->last_rsp != want_rsp) {
+        vs->last_rsp = want_rsp;
+        hv_vcpu_write_register(vs->vcpu, HV_X86_RSP, want_rsp);
+    }
     hv_vcpu_write_register(vs->vcpu, HV_X86_R13, (uint64_t)budget);
-    hv_vcpu_write_register(vs->vcpu, HV_X86_RSP, stack_top);
     hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, entry_gva);
-    hv_vcpu_write_register(vs->vcpu, HV_X86_RFLAGS, 0x2ULL);
 
     for (;;) {
         atomic_store_explicit(&vs->running, 1, memory_order_release);
@@ -965,6 +1032,13 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                 hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
                 break;
             }
+            case X64_VMCALL_MFTB: {
+                uint64_t spr = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RSI, &spr);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_mftb(c, (int)spr));
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
+                break;
+            }
             default:
                 fprintf(stderr, "hvf_x86_64: unknown vmcall id=%llu at rip=0x%llx\n", (unsigned long long)id_r11,
                         (unsigned long long)rip);
@@ -1004,7 +1078,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     atomic_fetch_add(&st_pf_fills, 1);
                     continue;
                 }
-                const X64MemSite *ms = pt_x64_jit_find_mem_site(rip);
+                const X64MemSite *ms = lookup_mem_site(vs, rip);
                 if (!ms) {
                     fprintf(stderr, "hvf_x86_64: #PF without mem site at rip=0x%llx ea=0x%08x\n",
                             (unsigned long long)rip, ea);
@@ -1035,14 +1109,17 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
         }
 
         if (reason == VMX_REASON_EPT_VIOLATION) {
-            uint64_t gpa = 0, qual = 0, gva = 0, rip = 0;
+            uint64_t gpa = 0, qual = 0, rip = 0;
             hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_GUEST_PHYSICAL_ADDRESS, &gpa);
             hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_RO_EXIT_QUALIFIC, &qual);
-            hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_RO_GUEST_LIN_ADDR, &gva);
             hv_vcpu_read_register(vs->vcpu, HV_X86_RIP, &rip);
             int is_write = (qual & 2) != 0;
 
-            if (c->env_guard && gpa < (1ULL << 32)) {
+            uint64_t gmin = atomic_load_explicit(&g_guard_min, memory_order_relaxed);
+            uint64_t gmax = atomic_load_explicit(&g_guard_max, memory_order_relaxed);
+            if (c->env_guard && gpa >= gmin && gpa < gmax) {
+                uint64_t gva = 0;
+                hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_RO_GUEST_LIN_ADDR, &gva);
                 int g = c->env_guard(c, (uint32_t)gpa, gva, is_write, rip, 0);
                 if (g > 0) {
                     atomic_fetch_add(&st_ept_guard, 1);
@@ -1057,7 +1134,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                 }
             }
 
-            const X64MemSite *ms = pt_x64_jit_find_mem_site(rip);
+            const X64MemSite *ms = lookup_mem_site(vs, rip);
             if (!ms) {
                 fprintf(stderr, "hvf_x86_64: EPT violation without mem site at rip=0x%llx gpa=0x%llx\n",
                         (unsigned long long)rip, (unsigned long long)gpa);
@@ -1085,17 +1162,11 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     else
                         memset(buf, 0xFF, (size_t)ms->bytes);
                     uint64_t val = ms->byte_rev ? read_le_buf(buf, ms->bytes) : read_be_buf(buf, ms->bytes);
-                    if (ms->bytes == 2) {
-                        /* Only overwrite low 16 bits or zero-extended 32 bits; subsequent movzx/movsx completes. */
-                        uint64_t rax = 0;
-                        hv_vcpu_read_register(vs->vcpu, HV_X86_RAX, &rax);
-                        rax = (rax & ~0xFFFFULL) | (val & 0xFFFFULL);
-                        hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, rax);
-                    } else {
-                        hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, val);
-                    }
+                    hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, ms->bytes == 2 ? (val & 0xFFFFULL) : val);
                 } else {
-                    if (gpa_is_rom(pa)) {
+                    uint32_t rmin = atomic_load_explicit(&g_rom_min, memory_order_relaxed);
+                    uint32_t rmax = atomic_load_explicit(&g_rom_max, memory_order_relaxed);
+                    if (pa >= rmin && pa < rmax && gpa_is_rom(pa)) {
                         /* Real hardware / interp ignores writes to read-only ROM regions. */
                     } else {
                         uint64_t rcx = 0;

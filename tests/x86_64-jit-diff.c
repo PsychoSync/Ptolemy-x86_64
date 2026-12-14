@@ -262,6 +262,72 @@ static void seed_int_regs(CPU *c, uint8_t *ram) {
     c->gpr[15] = 17u;
 }
 
+static void test_carry_ops_and_64bit_neg(void) {
+    /* Verify all 6 carry-consuming ops with explicit CA=0 and CA=1, OE=0/1, Rc=0/1,
+     * plus GCC's 64-bit negation (subfic lo, lo, 0; subfze hi, hi). */
+    const uint32_t vals[4] = {0u, 1u, 0xFFFFFFFFu, 0x80000000u};
+    for (int ca = 0; ca <= 1; ca++) {
+        for (int vi = 0; vi < 4; vi++) {
+            uint32_t va = vals[vi];
+            uint32_t vb = 0x12345679u;
+            uint32_t prog[32];
+            size_t n = 0;
+            static const int xos[6] = {138, 202, 234, 136, 200, 232};
+            for (int k = 0; k < 6; k++) {
+                for (int oe = 0; oe <= 1; oe++) {
+                    n = 0;
+                    prog[n++] = insn_d(14, 20, 0, 0);
+                    prog[n++] = insn_d(15, 16, 0, (int16_t)(va >> 16));
+                    prog[n++] = insn_d(24, 16, 16, (uint16_t)va);
+                    prog[n++] = insn_d(15, 17, 0, (int16_t)(vb >> 16));
+                    prog[n++] = insn_d(24, 17, 17, (uint16_t)vb);
+                    /* Set CA cleanly without relying on prior test state */
+                    if (ca == 0)
+                        prog[n++] = insn_d(12, 21, 20, 1);  /* addic r21, r20(0), 1 -> CA=0 */
+                    else
+                        prog[n++] = insn_d(8, 21, 20, 0);   /* subfic r21, r20(0), 0 -> CA=1 */
+                    prog[n++] = insn_xo(22, 16, 17, oe, xos[k], 1);
+                    /* Repeat with Rc=0 */
+                    if (ca == 0)
+                        prog[n++] = insn_d(12, 21, 20, 1);
+                    else
+                        prog[n++] = insn_d(8, 21, 20, 0);
+                    prog[n++] = insn_xo(23, 16, 17, oe, xos[k], 0);
+                    char label[64];
+                    snprintf(label, sizeof label, "carry_xo%d_ca%d_v%d_oe%d", xos[k], ca, vi, oe);
+                    run_diff(label, prog, n, NULL, 1);
+                }
+            }
+        }
+    }
+
+    /* Explicit 64-bit signed negation: subfic r5, r5, 0; subfze r4, r4 */
+    static const struct {
+        uint32_t hi, lo;
+        const char *tag;
+    } neg_cases[] = {
+            {0x00000000u, 50u, "neg64_pos"},
+            {0x00000000u, 0u, "neg64_zero"},
+            {0xFFFFFFFFu, (uint32_t)-50, "neg64_neg"},
+            {0x80000000u, 0u, "neg64_int64min"},
+            {0x12345678u, 0x00000000u, "neg64_hi_only"},
+    };
+    for (size_t i = 0; i < sizeof neg_cases / sizeof neg_cases[0]; i++) {
+        uint32_t hi = neg_cases[i].hi, lo = neg_cases[i].lo;
+        const uint32_t prog[] = {
+                insn_d(15, 4, 0, (int16_t)(hi >> 16)),
+                insn_d(24, 4, 4, (uint16_t)hi),
+                insn_d(15, 5, 0, (int16_t)(lo >> 16)),
+                insn_d(24, 5, 5, (uint16_t)lo),
+                insn_d(8, 5, 5, 0),            /* subfic r5, r5, 0 */
+                insn_xo(4, 4, 0, 0, 200, 0),    /* subfze r4, r4 */
+                insn_d(8, 6, 5, 0),            /* negate back: subfic r6, r5, 0 */
+                insn_xo(7, 4, 0, 0, 200, 1),    /* subfze. r7, r4 */
+        };
+        run_diff(neg_cases[i].tag, prog, sizeof prog / sizeof prog[0], NULL, 1);
+    }
+}
+
 static void test_integer_alu(void) {
     const uint32_t prog[] = {
             insn_d(14, 16, 0, -1),          /* li r16, -1 */
@@ -895,6 +961,211 @@ static void test_exceptions_and_fallbacks(void) {
     run_diff("fallback_lwarx_lmw_dcbz", fb_prog, sizeof fb_prog / sizeof fb_prog[0], seed_int_regs, 1);
 }
 
+static uint32_t mock_spr_tb(CPU *c, int spr, int write, uint32_t v) {
+    (void)c;
+    (void)write;
+    (void)v;
+    if (spr == 268)
+        return 0x12345678u;
+    if (spr == 269)
+        return 0x9ABCDEF0u;
+    return 0;
+}
+
+static void setup_pr1_trap(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->msr |= MSR_PR;
+}
+
+static void setup_new_sprs(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->env_spr = mock_spr_tb;
+    c->spr[25] = 0x00180000u;   /* SDR1 */
+    c->spr[1008] = 0x80000000u; /* HID0 */
+    c->spr[1009] = 0x11223344u; /* HID1 */
+    c->spr[1014] = 0x55667788u; /* MSSCR0 */
+    c->spr[1017] = 0x80000000u; /* L2CR */
+    c->spr[1023] = 1u;          /* PIR */
+    c->spr[528] = 0xF0001FFEu;
+    c->spr[560] = 0xE0001FFEu;
+    for (int i = 0; i < 16; i++)
+        c->sr[i] = 0x00100000u + (uint32_t)i * 0x111u;
+}
+
+static void setup_g3_vrsave(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->spr[287] = 0x00080202u; /* 750/G3: no AltiVec */
+    c->msr = MSR_FP;
+}
+
+static void setup_lmw_dsi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    /* Page 0x10022000 mapped to DATA_BASE+0x2000; 0x10023000 is mapped RO; 0x10024000 unmapped!
+     * Choose EA = 0x10023FF4 -> 3 words fit inside 0x10023000..0x10023FFF, word 4 faults at 0x10024000! */
+    c->gpr[20] = 0x10023FF4u;
+    for (uint32_t i = 0; i < 16; i += 4)
+        wbe32(ram + DATA_BASE + 0x3FF0u + i, 0xCAFE0000u + i);
+}
+
+static void setup_vscr_test(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->msr = MSR_FP | MSR_VEC;
+    c->vscr = 0x00010001u;
+    for (int b = 0; b < 16; b++)
+        c->vr[3][b] = (uint8_t)(0x10 + b);
+    c->vr[3][12] = 0x12;
+    c->vr[3][13] = 0x34;
+    c->vr[3][14] = 0x00;
+    c->vr[3][15] = 0x01;
+}
+
+static inline uint32_t insn_mftb(uint32_t d, uint32_t spr) {
+    uint32_t s = ((spr & 31u) << 5) | ((spr >> 5) & 31u);
+    return (31u << 26) | ((d & 31) << 21) | (s << 11) | (371u << 1);
+}
+
+static void test_new_jit_opcodes(void) {
+    /* 1. SPRs, mfmsr, mtmsr (EE 1->0, 0->1), mfsr, mfsrin, mtxer (SO 0->1 & 1->0), mftb/mftbu */
+    const uint32_t spr_msr_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),    /* mfmsr r16 */
+            insn_x(31, 17, 5, 0, 595, 0),   /* mfsr r17, 5 */
+            insn_d(15, 18, 0, (int16_t)0xB000u),
+            insn_x(31, 19, 0, 18, 659, 0),  /* mfsrin r19, r18 (SR 11) */
+            insn_mfspr(20, 25),             /* mfspr SDR1 */
+            insn_mfspr(21, 287),            /* mfspr PVR */
+            insn_mfspr(22, 1008),           /* mfspr HID0 */
+            insn_mfspr(23, 1009),           /* mfspr HID1 */
+            insn_mfspr(24, 1014),           /* mfspr MSSCR0 */
+            insn_mfspr(25, 1017),           /* mfspr L2CR */
+            insn_mfspr(26, 1018),           /* mfspr L3CR */
+            insn_mfspr(27, 1023),           /* mfspr PIR */
+            insn_mfspr(28, 528),            /* mfspr IBAT0U */
+            insn_mfspr(29, 560),            /* mfspr IBAT4U */
+            insn_mtspr(272, 16),            /* mtspr SPRG0, r16 */
+            insn_mtspr(273, 17),            /* mtspr SPRG1, r17 */
+            insn_mtspr(274, 19),            /* mtspr SPRG2, r19 */
+            insn_mtspr(275, 20),            /* mtspr SPRG3, r20 */
+            insn_mtspr(256, 21),            /* mtspr VRSAVE, r21 */
+            insn_mtspr(18, 22),             /* mtspr DSISR */
+            insn_mtspr(19, 23),             /* mtspr DAR */
+            insn_mtspr(26, 24),             /* mtspr SRR0 */
+            insn_mtspr(27, 25),             /* mtspr SRR1 */
+            insn_mfspr(30, 273),            /* mfspr SPRG1 */
+            insn_mfspr(31, 256),            /* mfspr VRSAVE */
+            insn_mftb(14, 268),             /* mftb r14 */
+            insn_mftb(15, 269),             /* mftbu r15 */
+            insn_mfspr(8, 268),             /* mfspr TBL */
+            insn_mfspr(9, 269),             /* mfspr TBU */
+            /* mtxer: toggle SO 0 -> 1 -> 0 with CA=1 OV=1 bc=0x55 */
+            insn_d(15, 6, 0, (int16_t)0xE000u),
+            insn_d(24, 6, 6, 0x0055),
+            insn_mtspr(1, 6),               /* mtxer (SO=1, OV=1, CA=1, bc=0x55) */
+            insn_xo(7, 8, 9, 0, 266, 1),    /* add. inside SO=1 block */
+            insn_d(15, 6, 0, 0x2000),
+            insn_mtspr(1, 6),               /* mtxer (SO=0, OV=0, CA=1, bc=0) */
+            insn_xo(7, 8, 9, 0, 266, 1),    /* add. inside SO=0 block */
+            /* mtmsr: EE 0->1->0, then MSR_FP clear */
+            insn_d(24, 10, 16, MSR_EE),
+            insn_x(31, 10, 0, 0, 146, 0),   /* mtmsr EE=1 */
+            insn_x(31, 16, 0, 0, 146, 0),   /* mtmsr EE=0 */
+            insn_d(14, 10, 0, 0),
+            insn_x(31, 10, 0, 0, 146, 0),   /* mtmsr clear FP/VEC */
+    };
+    run_diff("new_spr_msr_mtxer_mftb", spr_msr_prog, sizeof spr_msr_prog / sizeof spr_msr_prog[0], setup_new_sprs, 1);
+    for (int s = 272; s <= 275; s++)
+        assert(g_ref->spr[s] == g_dut->spr[s]);
+    assert(g_ref->spr[256] == g_dut->spr[256]);
+    assert(g_ref->spr[1008] == g_dut->spr[1008]);
+
+    /* PR=1 privilege trap checks on mfmsr, mtmsr, mfsr, mtspr SPRG0; user VRSAVE allowed on G4, traps on G3 */
+    const uint32_t priv_mfmsr[] = {insn_x(31, 16, 0, 0, 83, 0)};
+    run_diff("priv_pr1_mfmsr", priv_mfmsr, 1, setup_pr1_trap, 1);
+    const uint32_t priv_mfsr[] = {insn_x(31, 16, 0, 0, 595, 0)};
+    run_diff("priv_pr1_mfsr", priv_mfsr, 1, setup_pr1_trap, 1);
+    const uint32_t priv_sprg0[] = {insn_mfspr(16, 272)};
+    run_diff("priv_pr1_sprg0", priv_sprg0, 1, setup_pr1_trap, 1);
+    const uint32_t pr1_vrsave[] = {insn_mtspr(256, 5), insn_mfspr(16, 256)};
+    run_diff("pr1_g4_vrsave", pr1_vrsave, 2, setup_pr1_trap, 1);
+    assert(g_ref->spr[256] == g_dut->spr[256]);
+    const uint32_t g3_vrsave[] = {insn_mtspr(256, 5)};
+    run_diff("g3_vrsave_noop_or_trap", g3_vrsave, 1, setup_g3_vrsave, 1);
+
+    /* HID0 plain write vs HID0_HIGH_BAT trigger */
+    const uint32_t hid0_prog[] = {
+            insn_d(15, 5, 0, (int16_t)0x8000u),
+            insn_d(24, 5, 5, 0x0004),       /* toggle non-BAT/XBSEN/STEN bit */
+            insn_mtspr(1008, 5),
+            insn_mfspr(16, 1008),
+            insn_d(15, 6, 0, (int16_t)0x8080u), /* flip HID0_HIGH_BAT */
+            insn_mtspr(1008, 6),
+            insn_mfspr(17, 1008),
+    };
+    run_diff("new_hid0_mtspr", hid0_prog, sizeof hid0_prog / sizeof hid0_prog[0], setup_new_sprs, 1);
+    assert(g_ref->spr[1008] == g_dut->spr[1008] && g_ref->xgen == g_dut->xgen);
+
+    /* lmw/stmw including rA inside [rD..31] + unaligned dcbz + repeated-page icbi + DSI mid-lmw */
+    const uint32_t lmw_prog[] = {
+            insn_d(15, 16, 0, DATA_BASE >> 16),
+            insn_d(47, 16, 16, 0x400),      /* stmw r16..r31 using r16 as base */
+            insn_d(46, 15, 16, 0x400),      /* lmw r15..r31 overwriting base r16 mid-loop! */
+            insn_d(15, 4, 0, DATA_BASE >> 16),
+            insn_d(14, 5, 0, 0x417),        /* unaligned +0x417: dcbz masks & ~31 */
+            insn_x(31, 0, 4, 5, 1014, 0),   /* dcbz zeroes 0x400..0x41F */
+            insn_d(14, 5, 0, 0x080),
+            insn_x(31, 0, 4, 5, 982, 0),    /* icbi +0x80 (page 0) */
+            insn_d(14, 5, 0, 0x0A0),
+            insn_x(31, 0, 4, 5, 982, 0),    /* icbi +0xA0 (same page -> fast skip) */
+            insn_d(14, 5, 0, 0x10A0),
+            insn_x(31, 0, 4, 5, 982, 0),    /* icbi +0x10A0 (next page -> update icbi_lea) */
+    };
+    run_diff("new_lmw_stmw_dcbz_icbi", lmw_prog, sizeof lmw_prog / sizeof lmw_prog[0], seed_int_regs, 1);
+
+    const uint32_t lmw_dsi_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),   /* mtmsr DR=1 */
+            insn_xl(0, 0, 150, 0),          /* isync */
+            insn_d(46, 26, 20, 0),          /* lmw r26..r31 across page boundary -> word 3 (r29) DSIs! */
+    };
+    run_diff("new_lmw_mid_dsi", lmw_dsi_prog, sizeof lmw_dsi_prog / sizeof lmw_dsi_prog[0], setup_lmw_dsi, 1);
+
+    /* mfvscr / mtvscr */
+    const uint32_t vscr_prog[] = {
+            insn_v(5, 0, 0, 0x604, 0),      /* mfvscr v5 */
+            insn_v(0, 0, 3, 0x644, 0),      /* mtvscr v3 (masks & 0x10001) */
+            insn_v(6, 0, 0, 0x604, 0),      /* mfvscr v6 */
+    };
+    run_diff("new_vmx_mfvscr_mtvscr", vscr_prog, sizeof vscr_prog / sizeof vscr_prog[0], setup_vscr_test, 1);
+
+    /* Dirty-6-GPR eviction before STUB_INTERP_EXIT on mtmsr / icbi / mtspr HID0 */
+    const uint32_t evict_mtmsr[] = {
+            insn_x(31, 7, 0, 0, 83, 0),     /* mfmsr r7 */
+            insn_d(26, 7, 7, MSR_FP),       /* xori r7, r7, MSR_FP */
+            insn_d(14, 1, 0, 101), insn_d(14, 2, 0, 102), insn_d(14, 3, 0, 103),
+            insn_d(14, 4, 0, 104), insn_d(14, 5, 0, 105), insn_d(14, 6, 0, 106),
+            insn_x(31, 7, 0, 0, 146, 0),    /* mtmsr r7 -> STUB_INTERP_EXIT (evicts one dirty r1..r6) */
+    };
+    run_diff("evict_dirty6_mtmsr", evict_mtmsr, sizeof evict_mtmsr / sizeof evict_mtmsr[0], seed_int_regs, 1);
+
+    const uint32_t evict_icbi[] = {
+            insn_d(14, 7, 0, 0),            /* r7 = 0 */
+            insn_d(14, 8, 0, 0x200),        /* r8 = 0x200 */
+            insn_d(14, 1, 0, 201), insn_d(14, 2, 0, 202), insn_d(14, 3, 0, 203),
+            insn_d(14, 4, 0, 204), insn_d(14, 5, 0, 205), insn_d(14, 6, 0, 206),
+            insn_x(31, 0, 7, 8, 982, 0),    /* icbi r7, r8 -> cold miss STUB_INTERP_EXIT */
+    };
+    run_diff("evict_dirty6_icbi", evict_icbi, sizeof evict_icbi / sizeof evict_icbi[0], seed_int_regs, 1);
+
+    const uint32_t evict_hid0[] = {
+            insn_x(31, 7, 16, 31, 339, 0),  /* mfspr r7, HID0 */
+            insn_d(27, 7, 7, (uint16_t)(HID0_HIGH_BAT >> 16)), /* xoris r7, r7, HIGH_BAT */
+            insn_d(14, 1, 0, 301), insn_d(14, 2, 0, 302), insn_d(14, 3, 0, 303),
+            insn_d(14, 4, 0, 304), insn_d(14, 5, 0, 305), insn_d(14, 6, 0, 306),
+            insn_x(31, 7, 16, 31, 467, 0),  /* mtspr HID0, r7 -> STUB_INTERP_EXIT */
+    };
+    run_diff("evict_dirty6_mtspr_hid0", evict_hid0, sizeof evict_hid0 / sizeof evict_hid0[0], setup_new_sprs, 1);
+}
+
 static uint64_t rng_state = 0x123456789ABCDEF0ull;
 static uint32_t xr32(void) {
     uint64_t x = rng_state;
@@ -1487,6 +1758,7 @@ int main(int argc, char **argv) {
            getenv("PT_MAXBLK") ? getenv("PT_MAXBLK") : "default",
            getenv("PT_NOLINK") ? getenv("PT_NOLINK") : "0");
     test_integer_alu();
+    test_carry_ops_and_64bit_neg();
     test_cr_spr_branch();
     test_mem_and_mmu();
     test_protected_vram_coherency();
@@ -1495,6 +1767,7 @@ int main(int argc, char **argv) {
     test_tlbie_diff();
     test_scalar_fp();
     test_exceptions_and_fallbacks();
+    test_new_jit_opcodes();
     test_vmx_suites();
     test_vmx_random_stress();
     test_random_stress();
