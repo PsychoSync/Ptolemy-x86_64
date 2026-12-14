@@ -4,6 +4,9 @@
 #include "ppc.h"
 #include <assert.h>
 #include <math.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <mach/mach_time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,8 +95,17 @@ static void write_insns_halt(uint8_t *ram, uint32_t addr, const uint32_t *insns,
     write_insns(ram, addr + (uint32_t)(4 * n), insn_halt_seq, 3);
 }
 
+static inline uint32_t insn_v(uint32_t d, uint32_t a, uint32_t b, uint32_t xo, int rc) {
+    return (4u << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | (xo & 0x7FFu) |
+           ((uint32_t)(rc & 1) << 10);
+}
+
+static inline uint32_t insn_va(uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t low) {
+    return (4u << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((c & 31) << 6) | (low & 63u);
+}
+
 static void install_vec_stubs(uint8_t *ram) {
-    static const uint32_t vecs[] = {0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xC00, 0xD00};
+    static const uint32_t vecs[] = {0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xC00, 0xD00, 0xF20};
     for (size_t i = 0; i < sizeof vecs / sizeof vecs[0]; i++)
         write_insns(ram, vecs[i], insn_halt_seq, 3);
 }
@@ -168,6 +180,22 @@ static void assert_cpu_equal(const char *name, const CPU *ref, const CPU *dut, c
         if (rb != db) {
             fprintf(stderr, "FAIL [%s]: f%d ref=%016llx dut=%016llx\n", name, i, (unsigned long long)rb,
                     (unsigned long long)db);
+            abort();
+        }
+    }
+    if (ref->vscr != dut->vscr) {
+        fprintf(stderr, "FAIL [%s]: vscr ref=%08x dut=%08x\n", name, ref->vscr, dut->vscr);
+        abort();
+    }
+    for (int i = 0; i < 32; i++) {
+        if (memcmp(ref->vr[i], dut->vr[i], 16) != 0) {
+            fprintf(stderr, "FAIL [%s]: v%d ref=", name, i);
+            for (int k = 0; k < 16; k++)
+                fprintf(stderr, "%02x", ref->vr[i][k]);
+            fprintf(stderr, " dut=");
+            for (int k = 0; k < 16; k++)
+                fprintf(stderr, "%02x", dut->vr[i][k]);
+            fprintf(stderr, "\n");
             abort();
         }
     }
@@ -803,6 +831,318 @@ static void setup_rand(CPU *c, uint8_t *ram) {
         wbe32(ram + DATA_BASE + i, xr32());
 }
 
+static void setup_vmx_regs(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->msr = MSR_FP | MSR_VEC;
+    c->vscr = 0;
+    for (int v = 0; v < 32; v++) {
+        for (int b = 0; b < 16; b++)
+            c->vr[v][b] = (uint8_t)((v * 17 + b * 29 + (v & 1 ? 0x80 : 0)) & 0xFF);
+    }
+    for (uint32_t i = 0; i < 256; i++)
+        ram[DATA_BASE + i] = (uint8_t)((i * 37 + 11) & 0xFF);
+}
+
+static void setup_vmx_off(CPU *c, uint8_t *ram) {
+    setup_vmx_regs(c, ram);
+    c->msr &= ~MSR_VEC;
+}
+
+static void setup_vmx_dsi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    setup_vmx_regs(c, ram);
+    c->gpr[20] = 0x10022000u; /* valid mapped VA */
+    c->gpr[21] = 0x10099000u; /* unmapped VA -> DSI */
+    c->gpr[22] = 0;
+}
+
+static void test_vmx_suites(void) {
+    /* 1. Memory ops + lvsl/lvsr + hints + MSR_VEC=0 trap */
+    const uint32_t mem_prog[] = {
+            insn_d(15, 3, 0, DATA_BASE >> 16),
+            insn_d(14, 4, 0, 5),              /* unaligned offset */
+            insn_d(14, 5, 0, 16),
+            insn_d(14, 6, 0, 32),
+            insn_x(31, 10, 3, 4, 103, 0),     /* lvx v10, r3, r4 (masks & ~15) */
+            insn_x(31, 11, 3, 5, 359, 0),     /* lvxl v11, r3, r5 */
+            insn_x(31, 12, 3, 4, 6, 0),       /* lvsl v12, r3, r4 */
+            insn_x(31, 13, 3, 4, 38, 0),      /* lvsr v13, r3, r4 */
+            insn_x(31, 14, 3, 4, 7, 0),       /* lvebx v14, r3, r4 */
+            insn_x(31, 15, 3, 4, 39, 0),      /* lvehx v15, r3, r4 */
+            insn_x(31, 16, 3, 4, 71, 0),      /* lvewx v16, r3, r4 */
+            insn_x(31, 10, 3, 6, 231, 0),     /* stvx v10, r3, r6 */
+            insn_d(14, 7, 0, 48),
+            insn_x(31, 11, 3, 7, 487, 0),     /* stvxl v11, r3, r7 */
+            insn_d(14, 8, 0, 67),
+            insn_x(31, 14, 3, 8, 135, 0),     /* stvebx v14, r3, r8 */
+            insn_d(14, 8, 0, 70),
+            insn_x(31, 15, 3, 8, 167, 0),     /* stvehx v15, r3, r8 */
+            insn_d(14, 8, 0, 76),
+            insn_x(31, 16, 3, 8, 199, 0),     /* stvewx v16, r3, r8 */
+            insn_x(31, 0, 3, 5, 342, 0),      /* dst */
+            insn_x(31, 0, 0, 0, 822, 0),      /* dss */
+    };
+    run_diff("vmx_mem_ops", mem_prog, sizeof mem_prog / sizeof mem_prog[0], setup_vmx_regs, 1);
+
+    const uint32_t voff_op4[] = {insn_d(14, 16, 0, 1), insn_v(1, 2, 3, 0x404, 0)};
+    run_diff("vmx_unavail_op4", voff_op4, 2, setup_vmx_off, 1);
+    const uint32_t voff_mem[] = {insn_d(14, 16, 0, 1), insn_x(31, 1, 0, 13, 103, 0)};
+    run_diff("vmx_unavail_mem", voff_mem, 2, setup_vmx_off, 1);
+
+    /* Guarded DSI while XMM6..XMM15 hold dirty cached vectors */
+    const uint32_t dsi_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),     /* mtmsr DR=1 */
+            insn_xl(0, 0, 150, 0),            /* isync */
+            insn_v(20, 1, 2, 0x404, 0),       /* vand v20 -> dirty XMM */
+            insn_v(21, 3, 4, 0x484, 0),       /* vor  v21 -> dirty XMM */
+            insn_v(22, 5, 6, 0x4C4, 0),       /* vxor v22 -> dirty XMM */
+            insn_x(31, 23, 21, 22, 103, 0),   /* lvx v23, r21, r22 -> DSI 0x300! */
+    };
+    run_diff("vmx_dsi_dirty_xmm_flush", dsi_prog, sizeof dsi_prog / sizeof dsi_prog[0], setup_vmx_dsi, 1);
+
+    /* 2. Permute, splat, merge, pack, unpack & register-cache spilling (>10 live vectors) */
+    const uint32_t perm_prog[] = {
+            insn_v(10, 1, 2, 0x404, 0),       /* vand */
+            insn_v(11, 1, 2, 0x444, 0),       /* vandc */
+            insn_v(12, 1, 2, 0x484, 0),       /* vor */
+            insn_v(13, 1, 2, 0x4C4, 0),       /* vxor */
+            insn_v(14, 1, 2, 0x504, 0),       /* vnor */
+            insn_va(15, 1, 2, 3, 42),         /* vsel */
+            insn_va(16, 1, 2, 4, 43),         /* vperm */
+            insn_va(17, 17, 2, 4, 43),        /* vperm aliasing d==a */
+            insn_va(18, 1, 2, 0, 44),         /* vsldoi 0 */
+            insn_va(19, 1, 2, 7, 44),         /* vsldoi 7 */
+            insn_va(20, 1, 2, 15, 44),        /* vsldoi 15 */
+            insn_v(21, 9, 5, 0x20C, 0),       /* vspltb 9 */
+            insn_v(22, 6, 5, 0x24C, 0),       /* vsplth 6 */
+            insn_v(23, 3, 5, 0x28C, 0),       /* vspltw 3 */
+            insn_v(24, 19, 0, 0x30C, 0),      /* vspltisb -13 */
+            insn_v(25, 31, 0, 0x34C, 0),      /* vspltish -1 */
+            insn_v(26, 15, 0, 0x38C, 0),      /* vspltisw 15 */
+            insn_v(27, 1, 2, 0x00C, 0),       /* vmrghb */
+            insn_v(28, 1, 2, 0x04C, 0),       /* vmrghh */
+            insn_v(29, 1, 2, 0x08C, 0),       /* vmrghw */
+            insn_v(30, 1, 2, 0x10C, 0),       /* vmrglb */
+            insn_v(31, 1, 2, 0x14C, 0),       /* vmrglh */
+            insn_v(0, 1, 2, 0x18C, 0),        /* vmrglw */
+            insn_v(1, 10, 11, 0x00E, 0),      /* vpkuhum */
+            insn_v(2, 12, 13, 0x04E, 0),      /* vpkuwum */
+            insn_v(3, 0, 14, 0x20E, 0),       /* vupkhsb */
+            insn_v(4, 0, 14, 0x24E, 0),       /* vupkhsh */
+            insn_v(5, 0, 14, 0x28E, 0),       /* vupklsb */
+            insn_v(6, 0, 14, 0x2CE, 0),       /* vupklsh */
+            insn_v(7, 10, 15, 0x404, 0),      /* touch spilled v10 again */
+            insn_v(8, 11, 16, 0x484, 0),      /* touch spilled v11, v16 */
+    };
+    run_diff("vmx_perm_pack_spill", perm_prog, sizeof perm_prog / sizeof perm_prog[0], setup_vmx_regs, 1);
+
+    /* 3. Integer ALU, min/max/avg, shifts/rotates, saturating VSCR.SAT (both sat & non-sat), compares + CR6 */
+    const uint32_t ialu_prog[] = {
+            insn_v(10, 1, 2, 0x000, 0),       /* vaddubm */
+            insn_v(11, 1, 2, 0x040, 0),       /* vadduhm */
+            insn_v(12, 1, 2, 0x080, 0),       /* vadduwm */
+            insn_v(13, 1, 2, 0x400, 0),       /* vsububm */
+            insn_v(14, 1, 2, 0x440, 0),       /* vsubuhm */
+            insn_v(15, 1, 2, 0x480, 0),       /* vsubuwm */
+            /* Non-saturating first: must leave VSCR.SAT == 0 */
+            insn_v(0, 0, 0, 0x30C, 0),        /* vspltisb v0, 0 */
+            insn_v(16, 0, 0, 0x200, 0),       /* vaddubs 0+0 */
+            insn_v(17, 0, 0, 0x300, 0),       /* vaddsbs 0+0 */
+            insn_v(18, 0, 0, 0x600, 0),       /* vsububs 0-0 */
+            insn_v(19, 0, 0, 0x700, 0),       /* vsubsbs 0-0 */
+            insn_v(20, 0, 0, 0x240, 0),       /* vadduhs 0+0 */
+            insn_v(21, 0, 0, 0x340, 0),       /* vaddshs 0+0 */
+            insn_v(22, 0, 0, 0x640, 0),       /* vsubuhs 0-0 */
+            insn_v(23, 0, 0, 0x740, 0),       /* vsubshs 0-0 */
+            insn_v(24, 1, 2, 0x002, 0),       /* vmaxub */
+            insn_v(25, 1, 2, 0x042, 0),       /* vmaxuh */
+            insn_v(26, 1, 2, 0x082, 0),       /* vmaxuw */
+            insn_v(27, 1, 2, 0x102, 0),       /* vmaxsb */
+            insn_v(28, 1, 2, 0x142, 0),       /* vmaxsh */
+            insn_v(29, 1, 2, 0x182, 0),       /* vmaxsw */
+            insn_v(30, 1, 2, 0x202, 0),       /* vminub */
+            insn_v(31, 1, 2, 0x242, 0),       /* vminuh */
+            insn_v(10, 1, 2, 0x282, 0),       /* vminuw */
+            insn_v(11, 1, 2, 0x302, 0),       /* vminsb */
+            insn_v(12, 1, 2, 0x342, 0),       /* vminsh */
+            insn_v(13, 1, 2, 0x382, 0),       /* vminsw */
+            insn_v(14, 1, 2, 0x402, 0),       /* vavgub */
+            insn_v(15, 1, 2, 0x442, 0),       /* vavguh */
+            insn_v(16, 1, 2, 0x502, 0),       /* vavgsb */
+            insn_v(17, 1, 2, 0x542, 0),       /* vavgsh */
+            /* Compares (all-true, all-false, mixed) + Rc=1 */
+            insn_v(18, 0, 0, 0x006, 1),       /* vcmpequb. 0,0 -> all true */
+            insn_v(19, 0, 0, 0x246, 1),       /* vcmpgtuh. 0,0 -> all false */
+            insn_v(20, 1, 2, 0x386, 1),       /* vcmpgtsw. mixed */
+            insn_v(21, 1, 2, 0x286, 1),       /* vcmpgtuw. */
+            insn_v(22, 1, 2, 0x046, 0),       /* vcmpequh (Rc=0 preserves CR6) */
+            /* Byte & uniform + heterogeneous lane shifts/rotates */
+            insn_v(23, 3, 0, 0x30C, 0),       /* vspltisb v23, 3 */
+            insn_v(24, 1, 23, 0x144, 0),      /* vslh uniform */
+            insn_v(25, 1, 23, 0x184, 0),      /* vslw uniform */
+            insn_v(26, 1, 23, 0x244, 0),      /* vsrh uniform */
+            insn_v(27, 1, 23, 0x284, 0),      /* vsrw uniform */
+            insn_v(28, 1, 23, 0x344, 0),      /* vsrah uniform */
+            insn_v(29, 1, 23, 0x384, 0),      /* vsraw uniform */
+            insn_v(30, 1, 23, 0x044, 0),      /* vrlh uniform */
+            insn_v(31, 1, 23, 0x084, 0),      /* vrlw uniform */
+            insn_v(10, 1, 4, 0x184, 0),       /* vslw heterogeneous (helper fallback) */
+            insn_v(11, 1, 4, 0x40C, 0),       /* vslo */
+            insn_v(12, 1, 4, 0x44C, 0),       /* vsro */
+            insn_v(13, 0, 0, 0x604, 0),       /* mfvscr */
+    };
+    run_diff("vmx_int_alu_cmp_shift_nosat", ialu_prog, sizeof ialu_prog / sizeof ialu_prog[0], setup_vmx_regs, 1);
+
+    /* Saturating ops setting VSCR.SAT */
+    const uint32_t sat_prog[] = {
+            insn_v(0, 12, 0, 0x30C, 0),       /* vspltisb v0, 12 */
+            insn_v(1, 0, 0, 0x300, 0),        /* vaddsbs v1, v0, v0 -> 24 (no sat) */
+            insn_v(2, 16, 0, 0x30C, 0),       /* vspltisb v2, -16 */
+            insn_v(3, 5, 6, 0x200, 0),        /* vaddubs v3, v5, v6 (saturates -> SAT=1) */
+            insn_v(4, 1, 2, 0x640, 0),        /* vsubuhs */
+            insn_v(5, 5, 6, 0x740, 0),        /* vsubshs */
+            insn_v(6, 5, 6, 0x340, 0),        /* vaddshs */
+            insn_v(7, 5, 6, 0x280, 0),        /* vadduws (helper) */
+    };
+    run_diff("vmx_int_saturating", sat_prog, sizeof sat_prog / sizeof sat_prog[0], setup_vmx_regs, 1);
+
+    /* 4. Vector FP across normal, +-0.0, denorm, Inf, NaN, FMA ties under NJ=0 and NJ=1 */
+    for (int nj = 0; nj < 2; nj++) {
+        setup_vmx_regs(g_ref, g_ref_ram);
+        static const uint32_t fp_lanes[3][4] = {
+                {0x3FC00000u, 0x80000000u, 0x00000001u, 0x7F800000u}, /* 1.5, -0.0, denorm, +Inf */
+                {0xC0200000u, 0x00000000u, 0x80000002u, 0xFF800000u}, /* -2.5, +0.0, -denorm, -Inf */
+                {0x7FC01234u, 0x7F805678u, 0x3F800001u, 0x3F800000u}, /* QNaN, SNaN, FMA tie candidate, 1.0 */
+        };
+        const uint32_t fprog[] = {
+                insn_v(10, 1, 2, 0x00A, 0),       /* vaddfp */
+                insn_v(11, 1, 2, 0x04A, 0),       /* vsubfp */
+                insn_v(12, 1, 2, 0x40A, 0),       /* vmaxfp */
+                insn_v(13, 1, 2, 0x44A, 0),       /* vminfp */
+                insn_va(14, 1, 2, 3, 46),         /* vmaddfp */
+                insn_va(15, 1, 2, 3, 47),         /* vnmsubfp */
+                insn_v(16, 4, 5, 0x00A, 0),       /* vaddfp pure finite normal */
+                insn_v(17, 4, 5, 0x04A, 0),       /* vsubfp pure finite normal */
+                insn_va(18, 4, 5, 6, 46),         /* vmaddfp pure finite normal */
+                insn_va(19, 4, 5, 6, 47),         /* vnmsubfp pure finite normal */
+                insn_v(20, 4, 5, 0x40A, 0),       /* vmaxfp pure finite normal */
+                insn_v(21, 4, 5, 0x44A, 0),       /* vminfp pure finite normal */
+                insn_v(22, 1, 2, 0x0C6, 1),       /* vcmpeqfp. */
+                insn_v(23, 4, 5, 0x1C6, 1),       /* vcmpgefp. */
+                insn_v(24, 1, 2, 0x2C6, 1),       /* vcmpgtfp. */
+                insn_v(25, 4, 5, 0x3C6, 1),       /* vcmpbfp. */
+                insn_v(26, 1, 2, 0x3C6, 1),       /* vcmpbfp. NaN/bounds */
+                insn_v(27, 0, 4, 0x10A, 0),       /* vrefp (helper fallback) */
+        };
+        /* Custom setup per nj run inline using run_diff wrapper with global state: */
+        pt_x64_jit_flush();
+        init_cpu_common(g_ref, g_ref_ram, setup_vmx_regs);
+        g_ref->vscr = nj ? 0x10000u : 0u;
+        for (int r = 1; r <= 3; r++)
+            for (int l = 0; l < 4; l++)
+                wbe32(g_ref->vr[r] + 4 * l, fp_lanes[r - 1][l]);
+        static const uint32_t norm_lanes[3][4] = {
+                {0x3FC00000u, 0xC1200000u, 0x42F60000u, 0x3E800000u},
+                {0xBF800000u, 0x41100000u, 0xC1C80000u, 0x40400000u},
+                {0x3F800000u, 0xBF000000u, 0x40000000u, 0xC0800000u},
+        };
+        for (int r = 4; r <= 6; r++)
+            for (int l = 0; l < 4; l++)
+                wbe32(g_ref->vr[r] + 4 * l, norm_lanes[r - 4][l]);
+        /* Also plant exact halfway tie inputs into v4 lane 3 for vmaddfp/vnmsubfp tie check! */
+        wbe32(g_ref->vr[4] + 12, 0x3F800001u);
+        wbe32(g_ref->vr[6] + 12, 0x3F800001u);
+        wbe32(g_ref->vr[5] + 12, 0x3F800000u);
+
+        memcpy(g_dut, g_ref, sizeof *g_dut);
+        memcpy(g_dut_ram, g_ref_ram, RAM_BYTES);
+        g_dut->mem = g_dut_ram;
+        g_dut->preg[0] = (PRegion){0, RAM_BYTES, g_dut_ram, 0};
+        write_insns_halt(g_ref_ram, CODE_BASE, fprog, sizeof fprog / sizeof fprog[0]);
+        write_insns_halt(g_dut_ram, CODE_BASE, fprog, sizeof fprog / sizeof fprog[0]);
+        int steps = 0;
+        while (!g_ref->halted && steps++ < MAX_STEPS)
+            interp_step(g_ref);
+        assert(g_ref->halted);
+        jit_run(g_dut);
+        assert_cpu_equal(nj ? "vmx_fp_nj1" : "vmx_fp_nj0", g_ref, g_dut, g_ref_ram, g_dut_ram);
+    }
+}
+
+static void setup_vmx_rand(CPU *c, uint8_t *ram) {
+    setup_rand(c, ram);
+    c->msr = MSR_FP | MSR_VEC;
+    c->vscr = (xr32() & 1u) ? 0x10000u : 0u;
+    for (int v = 0; v < 32; v++)
+        for (int b = 0; b < 4; b++)
+            wbe32(c->vr[v] + 4 * b, xr32());
+    /* Seed clean finite floats in v24..v31 too */
+    for (int v = 24; v < 32; v++) {
+        for (int b = 0; b < 4; b++) {
+            float f = ((float)((int32_t)(xr32() & 0xFF) - 128)) * 0.25f;
+            uint32_t u;
+            memcpy(&u, &f, 4);
+            wbe32(c->vr[v] + 4 * b, u);
+        }
+    }
+}
+
+static void test_vmx_random_stress(void) {
+    uint32_t prog[32];
+    static const uint32_t bin_xos[] = {
+            0x404, 0x444, 0x484, 0x4C4, 0x504, 0x000, 0x040, 0x080, 0x400, 0x440, 0x480,
+            0x200, 0x300, 0x600, 0x700, 0x240, 0x340, 0x640, 0x740, 0x002, 0x042, 0x082,
+            0x102, 0x142, 0x182, 0x202, 0x242, 0x282, 0x302, 0x342, 0x382, 0x402, 0x442,
+            0x502, 0x542, 0x00C, 0x04C, 0x08C, 0x10C, 0x14C, 0x18C, 0x00E, 0x04E, 0x40C,
+            0x44C, 0x144, 0x184, 0x244, 0x284, 0x344, 0x384, 0x044, 0x084, 0x006, 0x046,
+            0x086, 0x206, 0x246, 0x286, 0x306, 0x346, 0x386
+    };
+    for (int iter = 0; iter < 800; iter++) {
+        size_t n = 0;
+        while (n < 20) {
+            uint32_t pick = xr32() % 8u;
+            uint32_t vd = xr32() & 31u, va = xr32() & 31u, vb = xr32() & 31u, vc = xr32() & 31u;
+            if (pick < 3) {
+                uint32_t xo = bin_xos[xr32() % (sizeof bin_xos / sizeof bin_xos[0])];
+                int rc = ((xo & 63u) == 6u) ? (int)(xr32() & 1u) : 0;
+                prog[n++] = insn_v(vd, va, vb, xo, rc);
+            } else if (pick == 3) {
+                uint32_t low = (xr32() % 3u) + 42u;
+                prog[n++] = insn_va(vd, va, vb, low == 44 ? (vc & 15u) : vc, low);
+            } else if (pick == 4) {
+                uint32_t k = xr32() % 6u;
+                if (k < 3)
+                    prog[n++] = insn_v(vd, va & ((16u >> k) - 1u), vb, 0x20Cu | (k << 6), 0);
+                else
+                    prog[n++] = insn_v(vd, va, 0, 0x30Cu | ((k - 3u) << 6), 0);
+            } else if (pick == 5) {
+                uint32_t fxo = xr32() % 6u;
+                uint32_t fa = 24u + (xr32() & 7u), fb = 24u + (xr32() & 7u), fc = 24u + (xr32() & 7u);
+                if (fxo < 4) {
+                    static const uint32_t fx[] = {0x00A, 0x04A, 0x40A, 0x44A};
+                    prog[n++] = insn_v(24u + (vd & 7u), fa, fb, fx[fxo], 0);
+                } else {
+                    prog[n++] = insn_va(24u + (vd & 7u), fa, fb, fc, fxo == 4 ? 46u : 47u);
+                }
+            } else if (pick == 6) {
+                uint32_t fx[] = {0x0C6, 0x1C6, 0x2C6, 0x3C6};
+                prog[n++] = insn_v(vd, 24u + (va & 7u), 24u + (vb & 7u), fx[xr32() & 3u], (int)(xr32() & 1u));
+            } else {
+                static const uint32_t mxo[] = {6, 38, 7, 39, 71, 103, 359, 135, 167, 199, 231, 487};
+                uint32_t base = 1u + (xr32() % 3u);
+                uint32_t idxreg = 4u + (xr32() % 4u);
+                prog[n++] = insn_d(14, idxreg, 0, (int16_t)(xr32() & 0xFFu));
+                if (n < 20)
+                    prog[n++] = insn_x(31, vd, base, idxreg, mxo[xr32() % (sizeof mxo / sizeof mxo[0])], 0);
+            }
+        }
+        char label[48];
+        snprintf(label, sizeof label, "vmx_rand_%03d", iter);
+        run_diff(label, prog, n, setup_vmx_rand, 1);
+    }
+}
 static void test_random_stress(void) {
     uint32_t prog[32];
     for (int iter = 0; iter < 2400; iter++) {
@@ -865,10 +1205,160 @@ static void test_random_stress(void) {
     }
 }
 
+static void run_bench_mode(int mode) {
+    /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
+    enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
+    uint8_t *ram = mmap(NULL, BENCH_RAM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(ram != MAP_FAILED);
+
+    if (mode == 2) {
+        pt_hv_set_disabled(0);
+    } else {
+        pt_hv_set_disabled(1);
+    }
+    CPU *c = pt_hv_init(1);
+    if (mode == 2) {
+        assert(pt_x64_hvf_active() == 1);
+        pt_hv_map(ram, 0, BENCH_RAM, 0);
+    }
+
+    /* 1. Tight compute loop (20M iterations ~ 80M PPC insns via loop unroll or bounded runtime) */
+    uint32_t tight_prog[] = {
+            insn_d(14, 5, 0, 0),              /* 0x10000: li r5, 0 */
+            insn_xo(3, 3, 4, 0, 266, 0),      /* 0x10004: add r3, r3, r4 */
+            insn_xo(4, 4, 3, 0, 266, 0),      /* add r4, r4, r3 */
+            insn_d(14, 3, 3, 1),              /* addi r3, r3, 1 */
+            insn_xo(5, 5, 4, 0, 316, 0),      /* xor r5, r5, r4 */
+            insn_bc(16, 0, -16, 0, 0),        /* bdnz -16 (back to 0x10004) */
+    };
+    memset(c, 0, sizeof *c);
+    c->mem = ram;
+    c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+    c->npreg = 1;
+    c->sys = 1;
+    c->spr[287] = 0x80030102u;
+    c->msr = MSR_FP;
+    c->pc = 0x10000u;
+    c->gpr[3] = 1;
+    c->gpr[4] = 2;
+    c->ctr = (mode == 0) ? 5000000u : 80000000u;
+    write_insns_halt(ram, 0x10000u, tight_prog, sizeof tight_prog / sizeof tight_prog[0]);
+    uint64_t t0 = pt_hv_cntvct();
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (mode == 0) {
+        while (!c->halted)
+            interp_step(c);
+    } else {
+        jit_run(c);
+    }
+    uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    (void)t0;
+    double dt = (double)(t_end - t_start) / 1e9;
+    fprintf(stderr, "BENCH tight [%s]: insns=%llu time=%.3fs mips=%.1f ctr=%u r5=%08x\n",
+            mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"),
+            (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), c->ctr, c->gpr[5]);
+    if (mode != 0)
+        pt_hv_stats();
+
+    /* 2. Multi-MB (32 MiB = 8192 distinct 4 KiB pages) random pointer-chasing under MSR_DR=1 + HPT */
+    memset(ram, 0, BENCH_RAM);
+    /* Build single cycle across NPAGES 4 KiB pages */
+    uint32_t *perm = malloc(NPAGES * sizeof(uint32_t));
+    assert(perm != NULL);
+    for (uint32_t i = 0; i < NPAGES; i++)
+        perm[i] = i;
+    uint64_t seed = 0x9E3779B97F4A7C15ULL;
+    for (uint32_t i = NPAGES - 1; i > 0; i--) {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        uint32_t j = (uint32_t)((seed * 0x2545F4914F6CDD1DULL) >> 32) % (i + 1);
+        uint32_t tmp = perm[i];
+        perm[i] = perm[j];
+        perm[j] = tmp;
+    }
+    for (uint32_t k = 0; k < NPAGES; k++) {
+        uint32_t cur_pg = perm[k];
+        uint32_t nxt_pg = perm[(k + 1) % NPAGES];
+        uint32_t pa = ARRAY_PA + cur_pg * 4096u;
+        uint32_t nxt_ea = ARRAY_EA + nxt_pg * 4096u + ((k * 64u) & 0xFFCu);
+        /* Set pointer at page start AND at stride offset for all hops to land properly */
+        for (uint32_t off = 0; off < 4096u; off += 64u)
+            wbe32(ram + pa + off, nxt_ea);
+    }
+    free(perm);
+
+    /* HPT: SDR1 = HTAB_PA | 0x7 -> 512 KiB (8192 PTEGs, 1:1 zero collisions for 8192 pages!) */
+    uint32_t vsid = 0x000234u;
+    for (uint32_t p = 0; p < NPAGES; p++) {
+        uint32_t ea = ARRAY_EA + p * 4096u;
+        uint32_t pa = ARRAY_PA + p * 4096u;
+        uint32_t hash = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x1FFFu;
+        uint32_t pteg_pa = HTAB_PA + hash * 64u;
+        uint32_t api = (ea >> 22) & 0x3Fu;
+        wbe32(ram + pteg_pa + 0, (1u << 31) | (vsid << 7) | api);
+        wbe32(ram + pteg_pa + 4, (pa & ~0xFFFu) | 2u);
+    }
+
+    const uint32_t chase_prog[] = {
+            insn_d(15, 4, 0, ARRAY_EA >> 16), /* r4 = ARRAY_EA */
+            insn_d(32, 4, 4, 0),              /* loop: lwz r4, 0(r4) */
+            insn_d(32, 4, 4, 0),              /* lwz r4, 0(r4) */
+            insn_d(32, 4, 4, 0),              /* lwz r4, 0(r4) */
+            insn_d(32, 4, 4, 0),              /* lwz r4, 0(r4) */
+            insn_bc(16, 0, -16, 0, 0),        /* bdnz loop */
+    };
+    memset(c, 0, sizeof *c);
+    c->mem = ram;
+    c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+    c->npreg = 1;
+    c->sys = 1;
+    c->spr[287] = 0x80030102u;
+    c->msr = MSR_FP | MSR_DR;
+    c->spr[SPR_SDR1] = HTAB_PA | 0x7u;
+    for (int i = 0; i < 16; i++)
+        c->sr[i] = vsid;
+    c->xgen++;
+    c->pc = 0x10000u;
+    c->ctr = (mode == 0) ? 500000u : 10000000u;
+    write_insns_halt(ram, 0x10000u, chase_prog, sizeof chase_prog / sizeof chase_prog[0]);
+    if (mode != 0)
+        pt_x64_jit_flush();
+
+    t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (mode == 0) {
+        while (!c->halted)
+            interp_step(c);
+    } else {
+        jit_run(c);
+    }
+    t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dt = (double)(t_end - t_start) / 1e9;
+    fprintf(stderr, "BENCH 32MiB-chase [%s]: insns=%llu time=%.3fs mips=%.1f r4=%08x\n",
+            mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"),
+            (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), c->gpr[4]);
+    if (mode != 0)
+        pt_hv_stats();
+    munmap(ram, BENCH_RAM);
+}
+
 int main(int argc, char **argv) {
+    int bench_mode = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hvf"))
             g_use_hvf = 1;
+        else if (!strcmp(argv[i], "--bench-interp"))
+            bench_mode = 0;
+        else if (!strcmp(argv[i], "--bench-no-hvf"))
+            bench_mode = 1;
+        else if (!strcmp(argv[i], "--bench-hvf"))
+            bench_mode = 2;
+    }
+    if (bench_mode >= 0) {
+        run_bench_mode(bench_mode);
+        return 0;
     }
     pt_hv_set_disabled(!g_use_hvf);
     g_dut = pt_hv_init(1);
@@ -893,6 +1383,8 @@ int main(int argc, char **argv) {
     test_tlbie_diff();
     test_scalar_fp();
     test_exceptions_and_fallbacks();
+    test_vmx_suites();
+    test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;

@@ -23,6 +23,4 @@ clang -O2 -Wall -Wextra -Werror tests/guest-sleep-guard.c -framework CoreFoundat
 clang -O2 -Wall -Wextra -Werror tests/guest-tiger-sleep.c -framework CoreFoundation -o "$out/guest-tiger-sleep"
 "$out/guest-tiger-sleep"
 python3 tests/fp-window.py
-if [ "$ARCH" = "arm64" ]; then
-    python3 tools/check-leopard-negative.py
-fi
+python3 tools/check-leopard-negative.py

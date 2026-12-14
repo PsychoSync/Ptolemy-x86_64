@@ -49,6 +49,10 @@ if [ "$(uname -m)" = "x86_64" ]; then
         "$E"/jit_x86_64.c "$E"/hvf_x86_64.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c \
         -framework Hypervisor -lm -pthread -o build/test-x86_64-jit-diff
     codesign --force --sign - --entitlements "$E"/hv.entitlements build/test-x86_64-jit-diff
+    clang -std=gnu11 -O2 -Wall -Wextra -Werror -Iinclude -I"$E" tests/x86_64-smp-hvf.c \
+        "$E"/jit_x86_64.c "$E"/hvf_x86_64.c "$E"/interp.c "$E"/altivec.c "$E"/mmu.c \
+        -framework Hypervisor -lm -pthread -o build/test-x86_64-smp-hvf
+    codesign --force --sign - --entitlements "$E"/hv.entitlements build/test-x86_64-smp-hvf
     clang -std=gnu11 -O2 -I"$E" tests/epicycle/regress.c \
         "$E"/interp.c "$E"/mmu.c "$E"/altivec.c -lm -o build/test-epicycle-regress
 fi
@@ -96,6 +100,8 @@ if [ "${1-}" = "--test" ]; then
         ./build/test-x86_64-jit-diff --hvf
         PT_MAXBLK=1 ./build/test-x86_64-jit-diff --hvf
         PT_NOLINK=1 ./build/test-x86_64-jit-diff --hvf
+        ./build/test-x86_64-smp-hvf
+        ./build/test-x86_64-smp-hvf --no-hvf
         ./build/test-epicycle-regress
     fi
     PYTHONDONTWRITEBYTECODE=1 python3 tests/g4-coverage.py build/test-g4-decode

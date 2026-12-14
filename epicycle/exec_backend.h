@@ -47,8 +47,75 @@ enum {
     X64_VMCALL_SLOW_ST = 2,
     X64_VMCALL_FP_HELPER = 3,
     X64_VMCALL_SGL2DBL = 4,
-    X64_VMCALL_DBL2SGL = 5
+    X64_VMCALL_DBL2SGL = 5,
+    X64_VMCALL_VMX_HELPER = 6
 };
+
+enum { X64_VR_CACHE_SLOTS = 10 }; /* XMM6..XMM15 */
+
+typedef struct {
+    _Alignas(16) uint8_t rev16[16];
+    _Alignas(16) uint8_t rev32[16];
+    _Alignas(16) uint8_t rev64[16];
+    _Alignas(16) uint8_t mask15[16];
+    _Alignas(16) uint8_t mask31[16];
+    _Alignas(16) uint8_t mask7[16];
+    _Alignas(16) uint8_t allff[16];
+    _Alignas(16) uint8_t sign8[16];
+    _Alignas(16) uint8_t sign16[16];
+    _Alignas(16) uint8_t sign32[16];
+    _Alignas(16) uint8_t abs32_le[16];
+    _Alignas(16) uint8_t exp32_le[16];
+    _Alignas(16) uint8_t fma_tie_mask[16];
+    _Alignas(16) uint8_t fma_tie_val[16];
+    _Alignas(16) uint8_t lvsl_base[16];
+    _Alignas(16) uint8_t lvsr_base[16];
+    _Alignas(16) uint8_t pack_b_lo[16];
+    _Alignas(16) uint8_t pack_b_hi[16];
+    _Alignas(16) uint8_t pack_h_lo[16];
+    _Alignas(16) uint8_t pack_h_hi[16];
+} X64VmxConsts;
+
+static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
+    static const uint8_t r16[16] = {1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14};
+    static const uint8_t r32[16] = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12};
+    static const uint8_t r64[16] = {7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8};
+    static const uint8_t pbl[16] = {1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+    static const uint8_t pbh[16] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1, 3, 5, 7, 9, 11, 13, 15};
+    static const uint8_t phl[16] = {2, 3, 6, 7, 10, 11, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+    static const uint8_t phh[16] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2, 3, 6, 7, 10, 11, 14, 15};
+    memcpy(v->rev16, r16, 16);
+    memcpy(v->rev32, r32, 16);
+    memcpy(v->rev64, r64, 16);
+    memset(v->mask15, 0x0F, 16);
+    memset(v->mask31, 0x1F, 16);
+    memset(v->mask7, 0x07, 16);
+    memset(v->allff, 0xFF, 16);
+    memset(v->sign8, 0x80, 16);
+    memcpy(v->pack_b_lo, pbl, 16);
+    memcpy(v->pack_b_hi, pbh, 16);
+    memcpy(v->pack_h_lo, phl, 16);
+    memcpy(v->pack_h_hi, phh, 16);
+    for (int i = 0; i < 8; i++) {
+        v->sign16[2 * i] = 0x00;
+        v->sign16[2 * i + 1] = 0x80;
+    }
+    for (int i = 0; i < 4; i++) {
+        uint32_t s32 = 0x80000000u, a32 = 0x7FFFFFFFu, e32 = 0x7F800000u;
+        memcpy(v->sign32 + 4 * i, &s32, 4);
+        memcpy(v->abs32_le + 4 * i, &a32, 4);
+        memcpy(v->exp32_le + 4 * i, &e32, 4);
+    }
+    for (int i = 0; i < 2; i++) {
+        uint64_t tm = 0x1FFFFFFFull, tv = 0x10000000ull;
+        memcpy(v->fma_tie_mask + 8 * i, &tm, 8);
+        memcpy(v->fma_tie_val + 8 * i, &tv, 8);
+    }
+    for (int i = 0; i < 16; i++) {
+        v->lvsl_base[i] = (uint8_t)i;
+        v->lvsr_base[i] = (uint8_t)(16 + i);
+    }
+}
 
 typedef struct {
     uint64_t rip;
@@ -59,11 +126,14 @@ typedef struct {
     uint8_t byte_rev;
     uint8_t is_fp;
     uint8_t fp_reg;
-    uint8_t pad;
+    uint8_t is_rmw;
     uint32_t ppc_pc;
     uint32_t icount_done;
     int8_t slot_guest[6];
     uint8_t slot_dirty[6];
+    int8_t vr_slot_guest[X64_VR_CACHE_SLOTS];
+    uint8_t vr_slot_dirty[X64_VR_CACHE_SLOTS];
+    uint8_t vr_has_dirty;
 } X64MemSite;
 
 void pt_hv_set_disabled(int disabled);
@@ -73,11 +143,13 @@ uint64_t pt_x64_hvf_cpu_gva(const CPU *c);
 uint64_t pt_x64_hvf_shared_gva(const CPU *c, void **out_host);
 void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only);
 int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget);
+void pt_x64_hvf_kick(const CPU *c);
 
 const X64MemSite *pt_x64_jit_find_mem_site(uint64_t rip);
 void pt_x64_jit_fp_helper(CPU *c, uint32_t in);
 uint64_t pt_x64_jit_sgl2dbl(uint32_t w);
 uint32_t pt_x64_jit_dbl2sgl(uint64_t b);
+int pt_x64_jit_vmx_helper(CPU *c, uint32_t in);
 
 void pt_x64_jit_stats(void);
 void pt_x64_jit_flush(void);

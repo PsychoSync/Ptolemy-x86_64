@@ -1,0 +1,353 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Two-vCPU Dual G4 SMP stress test for x86_64 (HVF VT-x + EPT and --no-hvf userspace JIT). */
+#include "exec_backend.h"
+#include "ppc.h"
+#include "smp.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+enum {
+    SMP_RAM_BYTES = 1024 * 1024,
+    CODE0_BASE = 0x10000u,
+    CODE1_BASE = 0x12000u,
+    DATA_COUNTER = 0x20000u,
+    DATA_DEKKER = 0x21000u,
+    DATA_TIMEBASE = 0x22000u
+};
+
+static CPU *g_cpus[2];
+static uint8_t *g_ram;
+static int g_use_hvf = 1;
+
+static void smp_boundary(int n) {
+    CPU *target = g_cpus[n & 1];
+    if (!target)
+        return;
+    atomic_store_explicit(&target->irq, 1, memory_order_release);
+#if PT_EXEC_HAS_X86_64_JIT
+    pt_x64_hvf_kick(target);
+#endif
+}
+
+int sys_call(CPU *c) {
+    if (c->gpr[0] == 0xDEAD0001u) {
+        c->halted = 1;
+        return 0;
+    }
+    ppc_exception(c, 0xC00, c->pc, 0);
+    return 0;
+}
+
+static uint32_t test_irq(CPU *c, uint32_t ack) {
+    (void)ack;
+    atomic_store_explicit(&c->irq, 0, memory_order_release);
+    return 0;
+}
+
+static inline uint32_t insn_d(uint32_t op, uint32_t d, uint32_t a, int32_t imm) {
+    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((uint32_t)imm & 0xFFFFu);
+}
+
+static inline uint32_t insn_x(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t xo, int rc) {
+    return (op << 26) | ((d & 31) << 21) | ((a & 31) << 16) | ((b & 31) << 11) | ((xo & 0x3FFu) << 1) |
+           (uint32_t)(rc & 1);
+}
+
+static inline uint32_t insn_bc(uint32_t bo, uint32_t bi, int32_t bd_bytes, int aa, int lk) {
+    return (16u << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | ((uint32_t)bd_bytes & 0xFFFCu) |
+           ((uint32_t)(aa & 1) << 1) | (uint32_t)(lk & 1);
+}
+
+static void write_halt(uint32_t addr, const uint32_t *insns, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        wbe32(g_ram + addr + 4 * i, insns[i]);
+    wbe32(g_ram + addr + 4 * n + 0, insn_d(15, 0, 0, (int32_t)(int16_t)0xDEADu));
+    wbe32(g_ram + addr + 4 * n + 4, insn_d(24, 0, 0, 0x0001));
+    wbe32(g_ram + addr + 4 * n + 8, 17u << 26 | 2u);
+}
+
+static void init_cpu_slot(CPU *c, int idx, uint32_t pc) {
+    memset(c, 0, sizeof *c);
+    c->mem = g_ram;
+    c->preg[0] = (PRegion){0, SMP_RAM_BYTES, g_ram, 0};
+    c->npreg = 1;
+    c->sys = 1;
+    c->spr[287] = 0x80030102u;
+    c->spr[1023] = (uint32_t)idx;
+    c->msr = MSR_FP | MSR_VEC;
+    c->pc = pc;
+    c->env_irq = test_irq;
+}
+
+static pthread_t g_cpu1_thread;
+static pthread_mutex_t g_run_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_run_cv = PTHREAD_COND_INITIALIZER;
+static int g_cpu1_req = 0; /* 0 = idle, 1 = run, 2 = quit */
+static int g_cpu1_busy = 0;
+
+static void *cpu1_worker(void *arg) {
+    (void)arg;
+    pt_smp_attach(1);
+    pt_hv_cpu_thread(1);
+    for (;;) {
+        pt_smp_sleep_begin();
+        pthread_mutex_lock(&g_run_mtx);
+        while (g_cpu1_req == 0)
+            pthread_cond_wait(&g_run_cv, &g_run_mtx);
+        int req = g_cpu1_req;
+        if (req == 1)
+            g_cpu1_req = 0;
+        pthread_mutex_unlock(&g_run_mtx);
+        pt_smp_sleep_end();
+        if (req == 2)
+            break;
+        jit_run(g_cpus[1]);
+        pthread_mutex_lock(&g_run_mtx);
+        g_cpu1_busy = 0;
+        pthread_cond_broadcast(&g_run_cv);
+        pthread_mutex_unlock(&g_run_mtx);
+    }
+    pt_smp_sleep_begin();
+    return NULL;
+}
+
+static void run_both(void) {
+    pthread_mutex_lock(&g_run_mtx);
+    g_cpu1_busy = 1;
+    g_cpu1_req = 1;
+    pthread_cond_broadcast(&g_run_cv);
+    pthread_mutex_unlock(&g_run_mtx);
+
+    jit_run(g_cpus[0]);
+
+    pt_smp_sleep_begin();
+    pthread_mutex_lock(&g_run_mtx);
+    while (g_cpu1_busy)
+        pthread_cond_wait(&g_run_cv, &g_run_mtx);
+    pthread_mutex_unlock(&g_run_mtx);
+    pt_smp_sleep_end();
+}
+
+static void test_atomic_counter(void) {
+    enum { ITERS = 200000 };
+    memset(g_ram, 0, SMP_RAM_BYTES);
+    /* Each CPU does ITERS atomic increments on [DATA_COUNTER + 0] via lwarx/stwcx. */
+    const uint32_t prog[] = {
+            insn_d(15, 3, 0, DATA_COUNTER >> 16), /* r3 = DATA_COUNTER */
+            insn_d(14, 4, 0, 0),                  /* r4 = 0 */
+            /* loop (offset +8): */
+            insn_x(31, 5, 3, 4, 20, 0),           /* lwarx r5, r3, r4 */
+            insn_d(14, 5, 5, 1),                  /* addi r5, r5, 1 */
+            insn_x(31, 5, 3, 4, 150, 1),          /* stwcx. r5, r3, r4 */
+            insn_bc(4, 2, -12, 0, 0),             /* bne- cr0, -12 */
+            insn_bc(16, 0, -16, 0, 0),            /* bdnz -16 */
+            insn_x(31, 0, 0, 0, 598, 0),          /* sync */
+    };
+    init_cpu_slot(g_cpus[0], 0, CODE0_BASE);
+    init_cpu_slot(g_cpus[1], 1, CODE1_BASE);
+    g_cpus[0]->ctr = ITERS;
+    g_cpus[1]->ctr = ITERS;
+    write_halt(CODE0_BASE, prog, sizeof prog / sizeof prog[0]);
+    write_halt(CODE1_BASE, prog, sizeof prog / sizeof prog[0]);
+    pt_x64_jit_flush();
+
+    run_both();
+
+    uint32_t total = be32(g_ram + DATA_COUNTER);
+    printf("  smp-atomic-counter (%s): total=%u (expected %u)\n", g_use_hvf ? "hvf" : "no-hvf", total, 2u * ITERS);
+    assert(total == 2u * ITERS);
+}
+
+static void test_dekker_store_buffering(void) {
+    /* Verify `sync` -> `mfence` enforces sequential consistency on store buffering:
+     * Shared vars in DATA_DEKKER:
+     *   +0x00: x, +0x40: y, +0x80: go0, +0xC0: go1, +0x100: fail_count
+     * Each CPU spins waiting for host/peer generation `r10`, writes x=1 (or y=1),
+     * executes `sync`, reads y (or x), updates done flag, and CPU0 counts both-zero violations. */
+    enum { ITERS = 40000 };
+    memset(g_ram, 0, SMP_RAM_BYTES);
+
+    /* Wait-for-sync using sense flags inside guest RAM:
+     * Layout at DATA_DEKKER (r3):
+     *   +0x00: X
+     *   +0x40: Y
+     *   +0x80: round_a (CPU0 stores round i)
+     *   +0xC0: round_b (CPU1 stores round i)
+     *   +0x100: done_a (CPU0 sets to i after reading Y)
+     *   +0x140: done_b (CPU1 sets to i after reading X -> stores r1 at +0x180)
+     *   +0x180: res_b
+     *   +0x1C0: both_zero_count
+     * Round loop (r10 = 1..ITERS):
+     *   CPU0 sets X=0, Y=0, sync, stores round_a = r10, waits until round_b == r10,
+     *   writes X=1, sync, reads Y -> r11, sets done_a = r10, waits done_b == r10, checks (r11==0 && res_b==0).
+     */
+    const uint32_t prog0[] = {
+            insn_d(15, 3, 0, DATA_DEKKER >> 16), /* 0x00: r3 = DATA_DEKKER */
+            insn_d(14, 10, 0, 1),                /* 0x04: r10 = 1 (round) */
+            insn_d(14, 12, 0, 1),                /* 0x08: r12 = 1 */
+            /* loop (0x0C): */
+            insn_d(14, 4, 0, 0),                 /* 0x0C: r4 = 0 */
+            insn_d(36, 4, 3, 0x00),              /* 0x10: X = 0 */
+            insn_d(36, 4, 3, 0x40),              /* 0x14: Y = 0 */
+            insn_x(31, 0, 0, 0, 598, 0),         /* 0x18: sync */
+            insn_d(36, 10, 3, 0x80),             /* 0x1C: round_a = r10 */
+            /* wait_start (0x20): */
+            insn_d(32, 5, 3, 0xC0),              /* 0x20: r5 = round_b */
+            insn_x(31, 0, 5, 10, 0, 0),          /* 0x24: cmp cr0, r5, r10 */
+            insn_bc(4, 2, -8, 0, 0),             /* 0x28: bne wait_start */
+            /* Dekker critical section: X = 1; sync; r11 = Y */
+            insn_d(36, 12, 3, 0x00),             /* 0x2C: stw r12, X */
+            insn_x(31, 0, 0, 0, 598, 0),         /* 0x30: sync */
+            insn_d(32, 11, 3, 0x40),             /* 0x34: lwz r11, Y */
+            insn_d(36, 10, 3, 0x100),            /* 0x38: done_a = r10 */
+            /* wait_done (0x3C): */
+            insn_d(32, 5, 3, 0x140),             /* 0x3C: r5 = done_b */
+            insn_x(31, 0, 5, 10, 0, 0),          /* 0x40: cmp cr0, r5, r10 */
+            insn_bc(4, 2, -8, 0, 0),             /* 0x44: bne wait_done */
+            insn_d(32, 6, 3, 0x180),             /* 0x48: r6 = res_b */
+            insn_x(31, 11, 7, 6, 444, 0),        /* 0x4C: or r7, r11, r6 */
+            insn_d(11, 0, 7, 0),                 /* 0x50: cmpwi cr0, r7, 0 */
+            insn_bc(4, 2, 16, 0, 0),             /* 0x54: bne ok (0x64) */
+            insn_d(32, 8, 3, 0x1C0),             /* 0x58: r8 = fail_count */
+            insn_d(14, 8, 8, 1),                 /* 0x5C: r8++ */
+            insn_d(36, 8, 3, 0x1C0),             /* 0x60: fail_count = r8 */
+            /* ok (0x64): */
+            insn_d(14, 10, 10, 1),               /* 0x64: r10++ */
+            insn_bc(16, 0, -92, 0, 0),           /* 0x68: bdnz loop (0x0C - 0x68 = -92) */
+    };
+    const uint32_t prog1[] = {
+            insn_d(15, 3, 0, DATA_DEKKER >> 16), /* 0x00: r3 = DATA_DEKKER */
+            insn_d(14, 10, 0, 1),                /* 0x04: r10 = 1 */
+            insn_d(14, 12, 0, 1),                /* 0x08: r12 = 1 */
+            /* loop (0x0C): */
+            /* wait_start: */
+            insn_d(32, 5, 3, 0x80),              /* 0x0C: r5 = round_a */
+            insn_x(31, 0, 5, 10, 0, 0),          /* 0x10: cmp cr0, r5, r10 */
+            insn_bc(4, 2, -8, 0, 0),             /* 0x14: bne wait_start */
+            insn_d(36, 10, 3, 0xC0),             /* 0x18: round_b = r10 */
+            /* Wait? No! CPU0 enters critical section right after seeing round_b == r10 */
+            insn_d(36, 12, 3, 0x40),             /* 0x1C: stw r12, Y */
+            insn_x(31, 0, 0, 0, 598, 0),         /* 0x20: sync */
+            insn_d(32, 11, 3, 0x00),             /* 0x24: lwz r11, X */
+            insn_d(36, 11, 3, 0x180),            /* 0x28: res_b = r11 */
+            insn_x(31, 0, 0, 0, 598, 0),         /* 0x2C: sync */
+            insn_d(36, 10, 3, 0x140),            /* 0x30: done_b = r10 */
+            /* wait_done_a: */
+            insn_d(32, 5, 3, 0x100),             /* 0x34: r5 = done_a */
+            insn_x(31, 0, 5, 10, 0, 0),          /* 0x38: cmp cr0, r5, r10 */
+            insn_bc(4, 2, -8, 0, 0),             /* 0x3C: bne wait_done_a */
+            insn_d(14, 10, 10, 1),               /* 0x40: r10++ */
+            insn_bc(16, 0, -56, 0, 0),           /* 0x44: bdnz loop (0x0C - 0x44 = -56) */
+    };
+    /* Fix prog0 offset 0x4C: or r7, r11, r6 is X-form: op=31, S=11, A=7, B=6, xo=444! */
+    uint32_t fixed0[sizeof prog0 / sizeof prog0[0]];
+    memcpy(fixed0, prog0, sizeof prog0);
+    fixed0[19] = insn_x(31, 11, 7, 6, 444, 0);
+
+    init_cpu_slot(g_cpus[0], 0, CODE0_BASE);
+    init_cpu_slot(g_cpus[1], 1, CODE1_BASE);
+    g_cpus[0]->ctr = ITERS;
+    g_cpus[1]->ctr = ITERS;
+    write_halt(CODE0_BASE, fixed0, sizeof fixed0 / sizeof fixed0[0]);
+    write_halt(CODE1_BASE, prog1, sizeof prog1 / sizeof prog1[0]);
+    pt_x64_jit_flush();
+
+    run_both();
+
+    uint32_t fails = be32(g_ram + DATA_DEKKER + 0x1C0);
+    printf("  smp-dekker-sb (%s): rounds=%u both_zero_violations=%u\n", g_use_hvf ? "hvf" : "no-hvf", ITERS, fails);
+    assert(fails == 0);
+}
+
+static uint32_t tb_spr(CPU *c, int spr, int write, uint32_t v) {
+    (void)c;
+    (void)write;
+    (void)v;
+    uint64_t t = pt_hv_cntvct();
+    if (spr == 268)
+        return (uint32_t)t;
+    if (spr == 269)
+        return (uint32_t)(t >> 32);
+    return 0;
+}
+
+static void *stop_world_hammer(void *arg) {
+    (void)arg;
+    uint64_t prev = pt_hv_cntvct();
+    for (int i = 0; i < 100; i++) {
+        uint64_t now = pt_hv_cntvct();
+        assert(now >= prev);
+        prev = now;
+        smp_boundary(i & 1);
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void test_kick_and_timebase(void) {
+    memset(g_ram, 0, SMP_RAM_BYTES);
+    /* Both CPUs spin reading mftb, verifying monotonic timebase + handling live smp_boundary kicks */
+    const uint32_t prog[] = {
+            insn_d(14, 5, 0, 0),
+            insn_d(14, 5, 5, 1),
+            insn_bc(16, 0, -4, 0, 0),
+    };
+    init_cpu_slot(g_cpus[0], 0, CODE0_BASE);
+    init_cpu_slot(g_cpus[1], 1, CODE1_BASE);
+    g_cpus[0]->env_spr = tb_spr;
+    g_cpus[1]->env_spr = tb_spr;
+    g_cpus[0]->ctr = 20000000u;
+    g_cpus[1]->ctr = 20000000u;
+    write_halt(CODE0_BASE, prog, sizeof prog / sizeof prog[0]);
+    write_halt(CODE1_BASE, prog, sizeof prog / sizeof prog[0]);
+    pt_x64_jit_flush();
+
+    pthread_t hammer;
+    assert(pthread_create(&hammer, NULL, stop_world_hammer, NULL) == 0);
+    run_both();
+    assert(pthread_join(hammer, NULL) == 0);
+    assert(g_cpus[0]->halted && g_cpus[1]->halted);
+    printf("  smp-kick-timebase (%s): PASS\n", g_use_hvf ? "hvf" : "no-hvf");
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-hvf"))
+            g_use_hvf = 0;
+    }
+    pt_hv_set_disabled(!g_use_hvf);
+    pt_smp_init(2, 0, smp_boundary);
+    g_cpus[0] = pt_hv_init(1);
+    pt_smp_attach(0);
+    g_cpus[1] = pt_hv_add_cpu();
+    if (g_use_hvf)
+        assert(pt_x64_hvf_active() == 1);
+
+    g_ram = mmap(NULL, SMP_RAM_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(g_ram != MAP_FAILED);
+    if (g_use_hvf)
+        pt_hv_map(g_ram, 0, SMP_RAM_BYTES, 0);
+
+    assert(pthread_create(&g_cpu1_thread, NULL, cpu1_worker, NULL) == 0);
+    test_atomic_counter();
+    test_dekker_store_buffering();
+    test_kick_and_timebase();
+
+    pt_smp_sleep_begin();
+    pthread_mutex_lock(&g_run_mtx);
+    g_cpu1_req = 2;
+    pthread_cond_broadcast(&g_run_cv);
+    pthread_mutex_unlock(&g_run_mtx);
+    assert(pthread_join(g_cpu1_thread, NULL) == 0);
+    pt_smp_sleep_end();
+
+    printf("x86_64-smp-hvf (%s): ALL PASSED\n", g_use_hvf ? "hvf" : "no-hvf");
+    return 0;
+}

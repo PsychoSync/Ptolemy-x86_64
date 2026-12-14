@@ -814,6 +814,9 @@ static void schedule_alarm(void) {
 static void kick(void *opaque) {
     CPU *c = opaque;
     atomic_store_explicit(&c->irq, 1, memory_order_release);
+#if PT_EXEC_HAS_X86_64_JIT
+    pt_x64_hvf_kick(c);
+#endif
     pt_event_signal(c == cpu1 ? &wake1 : &wake);
 }
 /* Two CPUs: MacRISC2CPU registers each of them without nap (supports_nap = !flush-on-lock, and it sets flush-on-lock
@@ -841,7 +844,11 @@ static void nap_boot_arg(int on) {
     }
 }
 static void smp_boundary(int n) { /* epicycle/smp.c: that CPU leaves its block at its next interrupt check */
-    atomic_store_explicit(&(n ? cpu1 : cpu0)->irq, 1, memory_order_release);
+    CPU *target = n ? cpu1 : cpu0;
+    atomic_store_explicit(&target->irq, 1, memory_order_release);
+#if PT_EXEC_HAS_X86_64_JIT
+    pt_x64_hvf_kick(target);
+#endif
 }
 int sys_call(CPU *c) {
     ppc_exception(c, 0xc00, c->pc, 0);

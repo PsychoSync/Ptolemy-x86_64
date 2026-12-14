@@ -2,6 +2,7 @@
 """Assertion-based mutations of the closeout contracts; never modify the input tree."""
 
 from pathlib import Path
+import platform
 import re
 import resource
 import shutil
@@ -72,64 +73,67 @@ def main():
             dest = tree / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, dest)
-        fp = [
-            '-std=gnu11',
-            '-D_DARWIN_C_SOURCE',
-            '-O2',
-            '-Iepicycle',
-            'tests/fp-directed-jit.c',
-            'epicycle/interp.c',
-            'epicycle/altivec.c',
-            'epicycle/mmu.c',
-            '-lm',
-        ]
-        check(
-            tree,
-            'PPC RN=1 must map to ARM toward-zero',
-            [('epicycle/jit.c', 'movw(T2, 3u << 22);', 'movw(T2, 2u << 22);')],
-            fp,
-            'directed mismatch',
-        )
-        check(
-            tree,
-            'FPCR must be restored at the block boundary',
-            [('epicycle/jit.c', 'E(0xD51B4400u | ZR);', 'E(0xD503201Fu);')],
-            fp,
-            'fpcr==0',
-        )
-        check(
-            tree,
-            'directed FR depends on sign and direction',
-            [('epicycle/jit.c', '2u << 10 | T2 << 5);', '3u << 10 | T2 << 5);')],
-            fp,
-            'directed mismatch',
-        )
-        moves = [s.replace('fp-directed-jit.c', 'fp-moves-jit.c') for s in fp]
-        check(
-            tree,
-            'fneg must preserve the cached source when destination is uncached',
-            [('epicycle/jit.c', '(xo == 72 ? src : 1);', 'src;')],
-            moves,
-            'cached_bits',
-        )
-        check(
-            tree,
-            'same SR in different effective segments is not one MMU set',
-            [
-                ('epicycle/hvf.c', '(srv ^ seg << 24) *', 'srv *'),
-                ('epicycle/hvf.c', 'st[i].srv == srv && st[i].seg == seg', 'st[i].srv == srv'),
-            ],
-            [
-                '-O1',
-                '-Wl,-dead_strip',
-                '-ffunction-sections',
-                '-fdata-sections',
-                '-framework',
-                'Hypervisor',
-                'tests/mmu-segment-key.c',
-            ],
-            'store(1,6)!=store(1,1)',
-        )
+        ran = 0
+        if platform.machine() == 'arm64':
+            fp = [
+                '-std=gnu11',
+                '-D_DARWIN_C_SOURCE',
+                '-O2',
+                '-Iepicycle',
+                'tests/fp-directed-jit.c',
+                'epicycle/interp.c',
+                'epicycle/altivec.c',
+                'epicycle/mmu.c',
+                '-lm',
+            ]
+            check(
+                tree,
+                'PPC RN=1 must map to ARM toward-zero',
+                [('epicycle/jit.c', 'movw(T2, 3u << 22);', 'movw(T2, 2u << 22);')],
+                fp,
+                'directed mismatch',
+            )
+            check(
+                tree,
+                'FPCR must be restored at the block boundary',
+                [('epicycle/jit.c', 'E(0xD51B4400u | ZR);', 'E(0xD503201Fu);')],
+                fp,
+                'fpcr==0',
+            )
+            check(
+                tree,
+                'directed FR depends on sign and direction',
+                [('epicycle/jit.c', '2u << 10 | T2 << 5);', '3u << 10 | T2 << 5);')],
+                fp,
+                'directed mismatch',
+            )
+            moves = [s.replace('fp-directed-jit.c', 'fp-moves-jit.c') for s in fp]
+            check(
+                tree,
+                'fneg must preserve the cached source when destination is uncached',
+                [('epicycle/jit.c', '(xo == 72 ? src : 1);', 'src;')],
+                moves,
+                'cached_bits',
+            )
+            check(
+                tree,
+                'same SR in different effective segments is not one MMU set',
+                [
+                    ('epicycle/hvf.c', '(srv ^ seg << 24) *', 'srv *'),
+                    ('epicycle/hvf.c', 'st[i].srv == srv && st[i].seg == seg', 'st[i].srv == srv'),
+                ],
+                [
+                    '-O1',
+                    '-Wl,-dead_strip',
+                    '-ffunction-sections',
+                    '-fdata-sections',
+                    '-framework',
+                    'Hypervisor',
+                    'tests/mmu-segment-key.c',
+                ],
+                'store(1,6)!=store(1,1)',
+            )
+            ran += 5
         nv = [
             '-std=c11',
             '-D_DARWIN_C_SOURCE',
@@ -167,7 +171,8 @@ def main():
             ['-O2', 'tests/guest-sleep-guard.c', '-framework', 'CoreFoundation'],
             'g.active',
         )
-    print('PASS: 8 assertion-based closeout negative controls; input tree unchanged')
+        ran += 3
+    print(f'PASS: {ran} assertion-based closeout negative controls; input tree unchanged')
 
 
 if __name__ == '__main__':
