@@ -1894,9 +1894,15 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             if (lk)
                 x64_mov_mi32(b, X64_RBP, CPU_OFF(lr), pc + 4);
             ctx->insns++;
-            rc_flush_all(ctx);
-            emit_exit_ind_rax(ctx, ctx->insns);
             if (has_ctr || has_cr) {
+                uint8_t sg[6], sd[6];
+                int8_t vsg[X64_VR_CACHE_SLOTS];
+                uint8_t vsd[X64_VR_CACHE_SLOTS];
+                rc_snapshot_take(ctx, sg, sd);
+                vr_snapshot_take(ctx, vsg, vsd);
+                emit_flush_snapshot(b, sg, sd);
+                emit_vr_flush_snapshot(b, vsg, vsd);
+                emit_exit_ind_rax(ctx, ctx->insns);
                 uint8_t *fall = b->p;
                 if (has_ctr)
                     x64_patch_rel32(b, j_not_ctr, fall);
@@ -1906,6 +1912,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                     x64_mov_mi32(b, X64_RBP, CPU_OFF(lr), pc + 4);
                 return 0;
             }
+            rc_flush_all(ctx);
+            emit_exit_ind_rax(ctx, ctx->insns);
             return 1;
         }
         if (xo == 0) { /* mcrf */

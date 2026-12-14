@@ -902,6 +902,19 @@ static void test_vmx_suites(void) {
     };
     run_diff("vmx_dsi_dirty_xmm_flush", dsi_prog, sizeof dsi_prog / sizeof dsi_prog[0], setup_vmx_dsi, 1);
 
+    /* Untaken conditional bclr / bcctr must preserve dirty GPR + VR cache slots across fallthrough */
+    const uint32_t untaken_bclr_prog[] = {
+            insn_d(14, 3, 0, 0x1234),         /* li r3, 0x1234 (dirty GPR) */
+            insn_v(1, 2, 3, 0x000, 0),        /* vaddubm v1, v2, v3 (dirty VR) */
+            insn_d(14, 4, 0, 7),              /* li r4, 7 */
+            insn_d(11, 0, 4, 0),              /* cmpwi cr0, r4, 0 */
+            insn_xl(12, 2, 16, 0),            /* beqlr (untaken!) */
+            insn_xl(12, 2, 528, 0),           /* beqctr (untaken!) */
+            insn_d(14, 5, 3, 1),              /* addi r5, r3, 1 */
+    };
+    run_diff("untaken_cond_bclr_bcctr_dirty_cache", untaken_bclr_prog,
+             sizeof untaken_bclr_prog / sizeof untaken_bclr_prog[0], setup_vmx_regs, 1);
+
     /* 2. Permute, splat, merge, pack, unpack & register-cache spilling (>10 live vectors) */
     const uint32_t perm_prog[] = {
             insn_v(10, 1, 2, 0x404, 0),       /* vand */
