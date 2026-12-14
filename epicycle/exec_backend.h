@@ -52,12 +52,20 @@ enum {
     X64_VMCALL_MFTB = 7
 };
 
-enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096 }; /* XMM6..XMM15 */
+enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 32768, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 32 };
 
 typedef struct {
     uint64_t key;
     uint64_t code;
 } X64L1Entry;
+
+typedef struct {
+    uint64_t key_lo;
+    uint32_t key_hi;
+    uint32_t pad;
+    uint64_t code;
+    uint64_t pad2;
+} X64L2Entry;
 
 typedef struct {
     _Alignas(16) uint8_t rev16[16];
@@ -130,6 +138,20 @@ typedef struct {
     uint64_t pad;
     _Alignas(16) X64VmxConsts vmx;
     X64L1Entry l1[X64_L1_ENTRIES];
+    uint64_t l2_base;
+    uint64_t l2_epoch;
+    uint64_t real_cr3;
+    uint64_t cur_cr3;
+    uint32_t vs_ok;
+    uint32_t srgen_ok;
+    uint32_t const_tag_bits;
+    uint32_t pad_sh;
+    uint64_t tsc_base;
+    uint64_t mat_base;
+    uint64_t tsc_to_mat_mul;
+    uint64_t vs_cr3[X64_HV_DR1_SLOTS];
+    uint32_t vs_pr[X64_HV_DR1_SLOTS];
+    _Alignas(16) uint32_t vs_sr[X64_HV_DR1_SLOTS][16];
 } X64SharedArea;
 
 typedef struct {
@@ -154,6 +176,8 @@ typedef struct {
 void pt_hv_set_disabled(int disabled);
 int pt_x64_hvf_active(void);
 void *pt_x64_hvf_code_buf(size_t *out_size, int64_t *out_delta);
+void *pt_x64_hvf_l2_buf(uint64_t *out_gva);
+void pt_x64_hvf_get_tsc_cal(uint64_t *tsc_base, uint64_t *mat_base, uint64_t *mul);
 uint64_t pt_x64_hvf_cpu_gva(const CPU *c);
 uint64_t pt_x64_hvf_shared_gva(const CPU *c, void **out_host);
 void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only);

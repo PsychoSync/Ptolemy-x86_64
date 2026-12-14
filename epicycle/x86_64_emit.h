@@ -304,6 +304,19 @@ static inline void x64_call_r64(X64Buf *b, int r) {
     x64_modrm_rr(b, 2, r);
 }
 
+static inline void x64_call_to(X64Buf *b, const void *target) {
+    x64_emit8(b, 0xE8);
+    int64_t diff = (const uint8_t *)target - (b->p + 4);
+    x64_emit32(b, (uint32_t)(int32_t)diff);
+}
+
+static inline void x64_mov_cr3_r64(X64Buf *b, int src) {
+    x64_rex(b, 0, 3, 0, src);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0x22);
+    x64_modrm_rr(b, 3, src);
+}
+
 /* --- Data movement --- */
 static inline void x64_mov_rr32(X64Buf *b, int dst, int src) {
     if (dst == src) {
@@ -597,6 +610,7 @@ static inline void x64_alu_sib_rm64(X64Buf *b, int op, int dst, int base, int id
     static inline void x64_##name##_rm32(X64Buf *b, int d, int p, int32_t o) { x64_alu_rm(b, op, 0, d, p, o); } \
     static inline void x64_##name##_rm64(X64Buf *b, int d, int p, int32_t o) { x64_alu_rm(b, op, 1, d, p, o); } \
     static inline void x64_##name##_mr32(X64Buf *b, int p, int32_t o, int s) { x64_alu_mr(b, op, 0, p, o, s); } \
+    static inline void x64_##name##_mr64(X64Buf *b, int p, int32_t o, int s) { x64_alu_mr(b, op, 1, p, o, s); } \
     static inline void x64_##name##_mi32(X64Buf *b, int p, int32_t o, int32_t i) { x64_alu_mi(b, op, 0, p, o, i); } \
     static inline void x64_##name##_mi64(X64Buf *b, int p, int32_t o, int32_t i) { x64_alu_mi(b, op, 1, p, o, i); }
 
@@ -691,6 +705,17 @@ static inline void x64_mul_r32(X64Buf *b, int src) {
     x64_rex(b, 0, 0, 0, src);
     x64_emit8(b, 0xF7);
     x64_modrm_rr(b, 4, src);
+}
+
+static inline void x64_mul_rm64(X64Buf *b, int base, int32_t disp) {
+    x64_rex(b, 1, 0, 0, base);
+    x64_emit8(b, 0xF7);
+    x64_modrm_mem(b, 4, base, disp);
+}
+
+static inline void x64_rdtsc(X64Buf *b) {
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0x31);
 }
 
 static inline void x64_imul_r32(X64Buf *b, int src) {
@@ -790,6 +815,21 @@ static inline void x64_shrd_r32_cl(X64Buf *b, int dst, int src) {
     x64_emit8(b, 0x0F);
     x64_emit8(b, 0xAD);
     x64_modrm_rr(b, src, dst);
+}
+
+static inline void x64_shrd_r64_imm(X64Buf *b, int dst, int src, uint8_t imm) {
+    x64_rex(b, 1, src, 0, dst);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xAC);
+    x64_modrm_rr(b, src, dst);
+    x64_emit8(b, imm);
+}
+
+static inline void x64_bsf_rr32(X64Buf *b, int dst, int src) {
+    x64_rex(b, 0, dst, 0, src);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xBC);
+    x64_modrm_rr(b, dst, src);
 }
 
 static inline void x64_bsr_rr32(X64Buf *b, int dst, int src) {

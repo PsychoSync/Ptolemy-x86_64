@@ -1166,6 +1166,237 @@ static void test_new_jit_opcodes(void) {
     run_diff("evict_dirty6_mtspr_hid0", evict_hid0, sizeof evict_hid0 / sizeof evict_hid0[0], setup_new_sprs, 1);
 }
 
+static void sys2_halt_mmio(CPU *c, uint32_t pa, uint8_t *buf, int bytes, int store) {
+    if (pa == 0xF00000FCu && store && bytes == 4) {
+        c->halted = 1;
+        c->irq = 1;
+        return;
+    }
+    test_env_mmio(c, pa, buf, bytes, store);
+}
+
+static void setup_sys2_mmu(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    c->sys = 2;
+    c->msr = MSR_FP | MSR_ME;
+    c->env_mmio = sys2_halt_mmio;
+    /* Install 1:1 PTE for code page 0x10000..0x11FFF under SR0 = 0x10000 */
+    uint32_t vsid0 = 0x00010000u;
+    uint32_t vsid1b = 0x000AA000u;
+    c->sr[0] = vsid0;
+    for (uint32_t pg = 0x10000u; pg <= 0x11000u; pg += 0x1000u) {
+        uint32_t api = (pg >> 22) & 0x3Fu;
+        uint32_t h = (vsid0 ^ ((pg >> 12) & 0xFFFFu)) & 0x3FFu;
+        wbe32(ram + HTAB_BASE + h * 64u, 0x80000000u | (vsid0 << 7) | api);
+        wbe32(ram + HTAB_BASE + h * 64u + 4, pg | 2u);
+    }
+    /* Map DATA_BASE+0x2000 under EA 0x10022000 with VSID1b too (value 0x778899AA) */
+    uint32_t ea1 = 0x10022000u;
+    uint32_t api1 = (ea1 >> 22) & 0x3Fu;
+    uint32_t h1 = (vsid1b ^ ((ea1 >> 12) & 0xFFFFu)) & 0x3FFu;
+    wbe32(ram + HTAB_BASE + h1 * 64u, 0x80000000u | (vsid1b << 7) | api1);
+    wbe32(ram + HTAB_BASE + h1 * 64u + 4, (DATA_BASE + 0x4000u) | 2u);
+    wbe32(ram + DATA_BASE + 0x4000u, 0x778899AAu);
+
+    /* Custom 0xC00 handler: updates SR1 via mtsrin r6, r4 (switching to r6), bumps r27, reads 0(r4) -> r28, rfi */
+    const uint32_t sc_handler[] = {
+            insn_d(14, 27, 27, 1),                      /* addi r27, r27, 1 */
+            insn_x(31, 6, 0, 4, 242, 0),                /* mtsrin r6, r4 (DR=0!) */
+            insn_xl(0, 0, 50, 0),                       /* rfi */
+    };
+    write_insns(ram, 0xC00u, sc_handler, sizeof sc_handler / sizeof sc_handler[0]);
+    /* Target block at 0x11000 for clean MMIO-halt exit */
+    wbe32(ram + 0x11000u, insn_d(24, 0, 0, 0));         /* nop */
+}
+
+static void setup_lswi_dsi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    for (uint32_t i = 0; i < 64; i++)
+        ram[DATA_BASE + 0x3FC0u + i] = (uint8_t)(0x10u + i);
+    c->gpr[20] = 0x10023FF4u; /* 12 bytes before unmapped 0x10024000 */
+    c->gpr[21] = 0x10023FC0u; /* cleanly inside mapped RW page */
+}
+
+static void test_phase6_fastpaths(void) {
+    /* 1. mtsr / mtsrin under DR=0 and DR=1, unchanged write, and segment 0 vs segment 1 */
+    const uint32_t mtsrin_prog[] = {
+            insn_d(15, 4, 0, 0x1002),
+            insn_d(24, 4, 4, 0x2000),                   /* r4 = 0x10022000 (seg 1) */
+            insn_d(15, 5, 0, 0x000A),
+            insn_d(24, 5, 5, 0xBC00),                   /* VSID A */
+            insn_d(15, 6, 0, 0x000D),
+            insn_d(24, 6, 6, 0xEF00),                   /* VSID B */
+            insn_x(31, 5, 0, 4, 242, 0),                /* mtsrin r5, r4 under DR=0 */
+            insn_x(31, 5, 0, 4, 242, 0),                /* unchanged mtsrin under DR=0 */
+            insn_x(31, 16, 0, 0, 83, 0),                /* mfmsr r16 */
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),               /* mtmsr DR=1 */
+            insn_d(32, 18, 4, 0),                       /* read VSID A -> 0xCAFEBABE */
+            insn_x(31, 6, 0, 4, 242, 0),                /* mtsrin r6, r4 under DR=1 -> VSID B */
+            insn_d(32, 19, 4, 0),                       /* read VSID B -> 0x11223344 */
+            insn_x(31, 6, 0, 4, 242, 0),                /* unchanged mtsrin under DR=1 */
+            insn_d(32, 20, 4, 0),                       /* read VSID B -> 0x11223344 */
+            (31u << 26) | (5u << 21) | (1u << 16) | (210u << 1), /* mtsr 1, r5 under DR=1 -> VSID A */
+            insn_d(32, 21, 4, 0),                       /* read VSID A -> 0xCAFEBABE */
+    };
+    run_diff("phase6_mtsr_mtsrin_dr0_dr1", mtsrin_prog, sizeof mtsrin_prog / sizeof mtsrin_prog[0], setup_mem_mmu, 1);
+
+    /* 2. sys=2 sc -> mtsrin -> rfi roundtrip + L2 hit across IR/DR/PR mode switches + mtmsr reserve preserve */
+
+
+    /* Clean exact sys=2 program with explicit index constants */
+    uint32_t p2[48];
+    size_t k = 0;
+    p2[k++] = insn_d(15, 4, 0, 0x1002);
+    p2[k++] = insn_d(24, 4, 4, 0x2000);                 /* 1: r4 = 0x10022000 */
+    p2[k++] = insn_d(15, 6, 0, 0x000Au);
+    p2[k++] = insn_d(24, 6, 6, 0xA000u);                /* 3: r6 = 0xAA000 */
+    p2[k++] = insn_d(15, 8, 0, 0x000Du);
+    p2[k++] = insn_d(24, 8, 8, 0xEF00u);                /* 5: r8 = 0xDEF00 */
+    p2[k++] = insn_d(14, 27, 0, 0);                     /* 6 */
+    p2[k++] = insn_d(15, 10, 0, DATA_BASE >> 16);       /* 7 */
+    p2[k++] = insn_x(31, 11, 0, 10, 20, 0);             /* 8: lwarx r11, 0, r10 */
+    p2[k++] = insn_x(31, 16, 0, 0, 83, 0);              /* 9: mfmsr r16 */
+    p2[k++] = insn_d(24, 17, 16, MSR_IR | MSR_DR);      /* 10 */
+    p2[k++] = insn_x(31, 17, 0, 0, 146, 0);             /* 11: mtmsr IR=1, DR=1 (keeps reserve!) */
+    p2[k++] = insn_d(14, 12, 11, 7);                    /* 12 */
+    p2[k++] = insn_x(31, 12, 0, 10, 150, 1);            /* 13: stwcx. r12, 0, r10 */
+    p2[k++] = insn_d(14, 5, 0, 6);                      /* 14: li r5, 6 */
+    p2[k++] = insn_mtspr(9, 5);                         /* 15: mtctr r5 */
+    size_t idx_blr_target = k + 6;                      /* instruction after blr */
+    p2[k++] = insn_d(15, 22, 0, (CODE_BASE + (uint32_t)(idx_blr_target * 4)) >> 16);
+    p2[k++] = insn_d(24, 22, 22, (CODE_BASE + (uint32_t)(idx_blr_target * 4)) & 0xFFFFu);
+    size_t idx_loop = k;
+    p2[k++] = 17u << 26 | 2u;                           /* sc -> 0xC00 -> rfi */
+    p2[k++] = insn_d(32, 24, 4, 0);                     /* load via SR1 */
+    p2[k++] = insn_mtspr(8, 22);                        /* mtlr r22 */
+    p2[k++] = insn_xl(20, 0, 16, 0);                    /* blr -> idx_blr_target (indirect!) */
+    /* idx_blr_target: swap r6 <-> r8 */
+    p2[k++] = insn_x(31, 6, 25, 6, 444, 0);             /* mr r25, r6 */
+    p2[k++] = insn_x(31, 8, 6, 8, 444, 0);              /* mr r6, r8 */
+    p2[k++] = insn_x(31, 25, 8, 25, 444, 0);            /* mr r8, r25 */
+    p2[k++] = insn_xo(29, 29, 24, 0, 266, 0);           /* add r29, r29, r24 */
+    {
+        int32_t bd = (int32_t)((ssize_t)idx_loop - (ssize_t)k) * 4;
+        p2[k++] = insn_bc(16, 0, bd, 0, 0);             /* bdnz idx_loop */
+    }
+    /* Test rfi -> PR=1 (real-mode user DR=0, IR=0), execute sc -> rfi, then MMIO halt + blr -> 0x11000 */
+    size_t idx_pr1 = k + 6;
+    p2[k++] = insn_d(15, 19, 0, (CODE_BASE + (uint32_t)(idx_pr1 * 4)) >> 16);
+    p2[k++] = insn_d(24, 19, 19, (CODE_BASE + (uint32_t)(idx_pr1 * 4)) & 0xFFFFu);
+    p2[k++] = insn_mtspr(26, 19);                       /* SRR0 */
+    p2[k++] = insn_d(14, 20, 0, MSR_PR);                /* SRR1 = PR=1, DR=0, IR=0 */
+    p2[k++] = insn_mtspr(27, 20);                       /* SRR1 */
+    p2[k++] = insn_xl(0, 0, 50, 0);                     /* rfi -> idx_pr1 under PR=1! */
+    /* idx_pr1: */
+    p2[k++] = insn_d(14, 30, 0, 0x5A5);                 /* executed in PR=1 */
+    p2[k++] = 17u << 26 | 2u;                           /* sc -> PR=0, DR=0, IR=0 -> 0xC00 -> rfi back to PR=1! */
+    p2[k++] = insn_d(15, 3, 0, (int16_t)0xF000u);       /* lis r3, 0xF000 */
+    p2[k++] = insn_d(15, 9, 0, 1);                      /* lis r9, 1 -> 0x10000 */
+    p2[k++] = insn_d(24, 9, 9, 0x1000);                 /* ori r9, r9, 0x1000 -> 0x11000 */
+    p2[k++] = insn_mtspr(8, 9);                         /* mtlr r9 */
+    p2[k++] = insn_d(36, 30, 3, 0xFC);                  /* stw r30, 0xFC(r3) -> sys2_halt_mmio sets halted=1 */
+    p2[k++] = insn_b(0, 0, 0);                          /* b . (clean stop boundary matching interp_step) */
+    run_diff("phase6_sys2_sc_mtsrin_rfi_l2", p2, k, setup_sys2_mmu, 1);
+    assert(g_ref->gpr[27] == 7u && g_ref->gpr[30] == 0x5A5u);
+
+    /* 3. lswi / stswi (n = 1, 2, 3, 4, 5, 7, 13, 32), r31->r0 wrap, rA overlap, tlbsync/dcbi, page-crossing DSI */
+    const uint32_t lswi_prog[] = {
+            insn_x(31, 0, 0, 0, 566, 0),                /* tlbsync */
+            insn_x(31, 0, 0, 0, 470, 0),                /* dcbi r0, r0 */
+            insn_d(15, 3, 0, DATA_BASE >> 16),
+            insn_d(24, 3, 3, 0x200),                    /* r3 = 0x20200 (src/dst base) */
+            /* Seed pattern bytes in RAM via stw */
+            insn_d(15, 4, 0, 0x1122), insn_d(24, 4, 4, 0x3344), insn_d(36, 4, 3, 0),
+            insn_d(15, 4, 0, 0x5566), insn_d(24, 4, 4, 0x7788), insn_d(36, 4, 3, 4),
+            insn_d(15, 4, 0, (int16_t)0x99AAu), insn_d(24, 4, 4, 0xBBCCu), insn_d(36, 4, 3, 8),
+            insn_d(15, 4, 0, (int16_t)0xDDEEu), insn_d(24, 4, 4, 0xFF01u), insn_d(36, 4, 3, 12),
+            /* lswi n=1, 2, 3, 4, 5, 7, 13 */
+            insn_x(31, 10, 3, 1, 597, 0),               /* lswi r10, r3, 1 */
+            insn_x(31, 11, 3, 2, 597, 0),               /* lswi r11, r3, 2 */
+            insn_x(31, 12, 3, 3, 597, 0),               /* lswi r12, r3, 3 */
+            insn_x(31, 13, 3, 4, 597, 0),               /* lswi r13, r3, 4 */
+            insn_x(31, 14, 3, 5, 597, 0),               /* lswi r14..r15, r3, 5 */
+            insn_x(31, 16, 3, 7, 597, 0),               /* lswi r16..r17, r3, 7 */
+            insn_x(31, 29, 3, 20, 597, 0),              /* lswi r29..r31,r0,r1, r3, 20 (wraps r31->r0!) */
+            /* stswi n=1, 2, 3, 4, 5, 7, 13, 32 (nb=0 -> 32 bytes!) into 0x20300 */
+            insn_d(14, 18, 3, 0x100),                   /* r18 = 0x20300 */
+            insn_x(31, 10, 18, 1, 725, 0),              /* stswi n=1 */
+            insn_d(14, 18, 3, 0x110),
+            insn_x(31, 14, 18, 5, 725, 0),              /* stswi n=5 */
+            insn_d(14, 18, 3, 0x120),
+            insn_x(31, 16, 18, 7, 725, 0),              /* stswi n=7 */
+            insn_d(14, 18, 3, 0x130),
+            insn_x(31, 12, 18, 3, 725, 0),              /* stswi n=3 */
+            insn_d(14, 18, 3, 0x140),
+            insn_x(31, 29, 18, 0, 725, 0),              /* stswi r29..r4 (n=32, wraps r31->r0..r4!) */
+            /* rA == rD overlap: lswi r3, r3, 12 */
+            insn_x(31, 3, 3, 12, 597, 0),
+    };
+    run_diff("phase6_lswi_stswi_tlbsync", lswi_prog, sizeof lswi_prog / sizeof lswi_prog[0], seed_int_regs, 1);
+
+    /* lswi n=13 cleanly mapped vs page-crossing DSI at 0x10023FF4 + 16 */
+    const uint32_t lswi_mmu_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),               /* DR=1 */
+            insn_x(31, 10, 21, 13, 597, 0),             /* lswi r10..r13, r21, 13 (in-page) */
+            insn_x(31, 24, 20, 16, 597, 0),             /* lswi r24..r27, r20, 16 (crosses to unmapped page -> DSI!) */
+    };
+    run_diff("phase6_lswi_pagecross_dsi", lswi_mmu_prog, sizeof lswi_mmu_prog / sizeof lswi_mmu_prog[0], setup_lswi_dsi, 1);
+
+    /* 4. Regression for --no-hvf stale soft-TLB: in-guest sc (DR=1,PR=1 -> DR=0,PR=0) -> DR=0 load + icbi -> rfi via interp_step back to DR=1,PR=1 -> must read DR=1 mapping */
+    {
+        pt_x64_jit_flush();
+        init_cpu_common(g_ref, g_ref_ram, setup_sys2_mmu);
+        /* Enter in PR=1, DR=1, IR=1; map EA=0x00030000 -> PA=DATA_BASE+0x5000 (0x33334444), while PA=0x00030000 holds 0x11112222 */
+        uint32_t vsid0 = 0x00010000u;
+        uint32_t ea_test = 0x00030000u;
+        uint32_t h_test = (vsid0 ^ ((ea_test >> 12) & 0xFFFFu)) & 0x3FFu;
+        wbe32(g_ref_ram + HTAB_BASE + h_test * 64u, 0x80000000u | (vsid0 << 7) | 0u);
+        wbe32(g_ref_ram + HTAB_BASE + h_test * 64u + 4, (DATA_BASE + 0x5000u) | 2u);
+        wbe32(g_ref_ram + ea_test, 0x11112222u);
+        wbe32(g_ref_ram + DATA_BASE + 0x5000u, 0x33334444u);
+        /* Map MMIO halt page 0xF0000000 under SR15 = vsid15 (API = 0u, 1:1 PA=0xF0000000) so DR=1 halt store works */
+        uint32_t vsid15 = 0x0001000Fu;
+        g_ref->sr[15] = vsid15;
+        uint32_t h_mmio = (vsid15 ^ 0u) & 0x3FFu;
+        wbe32(g_ref_ram + HTAB_BASE + h_mmio * 64u, 0x80000000u | (vsid15 << 7) | 0u);
+        wbe32(g_ref_ram + HTAB_BASE + h_mmio * 64u + 4, 0xF0000002u);
+
+        /* Custom 0xC00 handler: lwz r21, 0(r4) in DR=0 (populates soft-TLB for 0x30000->0x11112222), icbi 0,r4 (forces rfi via interp_step), rfi */
+        const uint32_t dr0_handler[] = {
+                insn_d(32, 21, 4, 0),                   /* lwz r21, 0(r4) under DR=0 */
+                insn_x(31, 0, 0, 4, 982, 0),            /* icbi r0, r4 -> sets icbi_n=1 */
+                insn_xl(0, 0, 50, 0),                   /* rfi -> X64_EXIT_INTERP -> interp_step restores DR=1,PR=1 */
+        };
+        write_insns(g_ref_ram, 0xC00u, dr0_handler, sizeof dr0_handler / sizeof dr0_handler[0]);
+        const uint32_t dr_prog[] = {
+                insn_d(15, 4, 0, 0x0003),               /* r4 = 0x00030000 */
+                insn_d(32, 20, 4, 0),                   /* lwz r20, 0(r4) under DR=1 -> 0x33334444 */
+                17u << 26 | 2u,                         /* sc (in-guest -> DR=0,PR=0) */
+                insn_d(32, 22, 4, 0),                   /* lwz r22, 0(r4) back in DR=1,PR=1 -> MUST be 0x33334444! */
+                insn_d(15, 3, 0, (int16_t)0xF000u),
+                insn_d(36, 22, 3, 0xFC),                /* stw r22, 0xFC(r3) -> sys2_halt_mmio halts */
+                insn_b(0, 0, 0),
+        };
+        write_insns(g_ref_ram, CODE_BASE, dr_prog, sizeof dr_prog / sizeof dr_prog[0]);
+        g_ref->msr = MSR_FP | MSR_ME | MSR_IR | MSR_DR | MSR_PR;
+
+        memcpy(g_dut, g_ref, sizeof *g_dut);
+        memcpy(g_dut_ram, g_ref_ram, RAM_BYTES);
+        g_dut->mem = g_dut_ram;
+        g_dut->preg[0] = (PRegion){0, RAM_BYTES, g_dut_ram, 0};
+        int steps = 0;
+        while (!g_ref->halted && steps++ < MAX_STEPS)
+            interp_step(g_ref);
+        assert(g_ref->halted);
+        jit_run(g_dut);
+        assert_cpu_equal("phase6_sc_dr0_rfi_interp_stale_tlb", g_ref, g_dut, g_ref_ram, g_dut_ram);
+        assert(g_ref->gpr[20] == 0x33334444u && g_ref->gpr[21] == 0x11112222u && g_ref->gpr[22] == 0x33334444u);
+    }
+}
+
 static uint64_t rng_state = 0x123456789ABCDEF0ull;
 static uint32_t xr32(void) {
     uint64_t x = rng_state;
@@ -1768,6 +1999,7 @@ int main(int argc, char **argv) {
     test_scalar_fp();
     test_exceptions_and_fallbacks();
     test_new_jit_opcodes();
+    test_phase6_fastpaths();
     test_vmx_suites();
     test_vmx_random_stress();
     test_random_stress();
