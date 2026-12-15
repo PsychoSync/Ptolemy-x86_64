@@ -421,6 +421,315 @@ static void test_depth_growth_and_readback(PtR2Renderer *r) {
     assert(fabsf(z1 - 1.0f) < 1e-5f && s1 == 0x00);
 }
 
+static void test_r300_conditional_stripes(PtR2Renderer *r) {
+    static PtR2ShaderIR pvs, us;
+    PtR2ShaderError er = {};
+    /* Two-step R300 US shader exercising both PT_R2_OP_CND and PT_R2_OP_CMP:
+     *   step 0: t1.rgb = CND(c1.yzx, c2.yzx, t0.x > 0.5); t0.w = t0.x * 1.0 + c0.x
+     *   step 1: o0.rgb = CMP(t1.yzx, c3.yzx, t0.w >= 0.0); o0.a = 1.0 */
+    const uint32_t fs[16] = {
+            0, 2, (1u << 6), 0, 0, 0, (1u << 6), 0,
+            (0u) | (33u << 6) | (34u << 12) | (1u << 18) | (7u << 23),
+            (1u) | (35u << 6) | (0u << 12) | (7u << 26),
+            (0u) | (0u << 6) | (32u << 12) | (1u << 23),
+            (0u) | (1u << 24),
+            (24u) | (25u << 7) | (1u << 14) | (7u << 23),
+            (23u) | (24u << 7) | (12u << 14) | (8u << 23),
+            (0u) | (17u << 7) | (11u << 14) | (0u << 23),
+            (16u) | (16u << 7) | (17u << 14) | (0u << 23),
+    };
+    assert(optics_draw_passthrough(2, &pvs) &&
+           pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, fs, 16, 0, &us, &er) == PT_R2_SHADER_OK);
+    PtR2ShaderInterface vi = {}, fi = {};
+    vi.abi = fi.abi = PT_R2_SHADER_ABI;
+    vi.input_count = vi.output_count = 2;
+    vi.constant_count = 1;
+    fi.input_count = 1;
+    fi.output_count = 4;
+    fi.constant_count = 32;
+
+    PtR2Route route = {};
+    route.colorMask = 15;
+    route.varyingCount = 1;
+    route.pvsOutput[0] = 1;
+    route.sampleCount = 1;
+    route.stride = 32;
+    route.attribute[0] = (PtR2Attribute){0, 4, 0};
+    route.attribute[1] = (PtR2Attribute){16, 4, 0};
+    NSError *e = nil;
+    PtR2Program *prog = [r preparePVS:&pvs vertexInterface:&vi fragment:&us interface:&fi route:route error:&e];
+    if (!prog)
+        fprintf(stderr, "R300 CMP/CND compile failed: %s\n", e ? e.localizedDescription.UTF8String : "?");
+    assert(prog);
+
+    const uint32_t W = 256, H = 64;
+    PtR2Target *t = [r targetWidth:W height:H samples:(PtR2MsaaInput){} error:&e];
+    assert(t && [r clear:t color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+    const float v[3][8] = {
+            {-1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+            {3.0f, 1.0f, 0.0f, 1.0f, 2.0f, 0.0f, 0.0f, 1.0f},
+            {-1.0f, -3.0f, 0.0f, 1.0f, 0.0f, 2.0f, 0.0f, 1.0f},
+    };
+    const uint32_t idx[3] = {0, 1, 2};
+    static float vc[256 * 4], fc[32 * 4];
+    memset(vc, 0, sizeof vc);
+    memset(fc, 0, sizeof fc);
+    /* Double .yzx on c1/c2 yields (c.z, c.x, c.y); single .yzx on c3 yields (c.y, c.z, c.x). */
+    fc[3] = -0.25f; /* c0.w = -0.25f (via AS2.w) */
+    fc[4] = 0.0f; fc[5] = 0.0f; fc[6] = 1.0f; fc[7] = 1.0f;   /* -> RED   (x >= 128) */
+    fc[8] = 1.0f; fc[9] = 0.0f; fc[10] = 0.0f; fc[11] = 1.0f; /* -> GREEN (64 <= x < 128) */
+    fc[12] = 1.0f; fc[13] = 0.0f; fc[14] = 0.0f; fc[15] = 1.0f; /* -> BLUE  (x < 64) */
+
+    PtR2Raster raster = default_raster(W, H);
+    assert([r draw:prog
+                    target:t
+                  vertices:v
+                     count:3
+                   indices:idx
+                     count:3
+           vertexConstants:vc
+         fragmentConstants:fc
+                  textures:@[]
+                    linear:NO
+                    raster:raster
+                     error:&e]);
+    std::vector<uint8_t> px = read_target(r, t);
+    unsigned mismatched = 0;
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            const uint8_t *p = &px[(y * W + x) * 4];
+            uint8_t er0 = x >= 128 ? 255 : 0;
+            uint8_t eg0 = (x >= 64 && x < 128) ? 255 : 0;
+            uint8_t eb0 = x < 64 ? 255 : 0;
+            if (p[0] != er0 || p[1] != eg0 || p[2] != eb0 || p[3] != 255) {
+                if (mismatched < 4)
+                    fprintf(stderr, "CMP/CND mismatch (%u,%u): got=(%u,%u,%u,%u) exp=(%u,%u,%u,255)\n",
+                            x, y, p[0], p[1], p[2], p[3], er0, eg0, eb0);
+                mismatched++;
+            }
+        }
+    }
+    assert(mismatched == 0);
+}
+
+static void test_3d_depth_scale_1x_vs_1_5x(id<MTLDevice> dev) {
+    static PtR2ShaderIR pvs, us;
+    PtR2ShaderError er = {};
+    const uint32_t fs[12] = {0, 0, 0, 0, 0, 0, 0x400000, 0, (7u << 26) | 32u, (1u << 24) | 32u,
+                             (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14)};
+    assert(optics_draw_passthrough(2, &pvs) &&
+           pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, fs, 12, 0, &us, &er) == PT_R2_SHADER_OK);
+    PtR2ShaderInterface vi = {}, fi = {};
+    vi.abi = fi.abi = PT_R2_SHADER_ABI;
+    vi.input_count = vi.output_count = 2;
+    vi.constant_count = 1;
+    fi.input_count = 1;
+    fi.output_count = 4;
+    fi.constant_count = 32;
+    PtR2Route route = {};
+    route.colorMask = 15;
+    route.varyingCount = 1;
+    route.pvsOutput[0] = 1;
+    route.sampleCount = 1;
+    route.stride = 32;
+    route.attribute[0] = (PtR2Attribute){0, 4, 0};
+    route.attribute[1] = (PtR2Attribute){16, 4, 0};
+
+    const uint32_t W = 128, H = 64;
+    auto run_scale = [&](const char *scale_str) -> std::vector<uint8_t> {
+        setenv("OPTICS_INTERNAL", scale_str, 1);
+        NSError *e = nil;
+        PtR2Renderer *sr = [[PtR2Renderer alloc] initWithDevice:dev limits:pt_r2_default_limits(dev) error:&e];
+        assert(sr);
+        PtR2Program *prog = [sr preparePVS:&pvs vertexInterface:&vi fragment:&us interface:&fi route:route error:&e];
+        PtR2Target *t = [sr targetWidth:W height:H samples:(PtR2MsaaInput){} error:&e];
+        PtR2Depth *z = [sr depthWidth:W height:H error:&e];
+        assert(prog && t && z && [sr clear:t color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+        assert([sr target:t depth:z error:&e]);
+        const float tri[3][8] = {
+                {-0.6f, 0.7f, 0.25f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+                {0.6f, 0.7f, 0.25f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+                {-0.6f, -0.7f, 0.25f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        };
+        const uint32_t idx[3] = {0, 1, 2};
+        static float vc[256 * 4], fc[32 * 4];
+        memset(vc, 0, sizeof vc);
+        memset(fc, 0, sizeof fc);
+        fc[0] = fc[1] = fc[2] = fc[3] = 1.0f;
+        PtR2Raster raster = default_raster(W, H);
+        raster.depthCompare = 1;
+        raster.depthWrite = 1;
+        assert([sr draw:prog target:t vertices:tri count:3 indices:idx count:3
+                vertexConstants:vc fragmentConstants:fc textures:@[] linear:NO raster:raster error:&e]);
+        std::vector<uint8_t> out = read_target(sr, t);
+        [sr close];
+        return out;
+    };
+
+    std::vector<uint8_t> p1 = run_scale("1");
+    std::vector<uint8_t> p15 = run_scale("1.5");
+    setenv("OPTICS_INTERNAL", "1", 1);
+
+    unsigned edge_aa_1 = 0, edge_aa_15 = 0, interior_mismatch = 0;
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            uint8_t r1 = p1[(y * W + x) * 4];
+            uint8_t r15 = p15[(y * W + x) * 4];
+            if (r1 > 0 && r1 < 255)
+                edge_aa_1++;
+            if (r15 > 0 && r15 < 255)
+                edge_aa_15++;
+            if (x > 2 && x + 2 < W && y > 2 && y + 2 < H && r1 == 255) {
+                uint8_t minN = 255;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                        minN = std::min(minN, p1[((y + dy) * W + (x + dx)) * 4]);
+                if (minN == 255 && r15 != 255)
+                    interior_mismatch++;
+            }
+        }
+    }
+    assert(edge_aa_1 == 0 && edge_aa_15 > 0 && interior_mismatch == 0);
+}
+
+static void test_msaa_resolve_and_rop(PtR2Renderer *r, id<MTLDevice> dev) {
+    PtR2MsaaInput msaa = {};
+    msaa.tile_config = 1u << 16; /* 1/16 grid */
+    msaa.mspos[0] = 0x24u | (0x6Cu << 8) | (0xA2u << 16); /* (4,2), (12,6), (2,10) */
+    msaa.mspos[1] = 0xEAu;                                /* (10,14) */
+    if ([dev supportsTextureSampleCount:4])
+        msaa.aa_config = 1u | (2u << 1); /* 4 samples */
+    else if ([dev supportsTextureSampleCount:2])
+        msaa.aa_config = 1u; /* 2 samples */
+    else
+        return;
+
+    static PtR2ShaderIR pvs, us;
+    PtR2ShaderError er = {};
+    const uint32_t fs[12] = {0, 0, 0, 0, 0, 0, 0x400000, 0, (7u << 26) | 32u, (1u << 24) | 32u,
+                             (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14)};
+    assert(optics_draw_passthrough(2, &pvs) &&
+           pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, fs, 12, 0, &us, &er) == PT_R2_SHADER_OK);
+    PtR2ShaderInterface vi = {}, fi = {};
+    vi.abi = fi.abi = PT_R2_SHADER_ABI;
+    vi.input_count = vi.output_count = 2;
+    vi.constant_count = 1;
+    fi.input_count = 1;
+    fi.output_count = 4;
+    fi.constant_count = 32;
+
+    NSError *e = nil;
+    PtR2Target *t = [r targetWidth:64 height:64 samples:msaa error:&e];
+    assert(t && [r clear:t color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+    assert(t.samples >= 2);
+
+    PtR2Route route = {};
+    route.colorMask = 15;
+    route.varyingCount = 1;
+    route.pvsOutput[0] = 1;
+    route.sampleCount = (uint8_t)t.samples;
+    route.stride = 32;
+    route.attribute[0] = (PtR2Attribute){0, 4, 0};
+    route.attribute[1] = (PtR2Attribute){16, 4, 0};
+    PtR2Program *pSolid = [r preparePVS:&pvs vertexInterface:&vi fragment:&us interface:&fi route:route error:&e];
+    route.rop = 7; /* XOR */
+    PtR2Program *pXor = [r preparePVS:&pvs vertexInterface:&vi fragment:&us interface:&fi route:route error:&e];
+    assert(pSolid && pXor);
+
+    const float tri[3][8] = {
+            {-0.5f, 0.6f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+            {0.6f, 0.6f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+            {-0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+    };
+    const uint32_t idx[3] = {0, 1, 2};
+    static float vc[256 * 4], fc[32 * 4];
+    memset(vc, 0, sizeof vc);
+    memset(fc, 0, sizeof fc);
+    fc[0] = fc[1] = fc[2] = fc[3] = 1.0f;
+    PtR2Raster raster = default_raster(64, 64);
+    assert([r draw:pSolid target:t vertices:tri count:3 indices:idx count:3
+            vertexConstants:vc fragmentConstants:fc textures:@[] linear:NO raster:raster error:&e]);
+    std::vector<uint8_t> px = read_target(r, t);
+    unsigned intermediate = 0;
+    for (size_t i = 0; i < px.size(); i += 4)
+        if (px[i] > 0 && px[i] < 255)
+            intermediate++;
+    assert(intermediate > 0);
+
+    const float cyan[4] = {0, 1, 1, 1};
+    draw_quad(r, pXor, t, 0.0f, cyan, @[], raster);
+    px = read_target(r, t);
+    /* Inside triangle (24, 24): white ^ cyan = red (255,0,0,0). Outside (56, 56): black ^ cyan = cyan (0,255,255,0). */
+    const uint8_t *inP = &px[(24 * 64 + 24) * 4];
+    const uint8_t *outP = &px[(56 * 64 + 56) * 4];
+    assert(inP[0] == 255 && inP[1] == 0 && inP[2] == 0 && inP[3] == 0);
+    assert(outP[0] == 0 && outP[1] == 255 && outP[2] == 255 && outP[3] == 0);
+}
+
+static void test_buffer_pool_and_profile(id<MTLDevice> dev) {
+    setenv("OPTICS_INTERNAL", "1", 1);
+    setenv("OPTICS_PROFILE", "1", 1);
+    NSError *e = nil;
+    PtR2Renderer *r = [[PtR2Renderer alloc] initWithDevice:dev limits:pt_r2_default_limits(dev) error:&e];
+    assert(r);
+
+    static PtR2ShaderIR pvs, us;
+    PtR2ShaderError er = {};
+    const uint32_t fs[12] = {0, 0, 0, 0, 0, 0, 0x400000, 0, (7u << 26) | 32u, (1u << 24) | 32u,
+                             (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14)};
+    assert(optics_draw_passthrough(2, &pvs) &&
+           pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, fs, 12, 0, &us, &er) == PT_R2_SHADER_OK);
+    PtR2ShaderInterface vi = {}, fi = {};
+    vi.abi = fi.abi = PT_R2_SHADER_ABI;
+    vi.input_count = vi.output_count = 2;
+    vi.constant_count = 1;
+    fi.input_count = 1;
+    fi.output_count = 4;
+    fi.constant_count = 32;
+    PtR2Route route = {};
+    route.colorMask = 15;
+    route.varyingCount = 1;
+    route.pvsOutput[0] = 1;
+    route.sampleCount = 1;
+    route.stride = 32;
+    route.attribute[0] = (PtR2Attribute){0, 4, 0};
+    route.attribute[1] = (PtR2Attribute){16, 4, 0};
+    PtR2Program *prog = [r preparePVS:&pvs vertexInterface:&vi fragment:&us interface:&fi route:route error:&e];
+    assert(prog);
+
+    const uint32_t W = 512, H = 256;
+    PtR2Target *t = [r targetWidth:W height:H samples:(PtR2MsaaInput){} error:&e];
+    assert(t);
+    /* Large dynamic vertex buffer (> 1 MiB) so rounded capacity hits upload pool across frames. */
+    enum { VCOUNT = 40000 };
+    std::vector<float> verts((size_t)VCOUNT * 8, 0.0f);
+    verts[0] = -1.0f; verts[1] = 1.0f; verts[3] = 1.0f; verts[7] = 1.0f;
+    verts[8] = 3.0f; verts[9] = 1.0f; verts[11] = 1.0f; verts[12] = 2.0f; verts[15] = 1.0f;
+    verts[16] = -1.0f; verts[17] = -3.0f; verts[19] = 1.0f; verts[21] = 2.0f; verts[23] = 1.0f;
+    const uint32_t idx[3] = {0, 1, 2};
+    static float vc[256 * 4], fc[32 * 4];
+    memset(vc, 0, sizeof vc);
+    memset(fc, 0, sizeof fc);
+    PtR2Raster raster = default_raster(W, H);
+
+    for (unsigned f = 0; f < 12; f++) {
+        fc[0] = 0.0f; fc[1] = (float)(f + 1) / 16.0f; fc[2] = 0.5f; fc[3] = 1.0f;
+        assert([r clear:t color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+        assert([r draw:prog target:t vertices:verts.data() count:VCOUNT indices:idx count:3
+                vertexConstants:vc fragmentConstants:fc textures:@[] linear:NO raster:raster error:&e]);
+        std::vector<uint8_t> px = read_target(r, t);
+        uint8_t expG = (uint8_t)lrintf(fc[1] * 255.0f);
+        const uint8_t *mid = &px[(128 * W + 256) * 4];
+        assert(mid[0] == 0 && abs((int)mid[1] - (int)expG) <= 1 && abs((int)mid[2] - 128) <= 1 && mid[3] == 255);
+    }
+    NSNumber *allocs = [r diagnostics][@"bufferAllocations"];
+    printf("discrete-metal: buffer pool 12x(1.28MiB upload + 512x256 readback) -> bufferAllocations=%llu\n",
+           allocs.unsignedLongLongValue);
+    assert(allocs.unsignedLongLongValue <= 6);
+    [r close];
+    unsetenv("OPTICS_PROFILE");
+}
+
 int main(void) {
     @autoreleasepool {
         setenv("OPTICS_INTERNAL", "1", 1);
@@ -445,8 +754,12 @@ int main(void) {
         test_r200_and_rgb565(r);
         test_metalfx_init(dev, caps);
         test_depth_growth_and_readback(r);
+        test_r300_conditional_stripes(r);
+        test_msaa_resolve_and_rop(r, dev);
         [r close];
-        puts("PASS: discrete GPU Metal smoke test (caps, ROP, R200, RGB565 unpack, MetalFX, depth growth)");
+        test_3d_depth_scale_1x_vs_1_5x(dev);
+        test_buffer_pool_and_profile(dev);
+        puts("PASS: discrete GPU Metal smoke test (caps, ROP, R200, RGB565 unpack, MetalFX, depth growth, CMP/CND, scale 1x/1.5x, MSAA+ROP, buffer pool)");
         return 0;
     }
 }

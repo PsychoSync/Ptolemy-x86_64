@@ -138,9 +138,10 @@ struct Runtime {
              endNS = 0; /* startNS: submit -> GPU start, endNS: GPU end -> callback (host clock) */
     double gpuSeconds = 0;
     dispatch_block_t __strong wake = nil;
-    /* Upload buffers of retired batches, reused instead of a new MTLBuffer per batch (a kernel call and
+    /* Upload and readback buffers of retired batches, reused instead of a new MTLBuffer per batch (a kernel call and
      * fresh zero-filled pages each time: about 1400 per second in Xbench OpenGL). */
-    std::vector<id<MTLBuffer>> spare;
+    std::vector<id<MTLBuffer>> spare, spareReadback;
+    uint64_t spareBytes = 0, spareReadbackBytes = 0;
 };
 /* The caller reserves under the same lock as retirement. close waits for both GPU and callback users. */
 static dispatch_block_t reserveWake(Runtime &s) {
@@ -659,7 +660,7 @@ OpticsGPUCaps pt_r2_gpu_caps(id<MTLDevice> device) {
     R2Lease *parent; /* Texture views retain the charged storage lease. */
     id<MTLBuffer> buffer;
     id<MTLTexture> texture;
-    BOOL recycle; /* a standard upload buffer: back to Runtime.spare when the last holder (its batch) lets go */
+    uint8_t recycleKind; /* 0: none, 1: upload pool (Runtime.spare), 2: readback pool (Runtime.spareReadback) */
 }
 @end
 @implementation R2Lease
@@ -670,8 +671,17 @@ OpticsGPUCaps pt_r2_gpu_caps(id<MTLDevice> device) {
             std::lock_guard<std::mutex> lock(runtime->mutex);
             runtime->resident -= charged;
             wake = reserveWake(*runtime);
-            if (recycle && buffer && !runtime->closed && runtime->spare.size() < 8)
-                runtime->spare.push_back(buffer);
+            if (buffer && !runtime->closed) {
+                uint64_t len = buffer.length;
+                if (recycleKind == 1 && runtime->spare.size() < 16 && runtime->spareBytes + len <= (32ULL << 20)) {
+                    runtime->spare.push_back(buffer);
+                    runtime->spareBytes += len;
+                } else if (recycleKind == 2 && runtime->spareReadback.size() < 16 &&
+                           runtime->spareReadbackBytes + len <= (32ULL << 20)) {
+                    runtime->spareReadback.push_back(buffer);
+                    runtime->spareReadbackBytes += len;
+                }
+            }
         }
         runWake(runtime, wake); /* A UI frame lease can free capacity after the last GPU batch. */
     }
@@ -844,7 +854,11 @@ struct R2Slice {
     BOOL _passReasons;
     R2Lease *_upload;
     size_t _uploadUsed;
-    uint64_t _bufferAllocations, _snapshotBytes;
+    uint64_t _bufferAllocations, _snapshotBytes, _readbackBytes;
+    uint64_t _uploadPoolHits, _uploadPoolMisses, _readbackPoolHits, _readbackPoolMisses;
+    uint64_t _ropBlits, _scaleUpPasses, _scaleDownPasses, _unpackJobs;
+    BOOL _profile;
+    uint64_t _cpuUploadNS, _cpuDrawNS, _cpuReadbackNS, _cpuCommitNS;
     os_log_t _log;
     dispatch_queue_t _ownerQueue;
 }
@@ -864,6 +878,8 @@ struct R2Slice {
     }
     const char *reasons = getenv("OPTICS_PASS_REASONS");
     _passReasons = reasons && atoi(reasons) != 0;
+    const char *pv = getenv("OPTICS_PROFILE");
+    _profile = pv && pv[0] && strcmp(pv, "0") != 0;
     _owner = pthread_self();
     _limits = limits;
     _runtime = std::make_shared<Runtime>();
@@ -1060,34 +1076,87 @@ struct R2Slice {
     _bufferAllocations++;
     return lease;
 }
+- (R2Lease *)pooledBuffer:(size_t)bytes readback:(BOOL)isReadback error:(NSError **)error {
+    id<MTLBuffer> reuse = nil;
+    {
+        std::lock_guard<std::mutex> lock(_runtime->mutex);
+        auto &pool = isReadback ? _runtime->spareReadback : _runtime->spare;
+        uint64_t &poolBytes = isReadback ? _runtime->spareReadbackBytes : _runtime->spareBytes;
+        size_t maxLen = std::max<size_t>(bytes * 2, 256u << 10);
+        uint64_t avail = _runtime->resident <= _limits.residentBytes ? _limits.residentBytes - _runtime->resident : 0;
+        size_t bestIdx = SIZE_MAX, bestLen = SIZE_MAX;
+        for (size_t i = 0; i < pool.size(); i++) {
+            size_t len = pool[i].length;
+            if (len >= bytes && len <= maxLen && len <= avail && len < bestLen) {
+                bestIdx = i;
+                bestLen = len;
+            }
+        }
+        if (bestIdx != SIZE_MAX) {
+            reuse = pool[bestIdx];
+            pool.erase(pool.begin() + (ptrdiff_t)bestIdx);
+            poolBytes -= bestLen;
+        }
+    }
+    if (reuse) {
+        R2Lease *lease = [self charge:reuse.length error:error];
+        if (lease) {
+            lease->buffer = reuse;
+            lease->recycleKind = isReadback ? 2 : 1;
+            if (isReadback)
+                _readbackPoolHits++;
+            else
+                _uploadPoolHits++;
+            return lease;
+        }
+        std::lock_guard<std::mutex> lock(_runtime->mutex);
+        auto &pool = isReadback ? _runtime->spareReadback : _runtime->spare;
+        uint64_t &poolBytes = isReadback ? _runtime->spareReadbackBytes : _runtime->spareBytes;
+        uint64_t limit = 32ULL << 20;
+        if (!_runtime->closed && pool.size() < 16 && poolBytes + reuse.length <= limit) {
+            pool.push_back(reuse);
+            poolBytes += reuse.length;
+        }
+        return nil;
+    }
+    R2Lease *lease = [self buffer:NULL bytes:bytes error:error];
+    if (!lease)
+        return nil;
+    if (bytes <= (8u << 20))
+        lease->recycleKind = isReadback ? 2 : 1;
+    if (isReadback)
+        _readbackPoolMisses++;
+    else
+        _uploadPoolMisses++;
+    return lease;
+}
 - (R2Slice)upload:(const void *)data bytes:(size_t)n error:(NSError **)error {
+    uint64_t t0 = _profile ? nowNS() : 0;
     size_t aligned = (_uploadUsed + 255) & ~size_t(255);
     if (!_upload || aligned > _upload->buffer.length || n > _upload->buffer.length - aligned) {
         size_t standard = (size_t)std::min(_limits.batchBytes, UINT64_C(1) << 20), capacity = std::max(n, standard);
-        id<MTLBuffer> reuse = nil;
-        if (capacity == standard) {
-            std::lock_guard<std::mutex> lock(_runtime->mutex);
-            if (!_runtime->spare.empty()) {
-                reuse = _runtime->spare.back();
-                _runtime->spare.pop_back();
-            }
+        if (n > standard && n <= (8u << 20)) {
+            size_t rounded = (n + (256u << 10) - 1u) & ~size_t((256u << 10) - 1u);
+            size_t capLimit = (size_t)std::min(_limits.batchBytes, _limits.residentBytes);
+            if (capLimit >= n)
+                capacity = std::min(rounded, capLimit);
         }
-        if (reuse) {
-            _upload = [self charge:capacity error:error];
-            if (_upload)
-                _upload->buffer = reuse;
-        } else
-            _upload = [self buffer:NULL bytes:capacity error:error];
+        _upload = [self pooledBuffer:capacity readback:NO error:error];
         _uploadUsed = 0;
         aligned = 0;
-        if (!_upload)
+        if (!_upload) {
+            if (_profile)
+                _cpuUploadNS += nowNS() - t0;
             return {};
-        _upload->recycle = capacity == standard;
+        }
         [_leases addObject:_upload];
     }
-    memcpy((uint8_t *)_upload->buffer.contents + aligned, data, n);
+    if (n)
+        memcpy((uint8_t *)_upload->buffer.contents + aligned, data, n);
     _uploadUsed = aligned + n;
     _snapshotBytes += n;
+    if (_profile)
+        _cpuUploadNS += nowNS() - t0;
     return {_upload, aligned};
 }
 /* What preparePVS refuses (nil: accepted). */
@@ -1726,6 +1795,7 @@ void store_start(id<MTLDevice> device) {
     [_exports addObject:result];
     _batchBytes += length;
     _jobs++;
+    _unpackJobs++;
     return result;
 }
 - (PtR2Texture *)textureWidth:(uint32_t)w
@@ -1813,6 +1883,7 @@ void store_start(id<MTLDevice> device) {
     [_exports addObject:result];
     _batchBytes += length;
     _jobs++;
+    _unpackJobs++;
     return result;
 }
 - (PtR2Texture *)floatTextureWidth:(uint32_t)w
@@ -2032,6 +2103,7 @@ void store_start(id<MTLDevice> device) {
     t->stale = YES;
     [_leases addObject:t];
     _passes++;
+    _scaleUpPasses++;
     return YES;
 }
 /* A target's single-sample colour at the guest's size: what export, the scanout snapshot, sampling as a texture and
@@ -2082,6 +2154,7 @@ void store_start(id<MTLDevice> device) {
     t->stale = NO;
     [_leases addObject:t];
     _passes++;
+    _scaleDownPasses++;
     return t->reduced;
 }
 /* A rectangle between single-sample colours of two targets, one of them at least scaled (a multisampled source is
@@ -2269,10 +2342,11 @@ void store_start(id<MTLDevice> device) {
     unsigned k = z->scale;
     uint32_t tw = (uint32_t)z->lease->texture.width, t0 = pt_r2_scale_first(y0, k),
              th = pt_r2_scale_first(y0 + h, k) - t0;
+    uint64_t profT0 = _profile ? nowNS() : 0;
     size_t row = (tw * 4u + 255u) & ~size_t(255), srow = (tw + 255u) & ~size_t(255), n = (row + srow) * th;
     if (![self admit:n error:error])
         return nil;
-    R2Lease *b = [self buffer:NULL bytes:n error:error];
+    R2Lease *b = [self pooledBuffer:n readback:YES error:error];
     if (!b)
         return nil;
     [self endRender:5];
@@ -2318,6 +2392,9 @@ void store_start(id<MTLDevice> device) {
     [_leases addObject:z];
     _jobs++;
     _batchBytes += n;
+    _readbackBytes += n;
+    if (_profile)
+        _cpuReadbackNS += nowNS() - profT0;
     return r;
 }
 - (NSData *)copyDepthReadback:(PtR2Readback *)r format:(unsigned)f error:(NSError **)error {
@@ -2692,6 +2769,7 @@ void store_start(id<MTLDevice> device) {
                    linear:(BOOL)linear
                    raster:(PtR2Raster)r
                     error:(NSError **)error {
+    uint64_t t0 = _profile ? nowNS() : 0;
     if (![self owner:error] || ![self valid:t ? t->lease : nil error:error])
         return NO;
     if (!p || p->runtime != _runtime || p->epoch != _runtime->epoch ||
@@ -2783,6 +2861,7 @@ void store_start(id<MTLDevice> device) {
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
         [_leases addObject:t->ropCopyLease];
+        _ropBlits++;
     }
     if (![self renderTarget:t clearMask:0 color:MTLClearColorMake(0, 0, 0, 0) depth:1 stencil:0 error:error])
         return NO;
@@ -2952,6 +3031,8 @@ void store_start(id<MTLDevice> device) {
     _batchBytes += bytes;
     _jobs++;
     _draws++;
+    if (_profile)
+        _cpuDrawNS += nowNS() - t0;
     return YES;
 }
 - (uint64_t)queryCount:(uint32_t)query {
@@ -3057,10 +3138,11 @@ void store_start(id<MTLDevice> device) {
         fail(error, @"Uninitialized target, unsupported resolve control or rows outside it");
         return nil;
     }
+    uint64_t t0 = _profile ? nowNS() : 0;
     size_t row = ((size_t)t.width * 4 + 255) & ~size_t(255), bytes = row * h;
     if (![self admit:bytes error:error])
         return nil;
-    R2Lease *lease = [self buffer:NULL bytes:bytes error:error];
+    R2Lease *lease = [self pooledBuffer:bytes readback:YES error:error];
     if (!lease)
         return nil;
     if (![self resolve:t control:c error:error])
@@ -3093,6 +3175,9 @@ void store_start(id<MTLDevice> device) {
     [_leases addObject:r];
     _jobs++;
     _batchBytes += bytes;
+    _readbackBytes += bytes;
+    if (_profile)
+        _cpuReadbackNS += nowNS() - t0;
     return r;
 }
 - (NSData *)copyReadback:(PtR2Readback *)r error:(NSError **)error {
@@ -3107,9 +3192,13 @@ void store_start(id<MTLDevice> device) {
         return nil;
     }
     NSMutableData *data = [NSMutableData dataWithLength:(size_t)r.width * r.height * 4];
-    for (unsigned y = 0; y < r.height; y++)
-        memcpy((uint8_t *)data.mutableBytes + (size_t)y * r.width * 4,
-               (const uint8_t *)r->lease->buffer.contents + y * r->rowBytes, (size_t)r.width * 4);
+    if (r->rowBytes == (size_t)r.width * 4) {
+        memcpy(data.mutableBytes, r->lease->buffer.contents, (size_t)r.width * r.height * 4);
+    } else {
+        for (unsigned y = 0; y < r.height; y++)
+            memcpy((uint8_t *)data.mutableBytes + (size_t)y * r.width * 4,
+                   (const uint8_t *)r->lease->buffer.contents + y * r->rowBytes, (size_t)r.width * 4);
+    }
     return data;
 }
 - (PtR2Ticket)commit:(NSError **)error {
@@ -3205,6 +3294,8 @@ void store_start(id<MTLDevice> device) {
     _uploadUsed = 0;
     _jobs = _batchBytes = 0;
     _commits++;
+    if (_profile)
+        _cpuCommitNS += nowNS() - submitted;
     return ticket;
 }
 - (BOOL)poll:(PtR2Completion *)out {
@@ -3250,6 +3341,10 @@ void store_start(id<MTLDevice> device) {
         _runtime->nextCompletion = _sequence + 1;
         _runtime->completed = _runtime->callbackNS = _runtime->maxCallbackNS = _runtime->startNS = _runtime->endNS = 0;
         _runtime->gpuSeconds = 0;
+        _runtime->spare.clear();
+        _runtime->spareBytes = 0;
+        _runtime->spareReadback.clear();
+        _runtime->spareReadbackBytes = 0;
     }
     [_programs removeAllObjects];
     [_stencilStates removeAllObjects];
@@ -3313,6 +3408,8 @@ void store_start(id<MTLDevice> device) {
     _exports = nil;
     _upload = nil;
     _uploadUsed = 0;
+    uint64_t completedBatches = 0, meanCBNS = 0;
+    double gpuSeconds = 0;
     {
         std::unique_lock<std::mutex> lock(_runtime->mutex);
         _runtime->closed = true;
@@ -3320,7 +3417,28 @@ void store_start(id<MTLDevice> device) {
         _runtime->completions.clear();
         _runtime->retired.clear();
         _runtime->spare.clear();
+        _runtime->spareBytes = 0;
+        _runtime->spareReadback.clear();
+        _runtime->spareReadbackBytes = 0;
         _runtime->changed.wait(lock, [&] { return !_runtime->inflight && !_runtime->wakes; });
+        completedBatches = _runtime->completed;
+        meanCBNS = completedBatches ? _runtime->callbackNS / completedBatches : 0;
+        gpuSeconds = _runtime->gpuSeconds;
+    }
+    if (_profile) {
+        NSLog(@"optics-profile: draws=%llu passes=%llu commits=%llu bufferAllocations=%llu "
+              "uploadPool=%llu/%llu readbackPool=%llu/%llu ropBlits=%llu scaleUp=%llu scaleDown=%llu "
+              "unpackJobs=%llu snapshotBytes=%llu readbackBytes=%llu "
+              "cpuMS=%.3f/%.3f/%.3f/%.3f gpuS=%.6f meanSubmitToCallbackUS=%llu",
+              (unsigned long long)_draws, (unsigned long long)_passes, (unsigned long long)_commits,
+              (unsigned long long)_bufferAllocations, (unsigned long long)_uploadPoolHits,
+              (unsigned long long)_uploadPoolMisses, (unsigned long long)_readbackPoolHits,
+              (unsigned long long)_readbackPoolMisses, (unsigned long long)_ropBlits,
+              (unsigned long long)_scaleUpPasses, (unsigned long long)_scaleDownPasses,
+              (unsigned long long)_unpackJobs, (unsigned long long)_snapshotBytes,
+              (unsigned long long)_readbackBytes, _cpuUploadNS / 1e6, _cpuDrawNS / 1e6,
+              _cpuReadbackNS / 1e6, _cpuCommitNS / 1e6, gpuSeconds, (unsigned long long)(meanCBNS / 1000u));
+        _profile = NO;
     }
     [_programs removeAllObjects];
 }
