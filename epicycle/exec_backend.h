@@ -86,6 +86,8 @@ typedef struct {
     _Alignas(16) uint8_t sign32[16];
     _Alignas(16) uint8_t abs32_le[16];
     _Alignas(16) uint8_t exp32_le[16];
+    _Alignas(16) uint8_t min_norm32_le[16];
+    _Alignas(16) uint8_t max_fin32_le[16];
     _Alignas(16) uint8_t fma_tie_mask[16];
     _Alignas(16) uint8_t fma_tie_val[16];
     _Alignas(16) uint8_t lvsl_base[16];
@@ -122,9 +124,12 @@ static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
     }
     for (int i = 0; i < 4; i++) {
         uint32_t s32 = 0x80000000u, a32 = 0x7FFFFFFFu, e32 = 0x7F800000u;
+        uint32_t mn32 = 0x00800000u, mf32 = 0x7F7FFFFFu;
         memcpy(v->sign32 + 4 * i, &s32, 4);
         memcpy(v->abs32_le + 4 * i, &a32, 4);
         memcpy(v->exp32_le + 4 * i, &e32, 4);
+        memcpy(v->min_norm32_le + 4 * i, &mn32, 4);
+        memcpy(v->max_fin32_le + 4 * i, &mf32, 4);
     }
     for (int i = 0; i < 2; i++) {
         uint64_t tm = 0x1FFFFFFFull, tv = 0x10000000ull;
@@ -152,7 +157,7 @@ typedef struct {
     uint32_t srgen_ok;
     uint32_t const_tag_bits;
     uint32_t tlbie_sync_needed;
-    uint32_t vs_pad;
+    uint32_t mxcsr_default;
     uint64_t tsc_base;
     uint64_t mat_base;
     uint64_t tsc_to_mat_mul;
@@ -182,6 +187,7 @@ typedef struct {
 
 void pt_hv_set_disabled(int disabled);
 int pt_x64_hvf_active(void);
+int pt_x64_hvf_has_fma3(void);
 void *pt_x64_hvf_code_buf(size_t *out_size, int64_t *out_delta);
 void *pt_x64_hvf_l2_buf(const CPU *c, uint64_t *out_gva);
 void pt_x64_hvf_get_tsc_cal(uint64_t *tsc_base, uint64_t *mat_base, uint64_t *mul);

@@ -66,6 +66,7 @@ _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER
 #define CR4_OSXMMEXCPT (1ULL << 10)
 #define CR4_VMXE       (1ULL << 13)
 #define CR4_PCIDE      (1ULL << 17)
+#define CR4_OSXSAVE    (1ULL << 18)
 #define CR3_NOFLUSH    (1ULL << 63)
 
 _Static_assert(offsetof(X64SharedArea, vmx) == 32, "X64SharedArea vmx offset mismatch");
@@ -137,6 +138,7 @@ typedef struct {
 static int hvf_disabled;
 static int hvf_active;
 static int hvf_pcid_enabled;
+static int hvf_fma3_enabled;
 static uint8_t *eng_host;
 static _Atomic uint64_t global_pt_gen = 1;
 static _Atomic uint64_t global_tlbie_gen = 0;
@@ -413,6 +415,7 @@ static void init_gdt_and_pd(void) {
         X64SharedArea *sh = shared_for_idx(i);
         memset(sh, 0, sizeof *sh);
         pt_x64_init_vmx_consts(&sh->vmx);
+        sh->mxcsr_default = 0x1F80u;
         sh->l2_base = X64_HV_ENG_GPA + ENG_L2_OFF + (uint64_t)i * ENG_L2_STRIDE;
     }
     sync_tsc_cal();
@@ -440,7 +443,8 @@ static void attach_vcpu(int idx) {
 
     if (idx == 0) {
         unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
-        int cpu_pcid = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && ((ecx >> 17) & 1u);
+        int has_cpuid = __get_cpuid(1, &eax, &ebx, &ecx, &edx);
+        int cpu_pcid = has_cpuid && ((ecx >> 17) & 1u);
         if (cpu_pcid && !env_on("PT_NO_PCID")) {
             uint64_t f1 = ~0ULL, a0 = 0, a1 = ~0ULL;
             int ok = 1;
@@ -450,6 +454,18 @@ static void attach_vcpu(int idx) {
                 !(a1 & CR4_PCIDE))
                 ok = 0;
             hvf_pcid_enabled = ok;
+        }
+        const unsigned fma_need = (1u << 12) | (1u << 26) | (1u << 28); /* FMA | XSAVE | AVX */
+        int cpu_fma3 = has_cpuid && ((ecx & fma_need) == fma_need);
+        if (cpu_fma3 && !env_on("PT_NO_FMA3")) {
+            uint64_t f1 = ~0ULL, a0 = 0, a1 = ~0ULL;
+            int ok = 1;
+            if (hv_vmx_read_capability(HV_VMX_CAP_CR4_FIXED1, &f1) == HV_SUCCESS && !(f1 & CR4_OSXSAVE))
+                ok = 0;
+            if (hv_vmx_vcpu_get_cap_write_vmcs(vs->vcpu, VMCS_GUEST_CR4, &a0, &a1) == HV_SUCCESS &&
+                !(a1 & CR4_OSXSAVE))
+                ok = 0;
+            hvf_fma3_enabled = ok;
         }
     }
     rebuild_vcpu_roots(vs);
@@ -483,7 +499,8 @@ static void attach_vcpu(int idx) {
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_PF_ERROR_MATCH, 0);
 
     uint64_t cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_PG;
-    uint64_t cr4 = CR4_PAE | CR4_MCE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_VMXE | (hvf_pcid_enabled ? CR4_PCIDE : 0ULL);
+    uint64_t cr4 = CR4_PAE | CR4_MCE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_VMXE |
+                   (hvf_pcid_enabled ? CR4_PCIDE : 0ULL) | (hvf_fma3_enabled ? CR4_OSXSAVE : 0ULL);
     uint64_t f0 = 0, f1 = ~0ULL, a0 = 0, a1 = ~0ULL;
     if (hv_vmx_read_capability(HV_VMX_CAP_CR0_FIXED0, &f0) == HV_SUCCESS &&
         hv_vmx_read_capability(HV_VMX_CAP_CR0_FIXED1, &f1) == HV_SUCCESS)
@@ -503,6 +520,12 @@ static void attach_vcpu(int idx) {
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR0, cr0);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR4, cr4);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, init_cr3);
+    if (hvf_fma3_enabled && hv_vcpu_write_register(vs->vcpu, HV_X86_XCR0, 0x7ULL) != HV_SUCCESS) {
+        hvf_fma3_enabled = 0;
+        cr4 &= ~CR4_OSXSAVE;
+        hv_vcpu_write_register(vs->vcpu, HV_X86_CR4, cr4);
+        hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR4, cr4);
+    }
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_CR0_MASK, 0);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_CR4_MASK, 0);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_IA32_EFER, 0x500ULL); /* LME | LMA */
@@ -595,6 +618,10 @@ void pt_hv_set_disabled(int disabled) {
 
 int pt_x64_hvf_active(void) {
     return hvf_active;
+}
+
+int pt_x64_hvf_has_fma3(void) {
+    return hvf_active ? hvf_fma3_enabled : 0;
 }
 
 void *pt_x64_hvf_code_buf(size_t *out_size, int64_t *out_delta) {
@@ -1282,10 +1309,10 @@ void pt_hv_stats(void) {
                     100.0 * e_ns / pct_div, (unsigned long long)vmcs_ctrl_cpu_based,
                     !!(vmcs_ctrl_cpu_based & (1ULL << 15)));
             fprintf(stderr,
-                    "ptolemy: x86_64 hvf mmu ops: cr3_switches=%llu pool_resets=%llu tlbi=%llu notify_mmu=%llu pcid=%d\n",
+                    "ptolemy: x86_64 hvf mmu ops: cr3_switches=%llu pool_resets=%llu tlbi=%llu notify_mmu=%llu pcid=%d fma3=%d\n",
                     (unsigned long long)atomic_load(&st_cr3_switches),
                     (unsigned long long)atomic_load(&st_pool_resets), (unsigned long long)atomic_load(&prof_tlbi_cnt),
-                    (unsigned long long)atomic_load(&prof_notify_mmu_cnt), hvf_pcid_enabled);
+                    (unsigned long long)atomic_load(&prof_notify_mmu_cnt), hvf_pcid_enabled, hvf_fma3_enabled);
             for (int i = 0; i < PROF_CAT_COUNT; i++) {
                 uint64_t cnt = atomic_load(&prof_cat_cnt[i]);
                 if (!cnt)

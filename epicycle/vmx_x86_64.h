@@ -151,6 +151,18 @@ static inline void vmx_splat_eax(X64Buf *b, int dst_xmm, uint32_t imm32) {
     x64_pshufd_xx(b, dst_xmm, dst_xmm, 0);
 }
 
+static inline void emit_vmx_accum_bad_f32(X64Buf *b, int reg, int bad_acc, int t0, int t1) {
+    x64_movdqa_xx(b, t0, reg);
+    x64_pand_xm(b, t0, X64_R12, VMX_CONST_OFF(abs32_le));
+    x64_movdqa_xx(b, t1, t0);
+    x64_pcmpgtd_xm(b, t1, X64_R12, VMX_CONST_OFF(max_fin32_le));
+    x64_por_xx(b, bad_acc, t1);
+    x64_movdqa_xm(b, t1, X64_R12, VMX_CONST_OFF(min_norm32_le));
+    x64_pcmpgtd_xx(b, t1, t0);
+    x64_pand_xx(b, t1, t0);
+    x64_por_xx(b, bad_acc, t1);
+}
+
 /* Opcode 31 VMX memory instructions: returns -1 if unsupported/should stop, 0 if handled, 1 if exception/end. */
 static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
     X64Buf *b = &ctx->b;
@@ -1047,7 +1059,7 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
     }
 
     /* Vector Float Binary: vaddfp(0x00a), vsubfp(0x04a), vmaxfp(0x40a), vminfp(0x44a) */
-    if ((xo == 0x00a || xo == 0x04a || xo == 0x40a || xo == 0x44a) && b->has_ssse3) {
+    if ((xo == 0x00a || xo == 0x04a || xo == 0x40a || xo == 0x44a) && b->has_ssse3 && b->has_sse41) {
         if (ctx->nstubs >= X64_MAX_STUBS)
             return -1;
         int xa = vr_read(ctx, (int)a);
@@ -1059,43 +1071,58 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         x64_movdqa_xx(b, X64_XMM1, xb);
         x64_pshufb_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(rev32));
         x64_pshufb_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(rev32));
-        /* Reject any lane with exp == 0 (zero/denormal) or exp == 0xFF (Inf/NaN) */
-        x64_pxor_xx(b, X64_XMM4, X64_XMM4);
-        x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
-        x64_pand_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_movdqa_xx(b, X64_XMM3, X64_XMM2);
-        x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM4);
-        x64_pcmpeqd_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_por_xx(b, X64_XMM2, X64_XMM3);
+        if (xo == 0x00a || xo == 0x04a) {
+            /* Allow +-0.0f and normals; reject only subnormals and Inf/NaN. */
+            x64_pxor_xx(b, X64_XMM5, X64_XMM5);
+            emit_vmx_accum_bad_f32(b, X64_XMM0, X64_XMM5, X64_XMM2, X64_XMM3);
+            emit_vmx_accum_bad_f32(b, X64_XMM1, X64_XMM5, X64_XMM2, X64_XMM3);
+            x64_ptest_xx(b, X64_XMM5, X64_XMM5);
+            st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
 
-        x64_movdqa_xx(b, X64_XMM3, X64_XMM1);
-        x64_pand_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_movdqa_xx(b, X64_XMM5, X64_XMM3);
-        x64_pcmpeqd_xx(b, X64_XMM3, X64_XMM4);
-        x64_pcmpeqd_xm(b, X64_XMM5, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_por_xx(b, X64_XMM2, X64_XMM3);
-        x64_por_xx(b, X64_XMM2, X64_XMM5);
+            if (xo == 0x00a) x64_addps_xx(b, X64_XMM0, X64_XMM1);
+            else x64_subps_xx(b, X64_XMM0, X64_XMM1);
 
-        x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
-        x64_test_rr32(b, X64_RAX, X64_RAX);
-        st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
+            x64_pxor_xx(b, X64_XMM5, X64_XMM5);
+            emit_vmx_accum_bad_f32(b, X64_XMM0, X64_XMM5, X64_XMM2, X64_XMM3);
+            x64_ptest_xx(b, X64_XMM5, X64_XMM5);
+            st->has_jcc2 = 1;
+            st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
+        } else {
+            /* vmaxfp/vminfp: reject exp == 0 (+-0.0 / denorm) or exp == 0xFF (Inf/NaN) due to -0/+0 tie rules. */
+            x64_pxor_xx(b, X64_XMM4, X64_XMM4);
+            x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+            x64_pand_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(exp32_le));
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM2);
+            x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM4);
+            x64_pcmpeqd_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
+            x64_por_xx(b, X64_XMM2, X64_XMM3);
 
-        if (xo == 0x00a) x64_addps_xx(b, X64_XMM0, X64_XMM1);
-        else if (xo == 0x04a) x64_subps_xx(b, X64_XMM0, X64_XMM1);
-        else if (xo == 0x40a) x64_maxps_xx(b, X64_XMM0, X64_XMM1);
-        else x64_minps_xx(b, X64_XMM0, X64_XMM1);
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM1);
+            x64_pand_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
+            x64_movdqa_xx(b, X64_XMM5, X64_XMM3);
+            x64_pcmpeqd_xx(b, X64_XMM3, X64_XMM4);
+            x64_pcmpeqd_xm(b, X64_XMM5, X64_R12, VMX_CONST_OFF(exp32_le));
+            x64_por_xx(b, X64_XMM2, X64_XMM3);
+            x64_por_xx(b, X64_XMM2, X64_XMM5);
 
-        /* Reject output if exp == 0 or exp == 0xFF (underflow/zero/overflow/NaN) */
-        x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
-        x64_pand_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_movdqa_xx(b, X64_XMM3, X64_XMM2);
-        x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM4);
-        x64_pcmpeqd_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_por_xx(b, X64_XMM2, X64_XMM3);
-        x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
-        x64_test_rr32(b, X64_RAX, X64_RAX);
-        st->has_jcc2 = 1;
-        st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
+            x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
+            x64_test_rr32(b, X64_RAX, X64_RAX);
+            st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
+
+            if (xo == 0x40a) x64_maxps_xx(b, X64_XMM0, X64_XMM1);
+            else x64_minps_xx(b, X64_XMM0, X64_XMM1);
+
+            x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+            x64_pand_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(exp32_le));
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM2);
+            x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM4);
+            x64_pcmpeqd_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
+            x64_por_xx(b, X64_XMM2, X64_XMM3);
+            x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
+            x64_test_rr32(b, X64_RAX, X64_RAX);
+            st->has_jcc2 = 1;
+            st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
+        }
 
         x64_pshufb_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(rev32));
         x64_movdqa_xx(b, xd, X64_XMM0);
@@ -1104,7 +1131,7 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         return 0;
     }
 
-    /* Vector FMA: vmaddfp (low=46), vnmsubfp (low=47), exact via double + halfway tie guard */
+    /* Vector FMA: vmaddfp (low=46), vnmsubfp (low=47). Hardware FMA3 if available, else SSE2 double + tie guard. */
     if ((low == 46 || low == 47) && b->has_ssse3 && b->has_sse41) {
         if (ctx->nstubs >= X64_MAX_STUBS)
             return -1;
@@ -1120,76 +1147,68 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         x64_pshufb_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(rev32));
         x64_pshufb_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(rev32));
         x64_pshufb_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(rev32));
-        /* Check exp == 0 or exp == 0xFF across all 3 inputs */
-        x64_pxor_xx(b, X64_XMM4, X64_XMM4);
-        int in_regs[3] = {X64_XMM0, X64_XMM1, X64_XMM2};
+
         x64_pxor_xx(b, X64_XMM5, X64_XMM5);
-        for (int k = 0; k < 3; k++) {
-            x64_movdqa_xx(b, X64_XMM3, in_regs[k]);
-            x64_pand_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
-            x64_pcmpeqd_xx(b, X64_XMM4, X64_XMM3);
-            x64_por_xx(b, X64_XMM5, X64_XMM4);
-            x64_pxor_xx(b, X64_XMM4, X64_XMM4);
-            x64_pcmpeqd_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(exp32_le));
-            x64_por_xx(b, X64_XMM5, X64_XMM3);
-        }
-        x64_pmovmskb_rx(b, X64_RAX, X64_XMM5);
-        x64_test_rr32(b, X64_RAX, X64_RAX);
+        emit_vmx_accum_bad_f32(b, X64_XMM0, X64_XMM5, X64_XMM3, X64_XMM4);
+        emit_vmx_accum_bad_f32(b, X64_XMM1, X64_XMM5, X64_XMM3, X64_XMM4);
+        emit_vmx_accum_bad_f32(b, X64_XMM2, X64_XMM5, X64_XMM3, X64_XMM4);
+        x64_ptest_xx(b, X64_XMM5, X64_XMM5);
         st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
 
-        /* Compute low 2 lanes in double: a[0..1]*c[0..1] (+ b or - b then neg) */
-        x64_cvtps2pd_xx(b, X64_XMM3, X64_XMM0); /* a_lo */
-        x64_cvtps2pd_xx(b, X64_XMM4, X64_XMM2); /* c_lo */
-        x64_mulpd_xx(b, X64_XMM3, X64_XMM4);
-        x64_cvtps2pd_xx(b, X64_XMM4, X64_XMM1); /* b_lo */
-        if (low == 46) {
-            x64_addpd_xx(b, X64_XMM3, X64_XMM4);
+        if (b->has_fma3) {
+            if (low == 46) {
+                x64_vfmadd213ps_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
+            } else {
+                x64_vfmsub213ps_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
+                x64_pxor_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(sign32));
+            }
+            x64_pxor_xx(b, X64_XMM5, X64_XMM5);
+            emit_vmx_accum_bad_f32(b, X64_XMM0, X64_XMM5, X64_XMM3, X64_XMM4);
+            x64_ptest_xx(b, X64_XMM5, X64_XMM5);
+            st->has_jcc2 = 1;
+            st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
         } else {
-            x64_subpd_xx(b, X64_XMM4, X64_XMM3); /* b - a*c = -(a*c - b) */
-            x64_movdqa_xx(b, X64_XMM3, X64_XMM4);
+            x64_cvtps2pd_xx(b, X64_XMM3, X64_XMM0);
+            x64_cvtps2pd_xx(b, X64_XMM4, X64_XMM2);
+            x64_mulpd_xx(b, X64_XMM3, X64_XMM4);
+            x64_cvtps2pd_xx(b, X64_XMM4, X64_XMM1);
+            if (low == 46)
+                x64_addpd_xx(b, X64_XMM3, X64_XMM4);
+            else
+                x64_subpd_xx(b, X64_XMM3, X64_XMM4);
+
+            x64_movhlps_xx(b, X64_XMM0, X64_XMM0);
+            x64_movhlps_xx(b, X64_XMM2, X64_XMM2);
+            x64_movhlps_xx(b, X64_XMM1, X64_XMM1);
+            x64_cvtps2pd_xx(b, X64_XMM0, X64_XMM0);
+            x64_cvtps2pd_xx(b, X64_XMM2, X64_XMM2);
+            x64_mulpd_xx(b, X64_XMM0, X64_XMM2);
+            x64_cvtps2pd_xx(b, X64_XMM1, X64_XMM1);
+            if (low == 46)
+                x64_addpd_xx(b, X64_XMM0, X64_XMM1);
+            else
+                x64_subpd_xx(b, X64_XMM0, X64_XMM1);
+
+            x64_movdqa_xx(b, X64_XMM4, X64_XMM3);
+            x64_pand_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(fma_tie_mask));
+            x64_pcmpeqq_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(fma_tie_val));
+            x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
+            x64_pand_xm(b, X64_XMM5, X64_R12, VMX_CONST_OFF(fma_tie_mask));
+            x64_pcmpeqq_xm(b, X64_XMM5, X64_R12, VMX_CONST_OFF(fma_tie_val));
+            x64_por_xx(b, X64_XMM5, X64_XMM4);
+
+            x64_cvtpd2ps_xx(b, X64_XMM3, X64_XMM3);
+            x64_cvtpd2ps_xx(b, X64_XMM0, X64_XMM0);
+            x64_movlhps_xx(b, X64_XMM3, X64_XMM0);
+            if (low == 47)
+                x64_pxor_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(sign32));
+
+            emit_vmx_accum_bad_f32(b, X64_XMM3, X64_XMM5, X64_XMM1, X64_XMM2);
+            x64_ptest_xx(b, X64_XMM5, X64_XMM5);
+            st->has_jcc2 = 1;
+            st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
         }
-
-        /* High 2 lanes: shift down via movhlps */
-        x64_movhlps_xx(b, X64_XMM0, X64_XMM0);
-        x64_movhlps_xx(b, X64_XMM2, X64_XMM2);
-        x64_movhlps_xx(b, X64_XMM1, X64_XMM1);
-        x64_cvtps2pd_xx(b, X64_XMM0, X64_XMM0); /* a_hi */
-        x64_cvtps2pd_xx(b, X64_XMM2, X64_XMM2); /* c_hi */
-        x64_mulpd_xx(b, X64_XMM0, X64_XMM2);
-        x64_cvtps2pd_xx(b, X64_XMM1, X64_XMM1); /* b_hi */
-        if (low == 46) {
-            x64_addpd_xx(b, X64_XMM0, X64_XMM1);
-        } else {
-            x64_subpd_xx(b, X64_XMM1, X64_XMM0);
-            x64_movdqa_xx(b, X64_XMM0, X64_XMM1);
-        }
-
-        /* Double-rounding tie check on XMM3 (lo) and XMM0 (hi): (bits & 0x1FFFFFFF) == 0x10000000 */
-        x64_movdqa_xx(b, X64_XMM4, X64_XMM3);
-        x64_pand_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(fma_tie_mask));
-        x64_pcmpeqq_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(fma_tie_val));
-        x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
-        x64_pand_xm(b, X64_XMM5, X64_R12, VMX_CONST_OFF(fma_tie_mask));
-        x64_pcmpeqq_xm(b, X64_XMM5, X64_R12, VMX_CONST_OFF(fma_tie_val));
-        x64_por_xx(b, X64_XMM4, X64_XMM5);
-
-        /* Convert both pairs back to single & combine */
-        x64_cvtpd2ps_xx(b, X64_XMM3, X64_XMM3);
-        x64_cvtpd2ps_xx(b, X64_XMM0, X64_XMM0);
-        x64_movlhps_xx(b, X64_XMM3, X64_XMM0);
-
-        /* Reject if any float lane has exp==0 / 0xFF OR tie flag set in XMM4 */
-        x64_movdqa_xx(b, X64_XMM1, X64_XMM3);
-        x64_pand_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_pxor_xx(b, X64_XMM2, X64_XMM2);
-        x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM1);
-        x64_pcmpeqd_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(exp32_le));
-        x64_por_xx(b, X64_XMM4, X64_XMM2);
-        x64_por_xx(b, X64_XMM4, X64_XMM1);
-        x64_pmovmskb_rx(b, X64_RAX, X64_XMM4);
-        x64_test_rr32(b, X64_RAX, X64_RAX);
-        st->has_jcc2 = 1;
-        st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
 
         x64_pshufb_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(rev32));
         x64_movdqa_xx(b, xd, X64_XMM3);

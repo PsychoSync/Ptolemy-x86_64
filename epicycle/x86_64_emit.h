@@ -85,6 +85,7 @@ typedef struct {
     int has_movbe;
     int has_ssse3;
     int has_sse41;
+    int has_fma3;
 } X64Buf;
 
 static inline int x64_cpu_has_movbe(void) {
@@ -114,6 +115,17 @@ static inline int x64_cpu_has_sse41(void) {
     return 0;
 }
 
+static inline int x64_cpu_has_fma3(void) {
+#if defined(__x86_64__)
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        const unsigned need = (1u << 12) | (1u << 27) | (1u << 28); /* FMA | OSXSAVE | AVX */
+        return (ecx & need) == need;
+    }
+#endif
+    return 0;
+}
+
 static inline void x64_buf_init(X64Buf *b, void *mem, size_t cap) {
     b->buf = (uint8_t *)mem;
     b->p = (uint8_t *)mem;
@@ -122,6 +134,7 @@ static inline void x64_buf_init(X64Buf *b, void *mem, size_t cap) {
     b->has_movbe = x64_cpu_has_movbe();
     b->has_ssse3 = x64_cpu_has_ssse3();
     b->has_sse41 = x64_cpu_has_sse41();
+    b->has_fma3 = x64_cpu_has_fma3();
 }
 
 static inline size_t x64_pos(const X64Buf *b) {
@@ -1339,6 +1352,8 @@ static inline void x64_pcmpgtb_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66,
 static inline void x64_pcmpgtb_xm(X64Buf *b, int d, int p, int32_t o) { x64_sse_xm(b, 0x66, 0x64, d, p, o); }
 static inline void x64_pcmpgtw_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x65, d, s); }
 static inline void x64_pcmpgtd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x66, d, s); }
+static inline void x64_pcmpgtd_xm(X64Buf *b, int d, int p, int32_t o) { x64_sse_xm(b, 0x66, 0x66, d, p, o); }
+static inline void x64_ptest_xx(X64Buf *b, int d, int s) { x64_sse38_xx(b, 0x17, d, s); }
 static inline void x64_pmovmskb_rx(X64Buf *b, int r32, int xmm) { x64_sse_xx(b, 0x66, 0xD7, r32, xmm); }
 
 static inline void x64_sse_shift_imm(X64Buf *b, uint8_t op, int digit, int xmm, uint8_t imm) {
@@ -1388,4 +1403,32 @@ static inline void x64_movlhps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x
 static inline void x64_shufps_xx(X64Buf *b, int d, int s, uint8_t imm) {
     x64_sse_xx(b, 0, 0xC6, d, s);
     x64_emit8(b, imm);
+}
+
+/* 3-byte VEX-128 FMA3 (`dst = dst * src1 +- rm`): VEX.128.66.0F38 */
+static inline void x64_vex_fma3(X64Buf *b, int w, uint8_t op, int dst, int src1, int rm) {
+    x64_emit8(b, 0xC4);
+    x64_emit8(b, (uint8_t)((((~(dst >> 3)) & 1) << 7) | (1 << 6) | (((~(rm >> 3)) & 1) << 5) | 0x02));
+    x64_emit8(b, (uint8_t)(((w & 1) << 7) | (((~src1) & 0xF) << 3) | 0x01));
+    x64_emit8(b, op);
+    x64_modrm_rr(b, dst, rm);
+}
+
+static inline void x64_vfmadd213sd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex_fma3(b, 1, 0xA9, dst, src1, rm);
+}
+static inline void x64_vfmsub213sd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex_fma3(b, 1, 0xAB, dst, src1, rm);
+}
+static inline void x64_vfmadd213ss_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex_fma3(b, 0, 0xA9, dst, src1, rm);
+}
+static inline void x64_vfmsub213ss_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex_fma3(b, 0, 0xAB, dst, src1, rm);
+}
+static inline void x64_vfmadd213ps_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex_fma3(b, 0, 0xA8, dst, src1, rm);
+}
+static inline void x64_vfmsub213ps_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex_fma3(b, 0, 0xAA, dst, src1, rm);
 }

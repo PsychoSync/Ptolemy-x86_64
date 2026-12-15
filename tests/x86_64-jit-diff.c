@@ -2450,6 +2450,215 @@ static void test_random_stress(void) {
     }
 }
 
+static uint32_t g_p8_fpscr;
+static uint32_t g_p8_vscr;
+
+static void setup_fp_p8(CPU *c, uint8_t *ram) {
+    (void)ram;
+    c->sys = 0;
+    c->msr = MSR_FP | MSR_VEC | MSR_ME;
+    c->fpscr = g_p8_fpscr;
+    c->vscr = g_p8_vscr;
+    static const uint64_t fvals[] = {
+            0x0000000000000000ull, /* f0: +0.0 */
+            0x8000000000000000ull, /* f1: -0.0 */
+            0x3FF0000000000000ull, /* f2: 1.0 */
+            0x4000000000000000ull, /* f3: 2.0 */
+            0x4008000000000000ull, /* f4: 3.0 */
+            0x4010000000000000ull, /* f5: 4.0 */
+            0xBFF0000000000000ull, /* f6: -1.0 */
+            0x3FF8000000000000ull, /* f7: 1.5 */
+            0x3FF8000010000000ull, /* f8: 1.5 + 2^-24 - rounds down in frsp */
+            0x3FF8000030000000ull, /* f9: rounds up in frsp (FR=1) */
+            0x3810000000000000ull, /* f10: FLT_MIN */
+            0x380FFFFFFFFFFFFFull, /* f11: just below FLT_MIN */
+            0x0010000000000000ull, /* f12: DBL_MIN */
+            0x000FFFFFFFFFFFFFull, /* f13: max double subnormal */
+            0x47EFFFFFE0000000ull, /* f14: FLT_MAX */
+            0x47EFFFFFF0000000ull, /* f15: rounds to FLT_MAX / >FLT_MAX */
+            0x7FF0000000000000ull, /* f16: +Inf */
+            0xFFF0000000000000ull, /* f17: -Inf */
+            0x7FF8000000001234ull, /* f18: QNaN */
+            0x7FF0000000005678ull, /* f19: SNaN */
+            0x41EFFFFFFFE00000ull, /* f20: 2147483647.0 */
+            0x41F0000000000000ull, /* f21: 2147483648.0 (fctiw overflow) */
+            0xC1F0000000200000ull, /* f22: -2147483648.0005 (fctiw neg overflow) */
+            0x400921FB54442D18ull, /* f23: pi */
+            0x3FC0000000000000ull, /* f24: 0.125 */
+            0x3810000000000001ull, /* f25: > FLT_MIN, inexact single */
+    };
+    for (size_t i = 0; i < sizeof fvals / sizeof fvals[0]; i++)
+        memcpy(&c->fpr[i], &fvals[i], 8);
+    static const uint32_t vvals[16][4] = {
+            {0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u}, /* v0: +0, -0, +1, -1 */
+            {0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u}, /* v1: 1.0f x4 */
+            {0x40000000u, 0x40400000u, 0x40800000u, 0xC0000000u}, /* v2: 2, 3, 4, -2 */
+            {0x3F800001u, 0x33800000u, 0x33000000u, 0x40A00000u}, /* v3: tie ingredients */
+            {0x00000001u, 0x00400000u, 0x80000001u, 0x00800000u}, /* v4: subnormals + FLT_MIN */
+            {0x7F800000u, 0xFF800000u, 0x7FC01234u, 0x7F805678u}, /* v5: +Inf, -Inf, QNaN, SNaN */
+            {0x1A000000u, 0x9A000000u, 0x7F7FFFFFu, 0x00800001u}, /* v6: tiny & FLT_MAX */
+            {0x3FC00000u, 0xC0200000u, 0x00000000u, 0x80000000u}, /* v7: 1.5, -2.5, +0, -0 */
+    };
+    for (int r = 0; r < 8; r++)
+        for (int l = 0; l < 4; l++)
+            wbe32(c->vr[r] + 4 * l, vvals[r][l]);
+}
+
+static void setup_fp_p8_rand(CPU *c, uint8_t *ram) {
+    setup_fp_p8(c, ram);
+    static const uint32_t pool32[16] = {
+            0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x40000000u, 0x3FC00000u,
+            0x3F800001u, 0x33000000u, 0x00800000u, 0x00000001u, 0x7F7FFFFFu, 0x7F800000u,
+            0xFF800000u, 0x7FC04321u, 0xC0400000u, 0x33800001u,
+    };
+    for (int i = 0; i < 32; i++) {
+        uint32_t bits32 = pool32[xr32() & 15u];
+        float f;
+        memcpy(&f, &bits32, 4);
+        c->fpr[i] = (double)f;
+    }
+    for (int v = 0; v < 32; v++)
+        for (int l = 0; l < 4; l++)
+            wbe32(c->vr[v] + 4 * l, pool32[xr32() & 15u]);
+}
+
+static void test_phase8a_fp_fma(void) {
+    g_p8_vscr = 0u;
+
+    /* 1. XX=0 exact stays XX=0/FX=0, then inexact sets FX|XX|FI sticky */
+    g_p8_fpscr = 0u;
+    const uint32_t xx0_prog[] = {
+            insn_a(63, 26, 3, 4, 5, 29, 0), /* fmadd 2*4 + 3 = 11.0 exact */
+            insn_a(63, 27, 4, 2, 5, 28, 0), /* fmsub 3*4 - 1 = 11.0 exact */
+            insn_a(63, 28, 2, 2, 2, 30, 0), /* fnmsub 1*1 - 1 -> -0.0 exact */
+            insn_a(63, 29, 0, 1, 0, 31, 0), /* fnmadd +0*+0 + -0 -> -0.0 exact */
+            insn_a(59, 30, 2, 2, 2, 30, 0), /* fnmsubs 1*1 - 1 -> -0.0 exact */
+            insn_x(63, 25, 0, 0, 583, 0),   /* mffs exact check */
+            insn_a(63, 31, 2, 4, 0, 18, 0), /* fdiv 1/3 -> FX|XX|FI! */
+            insn_x(63, 24, 0, 0, 583, 0),   /* mffs sticky check */
+    };
+    run_diff("p8a_xx0_exact_then_sticky", xx0_prog, sizeof xx0_prog / sizeof xx0_prog[0], setup_fp_p8, 1);
+
+    /* 2. All 4 rounding modes (RN=0..3) across FMA, arith, frsp, fctiw */
+    for (int rn = 0; rn < 4; rn++) {
+        g_p8_fpscr = (uint32_t)rn;
+        const uint32_t rm_prog[] = {
+                insn_a(63, 26, 23, 8, 9, 29, 0),  /* fmadd pi*f9 + f8 */
+                insn_a(63, 27, 23, 8, 9, 30, 0),  /* fnmsub */
+                insn_a(59, 28, 2, 4, 7, 31, 0),   /* fnmadds */
+                insn_a(59, 29, 8, 9, 2, 28, 0),   /* fmsubs */
+                insn_x(63, 30, 0, 23, 12, 0),     /* frsp */
+                insn_x(63, 31, 0, 23, 14, 0),     /* fctiw */
+                insn_x(63, 24, 0, 0, 583, 0),     /* mffs */
+        };
+        char lbl[32];
+        snprintf(lbl, sizeof lbl, "p8a_rm_%d", rn);
+        run_diff(lbl, rm_prog, sizeof rm_prog / sizeof rm_prog[0], setup_fp_p8, 1);
+    }
+
+    /* 3. VE=1 / XE=1 + SNaN/Inf/fcmpo/fcmpu/mffs settle */
+    g_p8_fpscr = 0x88u; /* VE=1 | XE=1 */
+    const uint32_t exc_prog[] = {
+            insn_a(63, 26, 3, 4, 5, 29, 0),  /* exact first */
+            insn_x(63, 4, 19, 2, 32, 0),     /* fcmpo cr1, SNaN, 1.0 (VE=1) */
+            insn_x(63, 8, 18, 2, 0, 0),      /* fcmpu cr2, QNaN, 1.0 */
+            insn_a(63, 27, 16, 17, 2, 29, 0),/* fmadd +Inf*1 + -Inf -> VXISI */
+            insn_a(63, 28, 2, 0, 4, 18, 0),  /* fdiv 1/3 -> XX with XE=1 */
+    };
+    run_diff("p8a_ve_xe_snan_fcmpo", exc_prog, sizeof exc_prog / sizeof exc_prog[0], setup_fp_p8, 1);
+
+    /* 4. frsp, fctiwz, fctiw, fcmpo, frsqrte, DBL_MIN/FLT_MIN boundaries */
+    g_p8_fpscr = 0u;
+    const uint32_t edge_prog[] = {
+            insn_x(63, 26, 0, 0, 12, 0),     /* frsp +0.0 */
+            insn_x(63, 27, 0, 1, 12, 0),     /* frsp -0.0 */
+            insn_x(63, 28, 0, 8, 12, 0),     /* frsp round down (FR=0, FI=1) */
+            insn_x(63, 29, 0, 9, 12, 0),     /* frsp round up (FR=1, FI=1) */
+            insn_x(63, 30, 0, 10, 12, 0),    /* frsp FLT_MIN */
+            insn_x(63, 31, 0, 11, 12, 0),    /* frsp below FLT_MIN */
+            insn_x(63, 26, 0, 16, 12, 0),    /* frsp +Inf */
+            insn_x(63, 27, 0, 18, 12, 0),    /* frsp QNaN */
+            insn_x(63, 28, 0, 19, 12, 0),    /* frsp SNaN */
+            insn_x(63, 29, 0, 14, 12, 0),    /* frsp FLT_MAX */
+            insn_x(63, 30, 0, 15, 12, 0),    /* frsp >FLT_MAX */
+            insn_x(63, 26, 0, 20, 15, 0),    /* fctiwz INT_MAX exact */
+            insn_x(63, 27, 0, 21, 15, 0),    /* fctiwz overflow */
+            insn_x(63, 28, 0, 22, 15, 0),    /* fctiwz neg overflow */
+            insn_x(63, 29, 0, 23, 14, 0),    /* fctiw pi */
+            insn_x(63, 4, 2, 3, 32, 0),      /* fcmpo cr1, 1.0, 2.0 */
+            insn_x(63, 8, 3, 3, 32, 0),      /* fcmpo cr2, 2.0, 2.0 */
+            insn_x(63, 12, 18, 2, 32, 0),    /* fcmpo cr3, QNaN, 1.0 */
+            insn_a(63, 26, 0, 5, 0, 26, 0),  /* frsqrte 4.0 -> 0.5 exact */
+            insn_a(63, 27, 0, 4, 0, 26, 0),  /* frsqrte 3.0 inexact */
+            insn_a(63, 28, 0, 13, 0, 26, 0), /* frsqrte DBL subnorm */
+            insn_a(63, 29, 0, 1, 0, 26, 0),  /* frsqrte -0.0 */
+            insn_a(63, 30, 0, 6, 0, 26, 0),  /* frsqrte -1.0 -> VXSQRT */
+            insn_a(63, 31, 12, 24, 2, 29, 0),/* fmadd DBL_MIN */
+            insn_x(63, 25, 0, 0, 583, 0),    /* mffs */
+    };
+    run_diff("p8a_frsp_fctiw_fcmpo_frsqrte_edges", edge_prog, sizeof edge_prog / sizeof edge_prog[0], setup_fp_p8, 1);
+
+    /* 5. Vector vmaddfp/vnmsubfp/vaddfp/vsubfp under NJ=0 and NJ=1 (including ties & subnormals) */
+    for (int nj = 0; nj <= 1; nj++) {
+        g_p8_fpscr = 0u;
+        g_p8_vscr = nj ? 0x10000u : 0u;
+        const uint32_t vmx_prog[] = {
+                insn_va(8, 1, 1, 1, 47),     /* vnmsubfp 1*1 - 1 -> -0.0 x4 */
+                insn_va(9, 1, 1, 0, 46),     /* vmaddfp +0, -0, +1, -1 lanes */
+                insn_va(10, 3, 1, 3, 46),    /* vmaddfp tie lane */
+                insn_va(11, 3, 1, 3, 47),    /* vnmsubfp tie lane */
+                insn_va(12, 4, 7, 1, 46),    /* vmaddfp subnormal/FLT_MIN */
+                insn_va(13, 5, 1, 2, 46),    /* vmaddfp Inf/NaN */
+                insn_va(14, 6, 7, 6, 47),    /* vnmsubfp tiny/FLT_MAX */
+                insn_v(15, 0, 1, 0x00A, 0),  /* vaddfp */
+                insn_v(16, 4, 0, 0x04A, 0),  /* vsubfp subnorm */
+                insn_v(17, 5, 2, 0x00A, 0),  /* vaddfp Inf/NaN */
+        };
+        char lbl[32];
+        snprintf(lbl, sizeof lbl, "p8a_vmx_fma_nj%d", nj);
+        run_diff(lbl, vmx_prog, sizeof vmx_prog / sizeof vmx_prog[0], setup_fp_p8, 1);
+    }
+
+    /* 6. 200-iter randomized scalar FP + FMA + VMX FMA stress */
+    g_p8_fpscr = 0u;
+    g_p8_vscr = 0u;
+    uint32_t prog[32];
+    for (int iter = 0; iter < 200; iter++) {
+        g_p8_fpscr = (xr32() & 1u) ? 0x02000000u : 0u;
+        g_p8_vscr = (xr32() & 1u) ? 0x10000u : 0u;
+        size_t n = 0;
+        while (n < 18) {
+            uint32_t pick = xr32() % 5u;
+            uint32_t fd = xr32() & 31u, fa = xr32() & 31u, fb = xr32() & 31u, fc = xr32() & 31u;
+            if (pick < 2) {
+                uint32_t op = (xr32() & 1u) ? 59u : 63u;
+                static const uint32_t xos[8] = {18, 20, 21, 25, 28, 29, 30, 31};
+                uint32_t xo = xos[xr32() & 7u];
+                prog[n++] = insn_a(op, fd, fa, xo == 25 ? 0 : fb, (xo == 25 || xo >= 28) ? fc : 0, xo, 0);
+            } else if (pick == 2) {
+                uint32_t which = xr32() % 5u;
+                if (which == 0)
+                    prog[n++] = insn_x(63, fd, 0, fb, 12, 0); /* frsp */
+                else if (which == 1)
+                    prog[n++] = insn_x(63, fd, 0, fb, 15, 0); /* fctiwz */
+                else if (which == 2)
+                    prog[n++] = insn_x(63, (fd & 7u) << 2, fa, fb, (xr32() & 1u) ? 32u : 0u, 0); /* fcmpo/fcmpu */
+                else if (which == 3)
+                    prog[n++] = insn_a(63, fd, 0, fb, 0, 26, 0); /* frsqrte */
+                else
+                    prog[n++] = insn_x(63, fd, 0, 0, 583, 0); /* mffs */
+            } else if (pick == 3) {
+                prog[n++] = insn_va(fd, fa, fb, fc, (xr32() & 1u) ? 46u : 47u);
+            } else {
+                prog[n++] = insn_v(fd, fa, fb, (xr32() & 1u) ? 0x00Au : 0x04Au, 0);
+            }
+        }
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p8a_fp_vmx_rand_%03d", iter);
+        run_diff(lbl, prog, n, setup_fp_p8_rand, 1);
+    }
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -2586,6 +2795,101 @@ static void run_bench_mode(int mode) {
             (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), c->gpr[4]);
     if (mode != 0)
         pt_hv_stats();
+
+    /* 3 & 4. Double-precision FMA loop (XX=0 and XX=1) mirroring cpu-matrix */
+    const uint32_t fp_prog[] = {
+            insn_a(63, 5, 1, 3, 2, 29, 0), /* fmadd f5, f1, f2, f3 */
+            insn_a(63, 6, 5, 2, 4, 28, 0), /* fmsub f6, f5, f4, f2 */
+            insn_a(63, 7, 6, 4, 3, 29, 0), /* fmadd f7, f6, f3, f4 */
+            insn_a(63, 9, 9, 8, 0, 21, 0), /* fadd  f9, f9, f8 */
+            insn_bc(16, 0, -16, 0, 0),     /* bdnz -16 */
+    };
+    for (int xx = 0; xx < 2; xx++) {
+        memset(ram, 0, 0x40000u);
+        memset(c, 0, sizeof *c);
+        c->mem = ram;
+        c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+        c->npreg = 1;
+        c->sys = 1;
+        c->spr[287] = 0x80030102u;
+        c->msr = MSR_FP;
+        c->fpscr = xx ? 0x82000000u : 0u;
+        c->fpr[1] = 1.5;
+        c->fpr[2] = 2.0;
+        c->fpr[3] = 0.5;
+        c->fpr[4] = 1.0;
+        c->fpr[8] = 1.5;
+        c->fpr[9] = 0.0;
+        c->pc = 0x10000u;
+        c->ctr = (mode == 0) ? 50000u : 500000u;
+        write_insns_halt(ram, 0x10000u, fp_prog, sizeof fp_prog / sizeof fp_prog[0]);
+        if (mode != 0)
+            pt_x64_jit_flush();
+        t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == 0) {
+            while (!c->halted)
+                interp_step(c);
+        } else {
+            jit_run(c);
+        }
+        t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dt = (double)(t_end - t_start) / 1e9;
+        uint64_t f9b = 0;
+        memcpy(&f9b, &c->fpr[9], 8);
+        fprintf(stderr, "BENCH fp-matmul-xx%d [%s]: insns=%llu time=%.4fs mips=%.1f fpscr=%08x f9=%016llx\n",
+                xx, mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"),
+                (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6),
+                c->fpscr, (unsigned long long)f9b);
+        if (mode != 0)
+            pt_hv_stats();
+    }
+
+    /* 5. AltiVec VMX FMA loop (mixed normal + +-0.0f lanes) mirroring vmx-madd */
+    const uint32_t vmx_prog[] = {
+            insn_va(4, 1, 3, 2, 46),        /* vmaddfp  v4, v1, v2, v3 */
+            insn_va(5, 1, 4, 2, 47),        /* vnmsubfp v5, v1, v2, v4 */
+            insn_va(6, 1, 3, 5, 46),        /* vmaddfp  v6, v1, v5, v3 */
+            insn_v(4, 5, 6, 0x00A, 0),      /* vaddfp   v4, v5, v6 */
+            insn_bc(16, 0, -16, 0, 0),      /* bdnz -16 */
+    };
+    memset(ram, 0, 0x40000u);
+    memset(c, 0, sizeof *c);
+    c->mem = ram;
+    c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+    c->npreg = 1;
+    c->sys = 1;
+    c->spr[287] = 0x80030102u;
+    c->msr = MSR_FP | MSR_VEC;
+    static const uint32_t vinit[3][4] = {
+            {0x3F800000u, 0x80000000u, 0x40000000u, 0x3F000000u}, /* 1.0, -0.0, 2.0, 0.5 */
+            {0x40400000u, 0x40800000u, 0xC0000000u, 0x3FC00000u}, /* 3.0, 4.0, -2.0, 1.5 */
+            {0x00000000u, 0x00000000u, 0x3F800000u, 0xBF800000u}, /* 0.0, 0.0, 1.0, -1.0 */
+    };
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 4; k++)
+            wbe32(c->vr[1 + r] + 4 * k, vinit[r][k]);
+    }
+    c->pc = 0x10000u;
+    c->ctr = (mode == 0) ? 50000u : 2000000u;
+    write_insns_halt(ram, 0x10000u, vmx_prog, sizeof vmx_prog / sizeof vmx_prog[0]);
+    if (mode != 0)
+        pt_x64_jit_flush();
+    t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (mode == 0) {
+        while (!c->halted)
+            interp_step(c);
+    } else {
+        jit_run(c);
+    }
+    t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dt = (double)(t_end - t_start) / 1e9;
+    uint32_t v4w0 = (uint32_t)c->vr[4][0] << 24 | (uint32_t)c->vr[4][1] << 16 |
+                    (uint32_t)c->vr[4][2] << 8 | (uint32_t)c->vr[4][3];
+    fprintf(stderr, "BENCH vmx-madd [%s]: insns=%llu time=%.4fs mips=%.1f v4[0]=%08x\n",
+            mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"),
+            (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), v4w0);
+    if (mode != 0)
+        pt_hv_stats();
     munmap(ram, BENCH_RAM);
 }
 
@@ -2652,6 +2956,7 @@ int main(int argc, char **argv) {
     test_phase7a_suites();
     test_phase7b_suites();
     test_phase7d_suites();
+    test_phase8a_fp_fma();
     test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
