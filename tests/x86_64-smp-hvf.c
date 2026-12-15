@@ -64,6 +64,11 @@ static inline uint32_t insn_bc(uint32_t bo, uint32_t bi, int32_t bd_bytes, int a
            ((uint32_t)(aa & 1) << 1) | (uint32_t)(lk & 1);
 }
 
+static inline uint32_t insn_rlw(uint32_t op, uint32_t s, uint32_t a, uint32_t sh, uint32_t mb, uint32_t me, int rc) {
+    return (op << 26) | ((s & 31) << 21) | ((a & 31) << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) |
+           ((me & 31) << 1) | (uint32_t)(rc & 1);
+}
+
 static void write_halt(uint32_t addr, const uint32_t *insns, size_t n) {
     for (size_t i = 0; i < n; i++)
         wbe32(g_ram + addr + 4 * i, insns[i]);
@@ -317,6 +322,117 @@ static void test_kick_and_timebase(void) {
     printf("  smp-kick-timebase (%s): PASS\n", g_use_hvf ? "hvf" : "no-hvf");
 }
 
+static void test_smp_tlbie_tlbsync(void) {
+    enum { ITERS = 500, HTAB_PA = 0x40000u, PAGE_A = 0x60000u, PAGE_B = 0x61000u, DATA_SYNC = 0x20000u };
+    memset(g_ram, 0, SMP_RAM_BYTES);
+
+    uint32_t vsid = 0x000ABC00u;
+    uint32_t ea = 0x10040000u;
+    uint32_t api = (ea >> 22) & 0x3Fu;
+    uint32_t hash = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    uint32_t pte_pa = HTAB_PA + hash * 64u;
+    wbe32(g_ram + pte_pa + 0, 0x80000000u | (vsid << 7) | api);
+    wbe32(g_ram + pte_pa + 4, PAGE_A | 2u);
+
+    uint32_t prog0[48];
+    size_t k = 0;
+    prog0[k++] = insn_d(15, 3, 0, DATA_SYNC >> 16);
+    prog0[k++] = insn_d(14, 10, 0, 1);
+    prog0[k++] = insn_d(15, 20, 0, (pte_pa + 4u) >> 16);
+    prog0[k++] = insn_d(24, 20, 20, (pte_pa + 4u) & 0xFFFFu);
+    prog0[k++] = insn_d(15, 21, 0, PAGE_A >> 16);
+    prog0[k++] = insn_d(15, 22, 0, PAGE_B >> 16);
+    prog0[k++] = insn_d(24, 22, 22, PAGE_B & 0xFFFFu);
+    prog0[k++] = insn_d(14, 23, 21, 2);             /* r23 = PAGE_A | 2 */
+    prog0[k++] = insn_d(14, 24, 22, 2);             /* r24 = PAGE_B | 2 */
+    prog0[k++] = insn_d(15, 25, 0, ea >> 16);
+    size_t loop0 = k;
+    prog0[k++] = insn_rlw(21, 10, 11, 1, 0, 30, 0); /* r11 = r10 * 2 */
+    prog0[k++] = insn_d(14, 12, 11, 1);             /* r12 = r10 * 2 + 1 */
+    prog0[k++] = insn_d(36, 11, 21, 0);             /* *PAGE_A = r11 */
+    prog0[k++] = insn_d(36, 12, 22, 0);             /* *PAGE_B = r12 */
+    prog0[k++] = insn_d(36, 23, 20, 0);             /* PTE = PAGE_A | 2 */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);       /* sync */
+    prog0[k++] = insn_x(31, 0, 0, 25, 306, 0);      /* tlbie 0, r25 */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);       /* sync */
+    prog0[k++] = insn_x(31, 0, 0, 0, 566, 0);       /* tlbsync */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);       /* sync */
+    prog0[k++] = insn_d(36, 10, 3, 0x00);           /* go_warm = r10 */
+    size_t w0_a = k;
+    prog0[k++] = insn_d(32, 5, 3, 0x40);            /* warmed */
+    prog0[k++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog0[k] = insn_bc(4, 2, (int32_t)(w0_a - k) * 4, 0, 0); k++;
+    prog0[k++] = insn_d(36, 24, 20, 0);             /* PTE = PAGE_B | 2 */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);       /* sync */
+    prog0[k++] = insn_x(31, 0, 0, 25, 306, 0);      /* tlbie 0, r25 */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);       /* sync */
+    prog0[k++] = insn_x(31, 0, 0, 0, 566, 0);       /* tlbsync */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);       /* sync */
+    prog0[k++] = insn_d(36, 10, 3, 0x80);           /* shot = r10 */
+    size_t w0_b = k;
+    prog0[k++] = insn_d(32, 5, 3, 0xC0);            /* done */
+    prog0[k++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog0[k] = insn_bc(4, 2, (int32_t)(w0_b - k) * 4, 0, 0); k++;
+    prog0[k++] = insn_d(14, 10, 10, 1);
+    prog0[k] = insn_bc(16, 0, (int32_t)(loop0 - k) * 4, 0, 0); k++;
+
+    uint32_t prog1[48];
+    size_t m = 0;
+    prog1[m++] = insn_d(15, 3, 0, DATA_SYNC >> 16);
+    prog1[m++] = insn_d(14, 10, 0, 1);
+    prog1[m++] = insn_d(15, 25, 0, ea >> 16);
+    size_t loop1 = m;
+    size_t w1_a = m;
+    prog1[m++] = insn_d(32, 5, 3, 0x00);            /* go_warm */
+    prog1[m++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog1[m] = insn_bc(4, 2, (int32_t)(w1_a - m) * 4, 0, 0); m++;
+    prog1[m++] = insn_d(32, 6, 25, 0);              /* warm TLB read EA -> *PAGE_A */
+    prog1[m++] = insn_rlw(21, 10, 11, 1, 0, 30, 0); /* r11 = r10 * 2 */
+    prog1[m++] = insn_x(31, 0, 6, 11, 0, 0);
+    prog1[m++] = insn_bc(12, 2, 16, 0, 0);          /* beq +16 */
+    prog1[m++] = insn_d(32, 8, 3, 0x100);
+    prog1[m++] = insn_d(14, 8, 8, 1);
+    prog1[m++] = insn_d(36, 8, 3, 0x100);
+    prog1[m++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog1[m++] = insn_d(36, 10, 3, 0x40);           /* warmed = r10 */
+    size_t w1_b = m;
+    prog1[m++] = insn_d(32, 5, 3, 0x80);            /* shot */
+    prog1[m++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog1[m] = insn_bc(4, 2, (int32_t)(w1_b - m) * 4, 0, 0); m++;
+    prog1[m++] = insn_d(32, 6, 25, 0);              /* shootdown check read EA -> MUST be *PAGE_B */
+    prog1[m++] = insn_d(14, 12, 11, 1);             /* r12 = r10 * 2 + 1 */
+    prog1[m++] = insn_x(31, 0, 6, 12, 0, 0);
+    prog1[m++] = insn_bc(12, 2, 16, 0, 0);          /* beq +16 */
+    prog1[m++] = insn_d(32, 8, 3, 0x100);
+    prog1[m++] = insn_d(14, 8, 8, 1);
+    prog1[m++] = insn_d(36, 8, 3, 0x100);
+    prog1[m++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog1[m++] = insn_d(36, 10, 3, 0xC0);           /* done = r10 */
+    prog1[m++] = insn_d(14, 10, 10, 1);
+    prog1[m] = insn_bc(16, 0, (int32_t)(loop1 - m) * 4, 0, 0); m++;
+
+    for (int i = 0; i < 2; i++) {
+        init_cpu_slot(g_cpus[i], i, i == 0 ? CODE0_BASE : CODE1_BASE);
+        g_cpus[i]->msr = MSR_FP | MSR_VEC | MSR_DR;
+        g_cpus[i]->spr[SPR_SDR1] = HTAB_PA;
+        g_cpus[i]->spr[536] = 0x0000000Fu; /* DBAT0: 0..512 KiB 1:1 */
+        g_cpus[i]->spr[537] = 0x00000002u;
+        g_cpus[i]->sr[1] = vsid;
+        g_cpus[i]->bgen++;
+        g_cpus[i]->srgen++;
+        g_cpus[i]->ctr = ITERS;
+    }
+    write_halt(CODE0_BASE, prog0, k);
+    write_halt(CODE1_BASE, prog1, m);
+    pt_x64_jit_flush();
+
+    run_both();
+
+    uint32_t fails = be32(g_ram + DATA_SYNC + 0x100);
+    printf("  smp-tlbie-tlbsync (%s): rounds=%u stale_tlb_fails=%u\n", g_use_hvf ? "hvf" : "no-hvf", ITERS, fails);
+    assert(fails == 0);
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-hvf"))
@@ -339,6 +455,7 @@ int main(int argc, char **argv) {
     test_atomic_counter();
     test_dekker_store_buffering();
     test_kick_and_timebase();
+    test_smp_tlbie_tlbsync();
 
     pt_smp_sleep_begin();
     pthread_mutex_lock(&g_run_mtx);

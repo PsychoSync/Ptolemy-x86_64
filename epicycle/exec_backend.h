@@ -52,10 +52,13 @@ enum {
     X64_VMCALL_MFTB = 7,
     X64_VMCALL_MTDEC = 8,
     X64_VMCALL_LSWX = 9,
-    X64_VMCALL_STSWX = 10
+    X64_VMCALL_STSWX = 10,
+    X64_VMCALL_TLBIE = 11,
+    X64_VMCALL_TLBSYNC = 12,
+    X64_VMCALL_MTDBAT = 13
 };
 
-enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 32768, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 32 };
+enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 16384, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 32 };
 
 typedef struct {
     uint64_t key;
@@ -148,7 +151,7 @@ typedef struct {
     uint32_t vs_ok;
     uint32_t srgen_ok;
     uint32_t const_tag_bits;
-    uint32_t pad_sh;
+    uint32_t tlbie_sync_needed;
     uint64_t tsc_base;
     uint64_t mat_base;
     uint64_t tsc_to_mat_mul;
@@ -179,11 +182,13 @@ typedef struct {
 void pt_hv_set_disabled(int disabled);
 int pt_x64_hvf_active(void);
 void *pt_x64_hvf_code_buf(size_t *out_size, int64_t *out_delta);
-void *pt_x64_hvf_l2_buf(uint64_t *out_gva);
+void *pt_x64_hvf_l2_buf(const CPU *c, uint64_t *out_gva);
 void pt_x64_hvf_get_tsc_cal(uint64_t *tsc_base, uint64_t *mat_base, uint64_t *mul);
 uint64_t pt_x64_hvf_cpu_gva(const CPU *c);
 uint64_t pt_x64_hvf_shared_gva(const CPU *c, void **out_host);
 void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only);
+void pt_x64_hvf_queue_tlbie(const CPU *sender, uint32_t set, int all);
+void pt_x64_hvf_tlbsync(CPU *c);
 int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget);
 void pt_x64_hvf_kick(const CPU *c);
 
@@ -197,6 +202,9 @@ uint32_t pt_x64_jit_mftb(CPU *c, int spr);
 void pt_x64_jit_mtdec(CPU *c, uint32_t val);
 int pt_x64_jit_lswx(CPU *c, uint32_t ea, uint32_t d);
 int pt_x64_jit_stswx(CPU *c, uint32_t ea, uint32_t d);
+int pt_x64_jit_tlbie_code_check(CPU *c, uint32_t ea);
+int pt_x64_jit_apply_mtdbat(CPU *c, uint32_t spr, uint32_t s, uint32_t *b0, uint32_t *n0, uint32_t *b1,
+                            uint32_t *n1);
 
 void pt_x64_jit_stats(void);
 void pt_x64_jit_flush(void);

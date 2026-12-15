@@ -7,6 +7,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <mach/mach_time.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1995,6 +1997,195 @@ static void test_phase7a_suites(void) {
              setup_phase7a_lazy_fp_vec, 1);
 }
 
+static void setup_phase7b_multi_asid(CPU *c, uint8_t *ram) {
+    setup_sys2_mmu(c, ram);
+    c->sys = 2;
+    c->msr = MSR_FP | MSR_ME;
+    /* 4 distinct VSIDs mapped at the exact same EA = 0x10022000 -> PA = DATA_BASE + 0x3000..0x6000 */
+    uint32_t ea = 0x10022000u;
+    uint32_t api = (ea >> 22) & 0x3Fu;
+    for (uint32_t k = 0; k < 4; k++) {
+        uint32_t vsid = 0x00010000u + (k << 2);
+        uint32_t h = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+        uint32_t pa = DATA_BASE + 0x3000u + k * 0x1000u;
+        wbe32(ram + HTAB_BASE + h * 64u, 0x80000000u | (vsid << 7) | api);
+        wbe32(ram + HTAB_BASE + h * 64u + 4, pa | 2u);
+        wbe32(ram + pa, 0x11110001u * (k + 1u));
+    }
+    /* Custom 0xC00 handler: swaps SR1 to r6 & flips PR^=1 in SRR1 before rfi */
+    const uint32_t sc_asid[] = {
+            insn_x(31, 6, 1, 0, 210, 0),                            /* mtsr 1, r6 (under DR=0) */
+            insn_mfspr(28, 27),                                     /* mfsrr1 r28 */
+            insn_d(26, 28, 28, MSR_PR),                             /* xori r28, r28, MSR_PR */
+            insn_mtspr(27, 28),                                     /* mtsrr1 r28 */
+            insn_xl(0, 0, 50, 0),                                   /* rfi */
+    };
+    write_insns(ram, 0xC00u, sc_asid, sizeof sc_asid / sizeof sc_asid[0]);
+    uint32_t vsid15 = 0x0001000Fu;
+    c->sr[15] = vsid15;
+    uint32_t h_mmio = (vsid15 ^ 0u) & 0x3FFu;
+    wbe32(ram + HTAB_BASE + h_mmio * 64u, 0x80000000u | (vsid15 << 7) | 0u);
+    wbe32(ram + HTAB_BASE + h_mmio * 64u + 4, 0xF0000002u);
+}
+
+static void setup_phase7b_tlbie_sets(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint32_t vsid = 0x000ABC00u;
+    static const uint32_t eas[3] = {0x10040000u, 0x10041000u, 0x10080000u};
+    static const uint32_t pas[3] = {DATA_BASE + 0x4000u, DATA_BASE + 0x5000u, DATA_BASE + 0x6000u};
+    static const uint32_t vals[3] = {0xAAAA1111u, 0xBBBB2222u, 0xCCCC3333u};
+    for (int i = 0; i < 3; i++) {
+        uint32_t h = (vsid ^ ((eas[i] >> 12) & 0xFFFFu)) & 0x3FFu;
+        uint32_t api = (eas[i] >> 22) & 0x3Fu;
+        wbe32(ram + HTAB_BASE + h * 64u, 0x80000000u | (vsid << 7) | api);
+        wbe32(ram + HTAB_BASE + h * 64u + 4, pas[i] | 2u);
+        wbe32(ram + pas[i], vals[i]);
+    }
+    wbe32(ram + DATA_BASE + 0x7000u, 0xDDDD4444u);
+    wbe32(ram + DATA_BASE + 0x8000u, 0xEEEE5555u);
+    /* Pointers to PTE_W1 slots through DBAT0 (0x80000000 + HTAB_BASE + hash*64 + 4) */
+    c->gpr[20] = 0x80000000u + HTAB_BASE + (((vsid ^ 0x40u) & 0x3FFu) * 64u) + 4u;
+    c->gpr[21] = 0x80000000u + HTAB_BASE + (((vsid ^ 0x80u) & 0x3FFu) * 64u) + 4u;
+}
+
+static void setup_phase7b_mtdbat(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    wbe32(ram + 0x24000u, 0x12340001u);
+    wbe32(ram + 0x44000u, 0x56780002u);
+    c->gpr[20] = 0x20004000u;
+    c->gpr[21] = 0x30024000u;
+    c->gpr[22] = 0x10022000u;
+}
+
+static void test_phase7b_suites(void) {
+    /* 1. Multi-ASID mtsr/mtsrin + sc/rfi round-trips keeping all 4 ASIDs valid & isolated */
+    {
+        uint32_t prog[80];
+        size_t n = 0;
+        /* r4 = 0x10022000 */
+        prog[n++] = insn_d(15, 4, 0, 0x1002);
+        prog[n++] = insn_d(24, 4, 4, 0x2000);
+        /* r5..r8 = VSID 0..3 */
+        prog[n++] = insn_d(15, 5, 0, 1); prog[n++] = insn_d(24, 5, 5, 0x0000);
+        prog[n++] = insn_d(15, 6, 0, 1); prog[n++] = insn_d(24, 6, 6, 0x0004);
+        prog[n++] = insn_d(15, 7, 0, 1); prog[n++] = insn_d(24, 7, 7, 0x0008);
+        prog[n++] = insn_d(15, 8, 0, 1); prog[n++] = insn_d(24, 8, 8, 0x000C);
+        prog[n++] = insn_x(31, 16, 0, 0, 83, 0);
+        prog[n++] = insn_d(24, 16, 16, MSR_IR | MSR_DR);
+        prog[n++] = insn_x(31, 16, 0, 0, 146, 0);               /* mtmsr IR=1, DR=1 */
+        /* Visit VSID 0..3 via mtsr/mtsrin and write distinct markers +0x10, then re-read all 4 twice! */
+        prog[n++] = (31u << 26) | (5u << 21) | (1u << 16) | (210u << 1); /* mtsr 1, r5 */
+        prog[n++] = insn_d(32, 20, 4, 0);
+        prog[n++] = insn_d(36, 20, 4, 16);
+        prog[n++] = insn_x(31, 6, 0, 4, 242, 0);                /* mtsrin r6, r4 (VSID1, r6 also arg for sc!) */
+        prog[n++] = insn_d(32, 21, 4, 0);
+        prog[n++] = insn_d(36, 21, 4, 16);
+        prog[n++] = (31u << 26) | (7u << 21) | (1u << 16) | (210u << 1); /* mtsr 1, r7 */
+        prog[n++] = insn_d(32, 22, 4, 0);
+        prog[n++] = insn_d(36, 22, 4, 16);
+        prog[n++] = (31u << 26) | (8u << 21) | (1u << 16) | (210u << 1); /* mtsr 1, r8 */
+        prog[n++] = insn_d(32, 23, 4, 0);
+        prog[n++] = insn_d(36, 23, 4, 16);
+        /* sc (r6 = VSID1, flips to PR=1 -> rfi) -> read VSID1 in PR=1 */
+        prog[n++] = 17u << 26 | 2u;
+        prog[n++] = insn_d(32, 24, 4, 16);
+        /* sc back to PR=0, DR=1 */
+        prog[n++] = 17u << 26 | 2u;
+        /* Read back VSID0, VSID2, VSID3 to prove ASIDs survived sc/rfi without flush or aliasing */
+        prog[n++] = (31u << 26) | (5u << 21) | (1u << 16) | (210u << 1);
+        prog[n++] = insn_d(32, 25, 4, 16);
+        prog[n++] = (31u << 26) | (7u << 21) | (1u << 16) | (210u << 1);
+        prog[n++] = insn_d(32, 26, 4, 16);
+        prog[n++] = (31u << 26) | (8u << 21) | (1u << 16) | (210u << 1);
+        prog[n++] = insn_d(32, 27, 4, 16);
+        /* Sys2 halt via MMIO */
+        prog[n++] = insn_d(15, 3, 0, (int16_t)0xF000u);
+        prog[n++] = insn_d(36, 27, 3, 0xFC);
+        prog[n++] = insn_b(0, 0, 0);
+        pt_x64_jit_flush();
+        init_cpu_common(g_ref, g_ref_ram, setup_phase7b_multi_asid);
+        memcpy(g_dut, g_ref, sizeof *g_dut);
+        memcpy(g_dut_ram, g_ref_ram, RAM_BYTES);
+        g_dut->mem = g_dut_ram;
+        g_dut->preg[0] = (PRegion){0, RAM_BYTES, g_dut_ram, 0};
+        write_insns(g_ref_ram, CODE_BASE, prog, n);
+        write_insns(g_dut_ram, CODE_BASE, prog, n);
+        int steps = 0;
+        while (!g_ref->halted && steps++ < MAX_STEPS)
+            interp_step(g_ref);
+        assert(g_ref->halted);
+        jit_run(g_dut);
+        assert_cpu_equal("phase7b_multi_asid_mtsr", g_ref, g_dut, g_ref_ram, g_dut_ram);
+        assert(g_dut->gpr[24] == 0x22220002u && g_dut->gpr[25] == 0x11110001u &&
+               g_dut->gpr[26] == 0x33330003u && g_dut->gpr[27] == 0x44440004u);
+    }
+
+    /* 2. Targeted 64-set tlbie invalidation on high EA pages (>= 0x10040000) */
+    const uint32_t tlbie_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),                           /* DR=1 */
+            insn_d(15, 4, 0, 0x1004),                               /* EA 0x10040000 (set 0) */
+            insn_d(15, 5, 0, 0x1004), insn_d(24, 5, 5, 0x1000),     /* EA 0x10041000 (set 1) */
+            insn_d(15, 6, 0, 0x1008),                               /* EA 0x10080000 (set 0) */
+            insn_d(32, 10, 4, 0),                                   /* warm 0x10040000 -> AAAA1111 */
+            insn_d(32, 11, 5, 0),                                   /* warm 0x10041000 -> BBBB2222 */
+            insn_d(32, 12, 6, 0),                                   /* warm 0x10080000 -> CCCC3333 */
+            insn_d(15, 7, 0, 0x0002), insn_d(24, 7, 7, 0x7002),
+            insn_d(36, 7, 20, 0),                                   /* remap set-0 PTE1 */
+            insn_d(15, 8, 0, 0x0002), insn_d(24, 8, 8, 0x8002),
+            insn_d(36, 8, 21, 0),                                   /* remap set-0 PTE2 */
+            insn_x(31, 0, 0, 0, 598, 0),                            /* sync */
+            insn_d(14, 9, 0, 0),                                    /* r9 = 0x00000000 (set 0 only!) */
+            insn_x(31, 0, 0, 9, 306, 0),                            /* tlbie 0, r9 */
+            insn_x(31, 0, 0, 0, 598, 0),                            /* sync */
+            insn_x(31, 0, 0, 0, 566, 0),                            /* tlbsync */
+            insn_x(31, 0, 0, 0, 598, 0),                            /* sync */
+            insn_d(32, 13, 4, 0),                                   /* must see DDDD4444 */
+            insn_d(32, 14, 5, 0),                                   /* must still see BBBB2222 */
+            insn_d(32, 15, 6, 0),                                   /* must see EEEE5555 */
+    };
+    run_diff("phase7b_targeted_tlbie_sets", tlbie_prog, sizeof tlbie_prog / sizeof tlbie_prog[0],
+             setup_phase7b_tlbie_sets, 1);
+    assert(g_dut->gpr[13] == 0xDDDD4444u && g_dut->gpr[14] == 0xBBBB2222u && g_dut->gpr[15] == 0xEEEE5555u);
+
+    /* 3. mtdbat0..3 remap / disable / enable + >512 KiB DBAT without clobbering unrelated HTAB translations */
+    const uint32_t mtdbat_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),                           /* DR=1 */
+            insn_d(32, 10, 22, 0),                                  /* warm HTAB 0x10022000 -> CAFEBABE */
+            /* Map DBAT1: 0x20000000..0x2001FFFF (128 KiB, BL=0) -> PA 0x20000 */
+            insn_d(15, 4, 0, 0x0002), insn_d(24, 4, 4, 0x0002),
+            insn_mtspr(539, 4),                                     /* mtdbat1l */
+            insn_d(15, 5, 0, 0x2000), insn_d(24, 5, 5, 0x0003),
+            insn_mtspr(538, 5),                                     /* mtdbat1u */
+            insn_d(32, 11, 20, 0),                                  /* read 0x20004000 -> PA 0x24000 */
+            insn_d(14, 6, 0, 0x1357),
+            insn_d(36, 6, 20, 0x1000),                              /* write 0x20005000 (PA 0x25000) */
+            /* Remap DBAT1L -> PA 0x40000 */
+            insn_d(15, 4, 0, 0x0004), insn_d(24, 4, 4, 0x0002),
+            insn_mtspr(539, 4),                                     /* mtdbat1l */
+            insn_d(32, 12, 20, 0),                                  /* read 0x20004000 -> PA 0x44000 */
+            insn_d(14, 6, 0, 0x2468),
+            insn_d(36, 6, 20, 0x1000),                              /* write 0x20005000 (PA 0x45000) */
+            /* Disable DBAT1 */
+            insn_d(14, 7, 0, 0),
+            insn_mtspr(538, 7),                                     /* mtdbat1u = 0 */
+            /* Re-enable DBAT1 as 1 MiB (BL=7 -> 0x3000001F, n=256 > 128 large BAT!) -> PA 0x00000 */
+            insn_d(14, 4, 0, 2),
+            insn_mtspr(539, 4),                                     /* mtdbat1l */
+            insn_d(15, 5, 0, 0x3000), insn_d(24, 5, 5, 0x001F),
+            insn_mtspr(538, 5),                                     /* mtdbat1u */
+            insn_d(32, 13, 21, 0),                                  /* read 0x30024000 -> PA 0x24000 */
+            insn_d(32, 14, 22, 0),                                  /* unrelated HTAB 0x10022000 still CAFEBABE! */
+    };
+    run_diff("phase7b_mtdbat_remap", mtdbat_prog, sizeof mtdbat_prog / sizeof mtdbat_prog[0],
+             setup_phase7b_mtdbat, 1);
+    assert(g_dut->gpr[11] == 0x12340001u && g_dut->gpr[12] == 0x56780002u &&
+           g_dut->gpr[13] == 0x12340001u && g_dut->gpr[14] == 0xCAFEBABEu);
+}
+
 static void test_vmx_random_stress(void) {
     uint32_t prog[32];
     static const uint32_t bin_xos[] = {
@@ -2258,12 +2449,29 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hvf"))
             g_use_hvf = 1;
+        else if (!strcmp(argv[i], "--bench"))
+            bench_mode = 3;
         else if (!strcmp(argv[i], "--bench-interp"))
             bench_mode = 0;
         else if (!strcmp(argv[i], "--bench-no-hvf"))
             bench_mode = 1;
         else if (!strcmp(argv[i], "--bench-hvf"))
             bench_mode = 2;
+    }
+    if (bench_mode == 3) {
+        const char *flags[2] = {"--bench-no-hvf", "--bench-hvf"};
+        for (int b = 0; b < 2; b++) {
+            pid_t pid = fork();
+            assert(pid >= 0);
+            if (pid == 0) {
+                char *const av[] = {argv[0], (char *)(uintptr_t)flags[b], NULL};
+                execv(argv[0], av);
+                _exit(127);
+            }
+            int st = 0;
+            assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        return 0;
     }
     if (bench_mode >= 0) {
         run_bench_mode(bench_mode);
@@ -2297,6 +2505,7 @@ int main(int argc, char **argv) {
     test_phase6_fastpaths();
     test_vmx_suites();
     test_phase7a_suites();
+    test_phase7b_suites();
     test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
