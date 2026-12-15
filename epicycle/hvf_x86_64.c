@@ -190,6 +190,9 @@ enum {
     PROF_VMCALL_DBL2SGL,
     PROF_VMCALL_VMX_HELPER,
     PROF_VMCALL_MFTB,
+    PROF_VMCALL_MTDEC,
+    PROF_VMCALL_LSWX,
+    PROF_VMCALL_STSWX,
     PROF_VMCALL_OTHER,
     PROF_EPT_GUARD,
     PROF_EPT_MMIO,
@@ -206,7 +209,8 @@ static const char *const prof_cat_names[PROF_CAT_COUNT] = {
         "vmcall:exit_other", "vmcall:link_miss", "vmcall:ind_miss", "vmcall:interp",
         "vmcall:fault",      "vmcall:budget",    "vmcall:so",       "vmcall:slow_ld",
         "vmcall:slow_st",    "vmcall:fp_helper", "vmcall:sgl2dbl",  "vmcall:dbl2sgl",
-        "vmcall:vmx_helper", "vmcall:mftb",      "vmcall:other",    "ept:guard",
+        "vmcall:vmx_helper", "vmcall:mftb",      "vmcall:mtdec",     "vmcall:lswx",
+        "vmcall:stswx",      "vmcall:other",     "ept:guard",
         "ept:mmio",          "pf:fill",          "pf:prot_upgrade", "pf:dsi",
         "irq",               "vmx_timer",        "other",
 };
@@ -1255,6 +1259,38 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                 hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_mftb(c, (int)spr));
                 hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
                 vm_cat = PROF_VMCALL_MFTB;
+                break;
+            }
+            case X64_VMCALL_MTDEC: {
+                uint64_t val = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RSI, &val);
+                pt_x64_jit_mtdec(c, (uint32_t)val);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
+                vm_cat = PROF_VMCALL_MTDEC;
+                break;
+            }
+            case X64_VMCALL_LSWX: {
+                uint64_t ea = 0, d = 0, ppc_pc = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RDI, &ea);
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RSI, &d);
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RDX, &ppc_pc);
+                c->pc = (uint32_t)ppc_pc;
+                int fault = pt_x64_jit_lswx(c, (uint32_t)ea, (uint32_t)d);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, (uint64_t)(uint32_t)fault);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
+                vm_cat = PROF_VMCALL_LSWX;
+                break;
+            }
+            case X64_VMCALL_STSWX: {
+                uint64_t ea = 0, d = 0, ppc_pc = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RDI, &ea);
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RSI, &d);
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RDX, &ppc_pc);
+                c->pc = (uint32_t)ppc_pc;
+                int fault = pt_x64_jit_stswx(c, (uint32_t)ea, (uint32_t)d);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, (uint64_t)(uint32_t)fault);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
+                vm_cat = PROF_VMCALL_STSWX;
                 break;
             }
             default:

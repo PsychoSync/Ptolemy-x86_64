@@ -49,7 +49,10 @@ enum {
     X64_VMCALL_SGL2DBL = 4,
     X64_VMCALL_DBL2SGL = 5,
     X64_VMCALL_VMX_HELPER = 6,
-    X64_VMCALL_MFTB = 7
+    X64_VMCALL_MFTB = 7,
+    X64_VMCALL_MTDEC = 8,
+    X64_VMCALL_LSWX = 9,
+    X64_VMCALL_STSWX = 10
 };
 
 enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 32768, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 32 };
@@ -191,7 +194,11 @@ uint64_t pt_x64_jit_sgl2dbl(uint32_t w);
 uint32_t pt_x64_jit_dbl2sgl(uint64_t b);
 int pt_x64_jit_vmx_helper(CPU *c, uint32_t in);
 uint32_t pt_x64_jit_mftb(CPU *c, int spr);
+void pt_x64_jit_mtdec(CPU *c, uint32_t val);
+int pt_x64_jit_lswx(CPU *c, uint32_t ea, uint32_t d);
+int pt_x64_jit_stswx(CPU *c, uint32_t ea, uint32_t d);
 
 void pt_x64_jit_stats(void);
 void pt_x64_jit_flush(void);
+void pt_x64_jit_get_icbi_stats(uint64_t *flushes, uint64_t *kept, uint64_t *killed);
 #endif

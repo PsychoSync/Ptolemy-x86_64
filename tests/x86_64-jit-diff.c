@@ -1703,6 +1703,298 @@ static void setup_vmx_rand(CPU *c, uint8_t *ram) {
     }
 }
 
+static uint32_t det_dec_spr(CPU *c, int spr, int write, uint32_t v) {
+    if (spr == SPR_DEC) {
+        if (!write)
+            return c->decv;
+        if ((int32_t)v < 0 && (int32_t)c->decv >= 0) {
+            c->dec_pend = 1;
+            c->irq = 1;
+        }
+        c->decv = v;
+        return 0;
+    }
+    return 0;
+}
+
+static void setup_phase7a_cold_stwcx(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->gpr[5] = DATA_BASE + 0x7000u; /* cold page 1 */
+    c->gpr[8] = DATA_BASE + 0x8000u; /* cold page 2 */
+    wbe32(ram + DATA_BASE + 0x7000u, 0x11223344u);
+    wbe32(ram + DATA_BASE + 0x8000u, 0xAABBCCDDu);
+}
+
+static void setup_phase7a_vmx_cold(CPU *c, uint8_t *ram) {
+    setup_vmx_regs(c, ram);
+    c->gpr[10] = DATA_BASE + 0x9000u; /* cold store page */
+    c->gpr[11] = DATA_BASE + 0xA000u; /* cold load page */
+    for (uint32_t i = 0; i < 64; i++) {
+        ram[DATA_BASE + 0x9000u + i] = (uint8_t)(0x50u + i);
+        ram[DATA_BASE + 0xA000u + i] = (uint8_t)(0x90u + i);
+    }
+}
+
+static void setup_phase7a_pack_nosat(CPU *c, uint8_t *ram) {
+    setup_vmx_regs(c, ram);
+    const uint16_t h16_u[8] = {0x0000, 0x00FF, 0x0001, 0x00FE, 0x007F, 0x0080, 0x0055, 0x00AA};
+    const int16_t h16_s[8] = {0, 127, -128, -1, 1, 127, -128, 42};
+    const uint32_t w32_u[4] = {0x00000000u, 0x0000FFFFu, 0x00007FFFu, 0x00008000u};
+    const int32_t w32_s[4] = {0, 32767, -32768, -1};
+    for (int i = 0; i < 8; i++) {
+        wbe16(c->vr[1] + 2 * i, h16_u[i]);
+        wbe16(c->vr[2] + 2 * i, h16_u[7 - i]);
+        wbe16(c->vr[3] + 2 * i, (uint16_t)h16_s[i]);
+        wbe16(c->vr[4] + 2 * i, (uint16_t)h16_s[7 - i]);
+    }
+    for (int i = 0; i < 4; i++) {
+        wbe32(c->vr[5] + 4 * i, w32_u[i]);
+        wbe32(c->vr[6] + 4 * i, w32_u[3 - i]);
+        wbe32(c->vr[7] + 4 * i, (uint32_t)w32_s[i]);
+        wbe32(c->vr[8] + 4 * i, (uint32_t)w32_s[3 - i]);
+    }
+}
+
+static void setup_phase7a_vmh(CPU *c, uint8_t *ram) {
+    setup_vmx_regs(c, ram);
+    static const int16_t va_lanes[8] = {-32768, -32768, -32768, -32768, 16384, -16384, 32767, 1};
+    static const int16_t vb_lanes[8] = {-32768, -32768, -32768, 2, 16384, 16384, 32767, 0x4000};
+    static const int16_t vc_lanes[8] = {-1, 0, 1, -32768, 0, -1, -32768, 10};
+    for (int i = 0; i < 8; i++) {
+        wbe16(c->vr[1] + 2 * i, (uint16_t)va_lanes[i]);
+        wbe16(c->vr[2] + 2 * i, (uint16_t)vb_lanes[i]);
+        wbe16(c->vr[3] + 2 * i, (uint16_t)vc_lanes[i]);
+    }
+    static const int16_t na[8] = {-32768, 1000, -1000, 123, -456, 32767, -1, 0};
+    static const int16_t nb[8] = {-32768, 2000, 2000, -45, 789, 16384, 0x4000, 1234};
+    static const int16_t nc[8] = {-1, 5, -5, 1, -2, -1, 0, -999};
+    for (int i = 0; i < 8; i++) {
+        wbe16(c->vr[4] + 2 * i, (uint16_t)na[i]);
+        wbe16(c->vr[5] + 2 * i, (uint16_t)nb[i]);
+        wbe16(c->vr[6] + 2 * i, (uint16_t)nc[i]);
+    }
+}
+
+static void setup_phase7a_mtdec(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->env_spr = det_dec_spr;
+    c->decv = 0x10u;
+    c->dec_armed = 0;
+    c->dec_pend = 0;
+    c->msr = MSR_FP | MSR_ME | MSR_EE;
+}
+
+static void setup_phase7a_lswx(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    for (uint32_t i = 0; i < 128; i++)
+        ram[DATA_BASE + 0xB000u + i] = (uint8_t)(0x21u + i);
+    c->gpr[3] = DATA_BASE + 0xB000u;
+    c->gpr[4] = 0u;
+    c->gpr[18] = DATA_BASE + 0xB200u;
+}
+
+static void setup_phase7a_lazy_fp_vec(CPU *c, uint8_t *ram) {
+    setup_fp(c, ram);
+    setup_vmx_regs(c, ram);
+}
+
+static void setup_phase7a_icbi_pages(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->pc = 0x14000u;
+    const uint32_t page_a1[] = {
+            insn_d(14, 3, 3, 1),    /* 0x10000: addi r3, r3, 1 (to be patched to +100) */
+            insn_xl(20, 0, 16, 0),  /* blr */
+    };
+    const uint32_t page_a2[] = {
+            insn_d(14, 3, 3, 5),    /* 0x10800: same Page A, untouched -> kept on icbi! */
+            insn_xl(20, 0, 16, 0),  /* blr */
+    };
+    const uint32_t page_b[] = {
+            insn_d(14, 4, 4, 7),    /* 0x12000: addi r4, r4, 7 */
+            insn_xl(20, 0, 16, 0),  /* blr */
+    };
+    write_insns(ram, 0x10000u, page_a1, sizeof page_a1 / sizeof page_a1[0]);
+    write_insns(ram, 0x10800u, page_a2, sizeof page_a2 / sizeof page_a2[0]);
+    write_insns(ram, 0x12000u, page_b, sizeof page_b / sizeof page_b[0]);
+    const uint32_t new_addi = insn_d(14, 3, 3, 100);
+    const uint32_t drv[] = {
+            insn_d(14, 3, 0, 10),                                   /* +0: li r3, 10 */
+            insn_d(14, 4, 0, 20),                                   /* +4: li r4, 20 */
+            insn_b(0x10000 - (0x14000 + 8), 0, 1),                  /* +8: bl 0x10000 (+1) */
+            insn_b(0x10800 - (0x14000 + 12), 0, 1),                 /* +12: bl 0x10800 (+5) */
+            insn_b(0x12000 - (0x14000 + 16), 0, 1),                 /* +16: bl 0x12000 (+7) */
+            insn_d(15, 5, 0, (int16_t)(new_addi >> 16)),            /* +20 */
+            insn_d(24, 5, 5, new_addi & 0xFFFFu),                   /* +24 */
+            insn_d(15, 6, 0, 0x0001u),                              /* +28: r6 = 0x10000 */
+            insn_d(36, 5, 6, 0),                                    /* +32: stw r5, 0(r6) */
+            insn_x(31, 0, 0, 6, 54, 0),                             /* +36: dcbst 0, r6 */
+            insn_x(31, 0, 0, 0, 598, 0),                            /* +40: sync */
+            insn_x(31, 0, 0, 6, 982, 0),                            /* +44: icbi 0, r6 */
+            insn_xl(0, 0, 150, 0),                                  /* +48: isync */
+            insn_b(0x10800 - (0x14000 + 52), 0, 1),                 /* +52: bl 0x10800 (+5, kept on Page A!) */
+            insn_b(0x12000 - (0x14000 + 56), 0, 1),                 /* +56: bl 0x12000 (+7, Page B untouched) */
+            insn_b(0x10000 - (0x14000 + 60), 0, 1),                 /* +60: bl 0x10000 (+100, recompiled) */
+    };
+    write_insns_halt(ram, 0x14000u, drv, sizeof drv / sizeof drv[0]);
+}
+
+static void test_phase7a_suites(void) {
+    /* 1. lwarx/stwcx. on cold TLB pages (hit, no-res fail, mismatch fail) */
+    const uint32_t stwcx_cold[] = {
+            insn_d(15, 6, 0, 0x5566), insn_d(24, 6, 6, 0x7788),     /* r6 */
+            insn_d(15, 7, 0, (int16_t)0x99AAu), insn_d(24, 7, 7, 0xBBCCu),
+            insn_x(31, 10, 0, 5, 20, 0),                            /* lwarx r10, 0, r5 */
+            insn_x(31, 6, 0, 5, 150, 1),                            /* stwcx. r6, 0, r5 (cold wr TLB -> EQ=1!) */
+            insn_d(32, 11, 5, 0),                                   /* lwz r11, 0(r5) */
+            insn_x(31, 7, 0, 5, 150, 1),                            /* stwcx. without res -> EQ=0 */
+            insn_x(31, 12, 0, 5, 20, 0),                            /* lwarx r12, 0, r5 */
+            insn_x(31, 7, 0, 8, 150, 1),                            /* stwcx. r7, 0, r8 (addr mismatch -> EQ=0) */
+            insn_d(32, 13, 8, 0),                                   /* lwz r13, 0(r8) */
+    };
+    run_diff("phase7a_stwcx_cold_tlb", stwcx_cold, sizeof stwcx_cold / sizeof stwcx_cold[0],
+             setup_phase7a_cold_stwcx, 1);
+
+    /* 2. stvebx/stvehx/stvewx/lvebx/lvehx/lvewx across all byte offsets 0..15 on cold TLB pages */
+    for (uint32_t off = 0; off < 16; off++) {
+        const uint32_t ve_prog[] = {
+                insn_d(14, 4, 0, (int16_t)off),
+                insn_x(31, 12, 11, 4, 7, 0),                        /* lvebx v12, r11, r4 */
+                insn_x(31, 13, 11, 4, 39, 0),                       /* lvehx v13, r11, r4 */
+                insn_x(31, 14, 11, 4, 71, 0),                       /* lvewx v14, r11, r4 */
+                insn_x(31, 1, 10, 4, 135, 0),                       /* stvebx v1, r10, r4 */
+                insn_d(14, 5, 0, (int16_t)(16u + off)),
+                insn_x(31, 2, 10, 5, 167, 0),                       /* stvehx v2, r10, r5 */
+                insn_d(14, 6, 0, (int16_t)(32u + off)),
+                insn_x(31, 3, 10, 6, 199, 0),                       /* stvewx v3, r10, r6 */
+        };
+        char lbl[40];
+        snprintf(lbl, sizeof lbl, "phase7a_ve_cold_off%02u", off);
+        run_diff(lbl, ve_prog, sizeof ve_prog / sizeof ve_prog[0], setup_phase7a_vmx_cold, 1);
+    }
+
+    /* 3. All 6 saturating packs: non-sat (VSCR.SAT==0) then individual sat (VSCR.SAT==1) */
+    const uint32_t pack_nosat[] = {
+            insn_v(10, 1, 2, 0x10E, 0),                             /* vpkshus */
+            insn_v(11, 1, 2, 0x08E, 0),                             /* vpkuhus */
+            insn_v(12, 3, 4, 0x18E, 0),                             /* vpkshss */
+            insn_v(13, 7, 8, 0x1CE, 0),                             /* vpkswss */
+            insn_v(14, 5, 6, 0x14E, 0),                             /* vpkswus */
+            insn_v(15, 5, 6, 0x0CE, 0),                             /* vpkuwus */
+    };
+    run_diff("phase7a_pack_nosat", pack_nosat, sizeof pack_nosat / sizeof pack_nosat[0],
+             setup_phase7a_pack_nosat, 1);
+    assert(g_ref->vscr == 0 && g_dut->vscr == 0);
+
+    static const uint32_t pack_xos[6] = {0x10E, 0x08E, 0x18E, 0x1CE, 0x14E, 0x0CE};
+    for (int i = 0; i < 6; i++) {
+        const uint32_t p1[] = {insn_v(10, 1, 2, pack_xos[i], 0)};
+        char lbl[40];
+        snprintf(lbl, sizeof lbl, "phase7a_pack_sat_%03x", pack_xos[i]);
+        run_diff(lbl, p1, 1, setup_vmx_regs, 1);
+        assert((g_ref->vscr & 1u) == 1u && (g_dut->vscr & 1u) == 1u);
+    }
+
+    /* 4. vmhraddshs / vmhaddshs / vmladduhm including -32768*-32768 + {-1, 0, 1} */
+    const uint32_t vmh_nosat[] = {
+            insn_va(10, 4, 5, 6, 32),                               /* vmhaddshs (SAT stays 0!) */
+            insn_va(11, 4, 5, 6, 33),                               /* vmhraddshs (SAT stays 0!) */
+            insn_va(12, 4, 5, 6, 34),                               /* vmladduhm */
+    };
+    run_diff("phase7a_vmh_nosat", vmh_nosat, sizeof vmh_nosat / sizeof vmh_nosat[0], setup_phase7a_vmh, 1);
+    assert(g_ref->vscr == 0 && g_dut->vscr == 0);
+
+    const uint32_t vmh_sat_h[] = {insn_va(10, 1, 2, 3, 32), insn_va(11, 1, 2, 3, 34)};
+    run_diff("phase7a_vmhaddshs_sat", vmh_sat_h, 2, setup_phase7a_vmh, 1);
+    assert((g_ref->vscr & 1u) == 1u && (g_dut->vscr & 1u) == 1u);
+
+    const uint32_t vmh_sat_hr[] = {insn_va(10, 1, 2, 3, 33)};
+    run_diff("phase7a_vmhraddshs_sat", vmh_sat_hr, 1, setup_phase7a_vmh, 1);
+    assert((g_ref->vscr & 1u) == 1u && (g_dut->vscr & 1u) == 1u);
+
+    /* 5. Page-granular icbi: verify no full flush and untouched Page B stays kept while Page A killed */
+    {
+        pt_x64_jit_flush();
+        uint64_t f0 = 0, k0 = 0, d0 = 0, f1 = 0, k1 = 0, d1 = 0;
+        pt_x64_jit_get_icbi_stats(&f0, &k0, &d0);
+        run_diff("phase7a_page_icbi", NULL, 0, setup_phase7a_icbi_pages, 0);
+        pt_x64_jit_get_icbi_stats(&f1, &k1, &d1);
+        assert(g_dut->gpr[3] == 121u && g_dut->gpr[4] == 34u);
+        assert(f1 == f0);
+        assert(d1 > d0);
+        assert(k1 > k0);
+    }
+
+    /* 6. dssall under MSR_VEC=0 (must be no-op), mtspr 1014 (MSSCR0), mtdec, lswx/stswx, lazy MSR_FP/VEC */
+    const uint32_t dss_vec0[] = {
+            insn_x(31, 0, 0, 0, 822, 0),                            /* dssall */
+            insn_x(31, 0, 3, 4, 342, 0),                            /* dst */
+            insn_x(31, 0, 3, 4, 374, 0),                            /* dstst */
+            insn_x(31, 0, 0, 0, 758, 0),                            /* dss */
+            insn_d(14, 10, 0, 42),
+    };
+    run_diff("phase7a_dssall_vec0", dss_vec0, sizeof dss_vec0 / sizeof dss_vec0[0], setup_vmx_off, 1);
+
+    const uint32_t msscr0_prog[] = {
+            insn_d(15, 5, 0, 0x0012), insn_d(24, 5, 5, 0x3456),
+            insn_mtspr(1014, 5),
+            insn_mfspr(6, 1014),
+    };
+    run_diff("phase7a_msscr0", msscr0_prog, sizeof msscr0_prog / sizeof msscr0_prog[0], setup_new_sprs, 1);
+
+    const uint32_t mtdec_pos_prog[] = {
+            insn_d(14, 5, 0, 0x400),
+            insn_mtspr(22, 5),                                      /* mtdec 0x400 (no IRQ) */
+            insn_mfspr(6, 22),
+    };
+    run_diff("phase7a_mtdec_pos", mtdec_pos_prog, sizeof mtdec_pos_prog / sizeof mtdec_pos_prog[0],
+             setup_phase7a_mtdec, 1);
+
+    const uint32_t mtdec_irq_prog[] = {
+            insn_d(14, 5, 0, -1),
+            insn_mtspr(22, 5),                                      /* mtdec -1 (0 -> neg -> 0x900 IRQ!) */
+            insn_d(14, 6, 0, 99),
+    };
+    run_diff("phase7a_mtdec_neg_irq", mtdec_irq_prog, sizeof mtdec_irq_prog / sizeof mtdec_irq_prog[0],
+             setup_phase7a_mtdec, 1);
+
+    const uint32_t lswx_counts[] = {0u, 1u, 3u, 7u, 13u, 37u};
+    for (int i = 0; i < 6; i++) {
+        const uint32_t lswx_prog[] = {
+                insn_d(14, 5, 0, (int16_t)lswx_counts[i]),
+                insn_mtspr(1, 5),                                   /* mtxer bc */
+                insn_x(31, 29, 3, 4, 533, 0),                       /* lswx r29.. (wraps r31->r0.. when 37) */
+                insn_x(31, 29, 18, 4, 661, 0),                      /* stswx r29.. */
+        };
+        char lbl[40];
+        snprintf(lbl, sizeof lbl, "phase7a_lswx_stswx_%u", lswx_counts[i]);
+        run_diff(lbl, lswx_prog, sizeof lswx_prog / sizeof lswx_prog[0], setup_phase7a_lswx, 1);
+    }
+
+    const uint32_t lswx_dsi_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),
+            insn_d(14, 5, 0, 16),
+            insn_mtspr(1, 5),                                       /* mtxer 16 */
+            insn_d(14, 22, 0, 0),
+            insn_x(31, 24, 20, 22, 533, 0),                         /* lswx across page -> DSI! */
+    };
+    run_diff("phase7a_lswx_pagecross_dsi", lswx_dsi_prog, sizeof lswx_dsi_prog / sizeof lswx_dsi_prog[0],
+             setup_lswi_dsi, 1);
+
+    /* Lazy MSR_FP=0->1 and MSR_VEC=0->1 in the same physical block */
+    const uint32_t lazy_fp_vec[] = {
+            insn_d(14, 10, 0, 0),
+            insn_x(31, 10, 0, 0, 146, 0),                           /* mtmsr 0 (FP=0, VEC=0) */
+            insn_d(24, 10, 0, MSR_FP | MSR_VEC),
+            insn_x(31, 10, 0, 0, 146, 0),                           /* mtmsr FP|VEC */
+            insn_a(63, 3, 1, 2, 0, 21, 0),                          /* fadd f3, f1, f2 */
+            insn_v(10, 1, 2, 0x404, 0),                             /* vand v10, v1, v2 */
+    };
+    run_diff("phase7a_lazy_fp_vec_same_block", lazy_fp_vec, sizeof lazy_fp_vec / sizeof lazy_fp_vec[0],
+             setup_phase7a_lazy_fp_vec, 1);
+}
+
 static void test_vmx_random_stress(void) {
     uint32_t prog[32];
     static const uint32_t bin_xos[] = {
@@ -1710,6 +2002,8 @@ static void test_vmx_random_stress(void) {
             0x200, 0x300, 0x600, 0x700, 0x240, 0x340, 0x640, 0x740, 0x002, 0x042, 0x082,
             0x102, 0x142, 0x182, 0x202, 0x242, 0x282, 0x302, 0x342, 0x382, 0x402, 0x442,
             0x502, 0x542, 0x00C, 0x04C, 0x08C, 0x10C, 0x14C, 0x18C, 0x00E, 0x04E, 0x40C,
+            /* 0x10e vpkshus, 0x08e vpkuhus, 0x18e vpkshss, 0x1ce vpkswss, 0x14e vpkswus, 0x0ce vpkuwus */
+            0x10E, 0x08E, 0x18E, 0x1CE, 0x14E, 0x0CE,
             0x44C, 0x144, 0x184, 0x244, 0x284, 0x344, 0x384, 0x044, 0x084, 0x006, 0x046,
             0x086, 0x206, 0x246, 0x286, 0x306, 0x346, 0x386
     };
@@ -1723,7 +2017,8 @@ static void test_vmx_random_stress(void) {
                 int rc = ((xo & 63u) == 6u) ? (int)(xr32() & 1u) : 0;
                 prog[n++] = insn_v(vd, va, vb, xo, rc);
             } else if (pick == 3) {
-                uint32_t low = (xr32() % 3u) + 42u;
+                static const uint32_t va_ops[6] = {32u, 33u, 34u, 42u, 43u, 44u};
+                uint32_t low = va_ops[xr32() % 6u];
                 prog[n++] = insn_va(vd, va, vb, low == 44 ? (vc & 15u) : vc, low);
             } else if (pick == 4) {
                 uint32_t k = xr32() % 6u;
@@ -2001,6 +2296,7 @@ int main(int argc, char **argv) {
     test_new_jit_opcodes();
     test_phase6_fastpaths();
     test_vmx_suites();
+    test_phase7a_suites();
     test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");

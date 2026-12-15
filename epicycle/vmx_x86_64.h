@@ -178,13 +178,16 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
         return 1; /* Signal caller: not a VMX mem opcode */
     }
 
-    if (ctx->cpu_flags_vec_off)
+    if (!ctx->has_vec)
         return -1;
 
     if (xo == 342 || xo == 374 || xo == 822 || xo == 758) {
         ctx->insns++;
-        return 0; /* dst/dstt/dstst/dststt/dss hints */
+        return 0; /* dst/dstt/dstst/dststt/dss/dssall hints */
     }
+
+    if (emit_require_vec(ctx) < 0)
+        return -1;
 
     if (xo == 6 || xo == 38) { /* lvsl / lvsr */
         emit_ea_idx(ctx, a, breg);
@@ -280,9 +283,14 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
         x64_and_ri32(b, X64_RDI, ~(bytes - 1));
     X64Stub *st = NULL;
     if (!hvf_mode) {
-        st = add_stub(ctx, STUB_INTERP_EXIT);
+        st = add_stub(ctx, is_store ? STUB_SLOW_ST : STUB_SLOW_LD);
         if (!st)
             return -1;
+        st->bytes = bytes;
+        st->byte_rev = 1;
+        st->upd_reg = -1;
+        if (!is_store)
+            st->keep_rdi = 1;
     }
 
     if (is_store) {
@@ -328,6 +336,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
                 x64_mov_sib_mr16(b, X64_R11, X64_RDI, 0, 0, X64_RCX);
             else
                 x64_mov_sib_mr32(b, X64_R11, X64_RDI, 0, 0, X64_RCX);
+            st->resume = b->p;
         }
     } else {
         if (hvf_mode) {
@@ -357,6 +366,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
                 x64_movzx_r32_sib16(b, X64_RAX, X64_R11, X64_RDI, 0, 0);
             else
                 x64_mov_sib_rm32(b, X64_RAX, X64_R11, X64_RDI, 0, 0);
+            st->resume = b->p;
         }
         x64_and_ri32(b, X64_RDI, 15);
         if (bytes == 1)
@@ -371,9 +381,7 @@ static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
 }
 
 /* Opcode 4 AltiVec ALU / Float / Permute instructions. Returns 0 = ok, -1 = fallback/stop block. */
-static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
-    if (ctx->cpu_flags_vec_off)
-        return -1;
+static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
 
     X64Buf *b = &ctx->b;
     unsigned d = (in >> 21) & 31, a = (in >> 16) & 31, breg = (in >> 11) & 31;
@@ -583,6 +591,143 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
         ctx->insns++;
         return 0;
     }
+    if ((xo == 0x10e || xo == 0x08e || xo == 0x18e || xo == 0x1ce || xo == 0x14e || xo == 0x0ce) &&
+        b->has_ssse3 && ((xo == 0x10e || xo == 0x18e || xo == 0x1ce) || b->has_sse41)) {
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        int is_w = (xo == 0x1ce || xo == 0x14e || xo == 0x0ce);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        x64_movdqa_xx(b, X64_XMM1, xb);
+        vmx_swap_lanes(b, X64_XMM0, is_w ? 4 : 2);
+        vmx_swap_lanes(b, X64_XMM1, is_w ? 4 : 2);
+
+        /* SAT check + optional unsigned clamp before signed SSE pack */
+        x64_pxor_xx(b, X64_XMM4, X64_XMM4);
+        if (xo == 0x10e || xo == 0x08e) {
+            x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+            x64_por_xx(b, X64_XMM2, X64_XMM1);
+            x64_psrlw_imm(b, X64_XMM2, 8);
+            x64_pcmpeqw_xx(b, X64_XMM2, X64_XMM4);
+            if (xo == 0x08e) {
+                x64_pcmpeqw_xx(b, X64_XMM3, X64_XMM3);
+                x64_psrlw_imm(b, X64_XMM3, 8); /* 8x 0x00FF */
+                x64_pminuw_xx(b, X64_XMM0, X64_XMM3);
+                x64_pminuw_xx(b, X64_XMM1, X64_XMM3);
+            }
+            x64_packuswb_xx(b, X64_XMM0, X64_XMM1);
+        } else if (xo == 0x18e) {
+            x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+            x64_psllw_imm(b, X64_XMM2, 8);
+            x64_psraw_imm(b, X64_XMM2, 8);
+            x64_pcmpeqw_xx(b, X64_XMM2, X64_XMM0);
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM1);
+            x64_psllw_imm(b, X64_XMM3, 8);
+            x64_psraw_imm(b, X64_XMM3, 8);
+            x64_pcmpeqw_xx(b, X64_XMM3, X64_XMM1);
+            x64_pand_xx(b, X64_XMM2, X64_XMM3);
+            x64_packsswb_xx(b, X64_XMM0, X64_XMM1);
+        } else if (xo == 0x1ce) {
+            x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+            x64_pslld_imm(b, X64_XMM2, 16);
+            x64_psrad_imm(b, X64_XMM2, 16);
+            x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM0);
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM1);
+            x64_pslld_imm(b, X64_XMM3, 16);
+            x64_psrad_imm(b, X64_XMM3, 16);
+            x64_pcmpeqd_xx(b, X64_XMM3, X64_XMM1);
+            x64_pand_xx(b, X64_XMM2, X64_XMM3);
+            x64_packssdw_xx(b, X64_XMM0, X64_XMM1);
+            vmx_swap_lanes(b, X64_XMM0, 2);
+        } else { /* 0x14e vpkswus, 0x0ce vpkuwus */
+            x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+            x64_por_xx(b, X64_XMM2, X64_XMM1);
+            x64_psrld_imm(b, X64_XMM2, 16);
+            x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM4);
+            if (xo == 0x0ce) {
+                x64_pcmpeqd_xx(b, X64_XMM3, X64_XMM3);
+                x64_psrld_imm(b, X64_XMM3, 16); /* 4x 0x0000FFFF */
+                x64_pminud_xx(b, X64_XMM0, X64_XMM3);
+                x64_pminud_xx(b, X64_XMM1, X64_XMM3);
+            }
+            x64_packusdw_xx(b, X64_XMM0, X64_XMM1);
+            vmx_swap_lanes(b, X64_XMM0, 2);
+        }
+        x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
+        x64_cmp_ri32(b, X64_RAX, 0xFFFF);
+        size_t j_nosat = x64_jcc_rel32(b, X64_CC_E);
+        x64_or_mi32(b, X64_RBP, CPU_OFF(vscr), 1);
+        x64_patch_rel32(b, j_nosat, b->p);
+
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, xd, X64_XMM0);
+        ctx->insns++;
+        return 0;
+    }
+    if ((low == 32u || low == 33u || low == 34u) && b->has_ssse3) { /* vmhaddshs / vmhraddshs / vmladduhm */
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        int xc = vr_read(ctx, (int)creg);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        x64_movdqa_xx(b, X64_XMM1, xb);
+        x64_movdqa_xx(b, X64_XMM2, xc);
+        vmx_swap_lanes(b, X64_XMM0, 2);
+        vmx_swap_lanes(b, X64_XMM1, 2);
+        vmx_swap_lanes(b, X64_XMM2, 2);
+        if (low == 34u) {
+            x64_pmullw_xx(b, X64_XMM0, X64_XMM1);
+            x64_paddw_xx(b, X64_XMM0, X64_XMM2);
+            vmx_swap_lanes(b, X64_XMM0, 2);
+            int xd = vr_write(ctx, (int)d);
+            x64_movdqa_xx(b, xd, X64_XMM0);
+            ctx->insns++;
+            return 0;
+        }
+        x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
+        x64_pmullw_xx(b, X64_XMM3, X64_XMM1);
+        x64_pmulhw_xx(b, X64_XMM0, X64_XMM1);
+        x64_movdqa_xx(b, X64_XMM1, X64_XMM3);
+        x64_punpckhwd_xx(b, X64_XMM1, X64_XMM0); /* lanes 4..7 int32 products */
+        x64_punpcklwd_xx(b, X64_XMM3, X64_XMM0);
+        x64_movdqa_xx(b, X64_XMM0, X64_XMM3);    /* lanes 0..3 int32 products */
+        if (low == 33u) {
+            x64_mov_ri32(b, X64_RAX, 0x4000);
+            x64_movd_xr(b, X64_XMM5, X64_RAX);
+            x64_pshufd_xx(b, X64_XMM5, X64_XMM5, 0);
+            x64_paddd_xx(b, X64_XMM0, X64_XMM5);
+            x64_paddd_xx(b, X64_XMM1, X64_XMM5);
+        }
+        x64_psrad_imm(b, X64_XMM0, 15);
+        x64_psrad_imm(b, X64_XMM1, 15);
+        x64_movdqa_xx(b, X64_XMM3, X64_XMM2);
+        x64_punpcklwd_xx(b, X64_XMM3, X64_XMM3);
+        x64_psrad_imm(b, X64_XMM3, 16);
+        x64_movdqa_xx(b, X64_XMM4, X64_XMM2);
+        x64_punpckhwd_xx(b, X64_XMM4, X64_XMM4);
+        x64_psrad_imm(b, X64_XMM4, 16);
+        x64_paddd_xx(b, X64_XMM0, X64_XMM3);
+        x64_paddd_xx(b, X64_XMM1, X64_XMM4);
+        x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+        x64_packssdw_xx(b, X64_XMM2, X64_XMM1);
+        x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
+        x64_pslld_imm(b, X64_XMM3, 16);
+        x64_psrad_imm(b, X64_XMM3, 16);
+        x64_pcmpeqd_xx(b, X64_XMM3, X64_XMM0);
+        x64_movdqa_xx(b, X64_XMM4, X64_XMM1);
+        x64_pslld_imm(b, X64_XMM4, 16);
+        x64_psrad_imm(b, X64_XMM4, 16);
+        x64_pcmpeqd_xx(b, X64_XMM4, X64_XMM1);
+        x64_pand_xx(b, X64_XMM3, X64_XMM4);
+        x64_pmovmskb_rx(b, X64_RAX, X64_XMM3);
+        x64_cmp_ri32(b, X64_RAX, 0xFFFF);
+        size_t j_nosat = x64_jcc_rel32(b, X64_CC_E);
+        x64_or_mi32(b, X64_RBP, CPU_OFF(vscr), 1);
+        x64_patch_rel32(b, j_nosat, b->p);
+        vmx_swap_lanes(b, X64_XMM2, 2);
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, xd, X64_XMM2);
+        ctx->insns++;
+        return 0;
+    }
     if ((xo == 0x20e || xo == 0x24e || xo == 0x28e || xo == 0x2ce) && b->has_ssse3 && b->has_sse41) {
         int xb = vr_read(ctx, (int)breg);
         int half = !!(xo & 0x40u), lo = !!(xo & 0x80u);
@@ -762,12 +907,12 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
     /* 16-bit and 32-bit Shifts & Rotates: uniform shift count fast path, helper fallback if heterogeneous */
     if ((xo & 63u) == 4u && (lane == 1 || lane == 2) &&
         (family == 4u || family == 0x104u || family == 0x204u || family == 0x304u) && b->has_ssse3) {
+        if (ctx->nstubs >= X64_MAX_STUBS)
+            return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
         int xd = vr_write(ctx, (int)d);
         X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        if (!st)
-            return -1;
         st->insn = in;
         x64_movdqa_xx(b, X64_XMM1, xb);
         vmx_swap_lanes(b, X64_XMM1, (int)n);
@@ -830,12 +975,12 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
     /* Vector Float Comparisons: vcmpeqfp/vcmpgefp/vcmpgtfp/vcmpbfp[.] */
     unsigned fop = xo & 0x3FFu;
     if ((fop == 0x0C6u || fop == 0x1C6u || fop == 0x2C6u || fop == 0x3C6u) && b->has_ssse3) {
+        if (ctx->nstubs >= X64_MAX_STUBS)
+            return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
         int xd = vr_write(ctx, (int)d);
         X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        if (!st)
-            return -1;
         st->insn = in;
         x64_movdqa_xx(b, X64_XMM0, xa);
         x64_movdqa_xx(b, X64_XMM1, xb);
@@ -903,12 +1048,12 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
 
     /* Vector Float Binary: vaddfp(0x00a), vsubfp(0x04a), vmaxfp(0x40a), vminfp(0x44a) */
     if ((xo == 0x00a || xo == 0x04a || xo == 0x40a || xo == 0x44a) && b->has_ssse3) {
+        if (ctx->nstubs >= X64_MAX_STUBS)
+            return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
         int xd = vr_write(ctx, (int)d);
         X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        if (!st)
-            return -1;
         st->insn = in;
         x64_movdqa_xx(b, X64_XMM0, xa);
         x64_movdqa_xx(b, X64_XMM1, xb);
@@ -961,13 +1106,13 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
 
     /* Vector FMA: vmaddfp (low=46), vnmsubfp (low=47), exact via double + halfway tie guard */
     if ((low == 46 || low == 47) && b->has_ssse3 && b->has_sse41) {
+        if (ctx->nstubs >= X64_MAX_STUBS)
+            return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
         int xc = vr_read(ctx, (int)creg);
         int xd = vr_write(ctx, (int)d);
         X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        if (!st)
-            return -1;
         st->insn = in;
         x64_movdqa_xx(b, X64_XMM0, xa);
         x64_movdqa_xx(b, X64_XMM1, xb);
@@ -1065,6 +1210,21 @@ static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
     st->resume = b->p;
     ctx->insns++;
     return 0;
+}
+
+static int vmx_translate_op4(X64Ctx *ctx, uint32_t in) {
+    uint8_t *saved_p = ctx->b.p;
+    int saved_nstubs = ctx->nstubs;
+    int saved_vc = ctx->vec_checked;
+    if (emit_require_vec(ctx) < 0)
+        return -1;
+    int rc = vmx_translate_op4_body(ctx, in);
+    if (rc < 0) {
+        ctx->b.p = saved_p;
+        ctx->nstubs = saved_nstubs;
+        ctx->vec_checked = saved_vc;
+    }
+    return rc;
 }
 
 #endif /* PT_VMX_X86_64_H */
