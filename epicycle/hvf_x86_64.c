@@ -5,6 +5,7 @@
 #include "smp.h"
 #include <Hypervisor/hv.h>
 #include <Hypervisor/hv_vmx.h>
+#include <cpuid.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <sched.h>
@@ -19,11 +20,11 @@
 enum {
     PT_HV_MAX_REGIONS = 32,
     PT_HV_PAGE_SIZE = 4096,
-    X64_HV_POOL_PAGES_PER_CPU = 4096
+    X64_HV_POOL_PAGES_PER_CPU = 7680
 };
 
 #define X64_HV_ENG_GPA    0x0000000400000000ULL /* 16 GiB: cleanly above low 4 GiB PPC EA window */
-#define X64_HV_ENG_SIZE   0x08000000u           /* 128 MiB */
+#define X64_HV_ENG_SIZE   0x10000000u           /* 256 MiB */
 #define ENG_GDT_OFF       0x00000000u
 #define ENG_TSS_OFF       0x00000100u
 #define ENG_PD_OFF        0x00001000u
@@ -36,14 +37,15 @@ enum {
 #define ENG_L2_OFF        0x00100000u           /* 1 MiB private 2-way L2 jump cache per CPU */
 #define ENG_L2_STRIDE     0x00100000u
 #define ENG_L2_SIZE       ((size_t)X64_L2_SETS * X64_L2_WAYS * sizeof(X64L2Entry))
-#define ENG_CODE_OFF      0x00400000u           /* 92 MiB shared JIT cache */
-#define ENG_CODE_SIZE     0x05C00000u
-#define ENG_POOL_OFF      0x06000000u           /* 32 MiB shadow PT pools */
+#define ENG_CODE_OFF      0x00400000u           /* 192 MiB shared JIT cache */
+#define ENG_CODE_SIZE     0x0C000000u
+#define ENG_POOL_OFF      0x0C400000u           /* 60 MiB shadow PT pools (30 MiB per CPU) */
 
 _Static_assert(sizeof(CPU) <= ENG_CPU_STRIDE, "CPU exceeds HVF slot");
-_Static_assert(X64_HV_DR1_SLOTS <= 32, "vs_ok is a 32-bit mask");
+_Static_assert(X64_HV_DR1_SLOTS <= 64, "vs_ok is a 64-bit mask");
 _Static_assert(ENG_L2_SIZE <= ENG_L2_STRIDE, "L2 exceeds per-CPU stride");
 _Static_assert(ENG_L2_OFF + PT_SMP_MAX * ENG_L2_STRIDE <= ENG_CODE_OFF, "L2 overlaps JIT cache");
+_Static_assert(ENG_CODE_OFF + ENG_CODE_SIZE == ENG_POOL_OFF, "code/pool layout mismatch");
 _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER_CPU * 4096u <= X64_HV_ENG_SIZE,
                "HVF engine layout overflow");
 
@@ -63,6 +65,8 @@ _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER
 #define CR4_OSFXSR     (1ULL << 9)
 #define CR4_OSXMMEXCPT (1ULL << 10)
 #define CR4_VMXE       (1ULL << 13)
+#define CR4_PCIDE      (1ULL << 17)
+#define CR3_NOFLUSH    (1ULL << 63)
 
 _Static_assert(offsetof(X64SharedArea, vmx) == 32, "X64SharedArea vmx offset mismatch");
 _Static_assert(sizeof(X64SharedArea) <= ENG_SHARED_STRIDE, "X64SharedArea exceeds shared slot");
@@ -82,6 +86,9 @@ typedef struct {
     uint64_t pdpt_gpa;
     uint64_t *pml4;
     uint64_t *pdpt;
+    uint64_t pcid;
+    uint8_t pdpt_mask;
+    uint64_t pd_present_mask[4][8];
     uint32_t sr[16];
     uint32_t bgen;
     uint32_t xgen;
@@ -100,6 +107,8 @@ typedef struct {
     uint8_t *pool_base;
     uint64_t pool_gpa;
     uint32_t pool_next;
+    uint32_t pool_free[X64_HV_POOL_PAGES_PER_CPU];
+    uint32_t pool_free_n;
     X64Cr3Slot real_root;
     X64Cr3Slot dr1_slots[X64_HV_DR1_SLOTS];
     uint64_t slot_tick;
@@ -127,6 +136,7 @@ typedef struct {
 
 static int hvf_disabled;
 static int hvf_active;
+static int hvf_pcid_enabled;
 static uint8_t *eng_host;
 static _Atomic uint64_t global_pt_gen = 1;
 static _Atomic uint64_t global_tlbie_gen = 0;
@@ -281,26 +291,87 @@ static inline void *eng_gpa_to_host(uint64_t gpa) {
     return eng_host + (gpa - X64_HV_ENG_GPA);
 }
 
+static inline uint64_t slot_vmcs_cr3(const X64Cr3Slot *s) {
+    return s->pml4_gpa | (hvf_pcid_enabled ? s->pcid : 0ULL);
+}
+
+static inline uint64_t slot_guest_cr3(const X64Cr3Slot *s) {
+    return slot_vmcs_cr3(s) | (hvf_pcid_enabled ? CR3_NOFLUSH : 0ULL);
+}
+
 static uint64_t *pool_alloc_page(X64VcpuState *vs, uint64_t *out_gpa) {
-    if (vs->pool_next >= X64_HV_POOL_PAGES_PER_CPU)
+    uint32_t p;
+    if (vs->pool_free_n > 0)
+        p = vs->pool_free[--vs->pool_free_n];
+    else if (vs->pool_next < X64_HV_POOL_PAGES_PER_CPU)
+        p = vs->pool_next++;
+    else
         return NULL;
-    uint32_t p = vs->pool_next++;
     uint8_t *h = vs->pool_base + (size_t)p * 4096u;
     memset(h, 0, 4096);
     *out_gpa = vs->pool_gpa + (uint64_t)p * 4096u;
     return (uint64_t *)(void *)h;
 }
 
+static inline void pool_free_gpa(X64VcpuState *vs, uint64_t gpa) {
+    if (gpa < vs->pool_gpa)
+        return;
+    uint32_t p = (uint32_t)((gpa - vs->pool_gpa) >> 12);
+    if (p < X64_HV_POOL_PAGES_PER_CPU && vs->pool_free_n < X64_HV_POOL_PAGES_PER_CPU)
+        vs->pool_free[vs->pool_free_n++] = p;
+}
+
+static void reclaim_slot_pages(X64VcpuState *vs, X64Cr3Slot *slot) {
+    uint32_t gm = slot->pdpt_mask;
+    while (gm) {
+        uint32_t g = (uint32_t)__builtin_ctz(gm);
+        gm &= gm - 1u;
+        uint64_t pdpte = slot->pdpt[g];
+        uint64_t *pd = (pdpte & PTE_P) ? (uint64_t *)eng_gpa_to_host(pdpte & ~0xFFFULL) : NULL;
+        for (uint32_t w = 0; w < 8; w++) {
+            uint64_t pm = slot->pd_present_mask[g][w];
+            if (!pm)
+                continue;
+            if (pd) {
+                while (pm) {
+                    uint32_t b = (uint32_t)__builtin_ctzll(pm);
+                    pm &= pm - 1ULL;
+                    uint64_t pde = pd[(w << 6) | b];
+                    if (pde & PTE_P)
+                        pool_free_gpa(vs, pde & ~0xFFFULL);
+                }
+            }
+            slot->pd_present_mask[g][w] = 0ULL;
+        }
+        if (pdpte & PTE_P)
+            pool_free_gpa(vs, pdpte & ~0xFFFULL);
+        slot->pdpt[g] = 0ULL;
+    }
+    slot->pdpt_mask = 0;
+}
+
+static void invalidate_all_dr1_slots(X64VcpuState *vs) {
+    for (int i = 0; i < X64_HV_DR1_SLOTS; i++) {
+        reclaim_slot_pages(vs, &vs->dr1_slots[i]);
+        vs->dr1_slots[i].pt_gen = 0;
+    }
+    if (eng_host)
+        shared_for_idx(vs->idx)->vs_ok = 0ULL;
+}
+
 static void rebuild_vcpu_roots(X64VcpuState *vs) {
     st_pool_resets++;
     vs->pool_next = 0;
+    vs->pool_free_n = 0;
     vs->pt_gen = atomic_load(&global_pt_gen);
     uint64_t eng_pd_gpa = X64_HV_ENG_GPA + ENG_PD_OFF;
 
+    memset(&vs->real_root, 0, sizeof vs->real_root);
     vs->real_root.pml4 = pool_alloc_page(vs, &vs->real_root.pml4_gpa);
     vs->real_root.pdpt = pool_alloc_page(vs, &vs->real_root.pdpt_gpa);
     vs->real_root.pml4[0] = vs->real_root.pdpt_gpa | PTE_P | PTE_W;
     vs->real_root.pdpt[16] = eng_pd_gpa | PTE_P | PTE_W;
+    vs->real_root.pcid = 0ULL;
     vs->real_root.pt_gen = vs->pt_gen;
 
     for (int i = 0; i < X64_HV_DR1_SLOTS; i++) {
@@ -309,12 +380,13 @@ static void rebuild_vcpu_roots(X64VcpuState *vs) {
         vs->dr1_slots[i].pdpt = pool_alloc_page(vs, &vs->dr1_slots[i].pdpt_gpa);
         vs->dr1_slots[i].pml4[0] = vs->dr1_slots[i].pdpt_gpa | PTE_P | PTE_W;
         vs->dr1_slots[i].pdpt[16] = eng_pd_gpa | PTE_P | PTE_W;
+        vs->dr1_slots[i].pcid = (uint64_t)(i + 1);
     }
     vs->current_cr3 = 0;
     if (eng_host) {
         X64SharedArea *sh = shared_for_idx(vs->idx);
-        sh->vs_ok = 0;
-        sh->real_cr3 = vs->real_root.pml4_gpa;
+        sh->vs_ok = 0ULL;
+        sh->real_cr3 = slot_guest_cr3(&vs->real_root);
         sh->cur_cr3 = 0;
     }
 }
@@ -336,12 +408,12 @@ static void init_gdt_and_pd(void) {
     for (uint64_t i = 0; i < X64_HV_ENG_SIZE / (2u << 20); i++)
         pd[i] = (X64_HV_ENG_GPA + (i << 21)) | PTE_P | PTE_W | PTE_PS;
 
-    memset(eng_host + ENG_L2_OFF, 0, ENG_L2_SIZE);
+    memset(eng_host + ENG_L2_OFF, 0, (size_t)PT_SMP_MAX * ENG_L2_STRIDE);
     for (int i = 0; i < PT_SMP_MAX; i++) {
         X64SharedArea *sh = shared_for_idx(i);
         memset(sh, 0, sizeof *sh);
         pt_x64_init_vmx_consts(&sh->vmx);
-        sh->l2_base = X64_HV_ENG_GPA + ENG_L2_OFF;
+        sh->l2_base = X64_HV_ENG_GPA + ENG_L2_OFF + (uint64_t)i * ENG_L2_STRIDE;
     }
     sync_tsc_cal();
 }
@@ -358,7 +430,6 @@ static void attach_vcpu(int idx) {
     vs->idx = idx;
     vs->pool_base = eng_host + ENG_POOL_OFF + (size_t)idx * (size_t)X64_HV_POOL_PAGES_PER_CPU * 4096u;
     vs->pool_gpa = X64_HV_ENG_GPA + ENG_POOL_OFF + (uint64_t)idx * (uint64_t)X64_HV_POOL_PAGES_PER_CPU * 4096u;
-    rebuild_vcpu_roots(vs);
     vs->last_tlbie_gen = (uint32_t)atomic_load(&global_tlbie_gen);
 
     hv_return_t r = hv_vcpu_create(&vs->vcpu, HV_VCPU_DEFAULT);
@@ -366,6 +437,22 @@ static void attach_vcpu(int idx) {
         fprintf(stderr, "hvf_x86_64: hv_vcpu_create(%d) failed: 0x%x\n", idx, r);
         exit(1);
     }
+
+    if (idx == 0) {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        int cpu_pcid = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && ((ecx >> 17) & 1u);
+        if (cpu_pcid && !env_on("PT_NO_PCID")) {
+            uint64_t f1 = ~0ULL, a0 = 0, a1 = ~0ULL;
+            int ok = 1;
+            if (hv_vmx_read_capability(HV_VMX_CAP_CR4_FIXED1, &f1) == HV_SUCCESS && !(f1 & CR4_PCIDE))
+                ok = 0;
+            if (hv_vmx_vcpu_get_cap_write_vmcs(vs->vcpu, VMCS_GUEST_CR4, &a0, &a1) == HV_SUCCESS &&
+                !(a1 & CR4_PCIDE))
+                ok = 0;
+            hvf_pcid_enabled = ok;
+        }
+    }
+    rebuild_vcpu_roots(vs);
 
     static const uint32_t native_msrs[] = {
             HV_MSR_IA32_STAR, HV_MSR_IA32_LSTAR, HV_MSR_IA32_CSTAR, HV_MSR_IA32_FMASK, HV_MSR_IA32_FS_BASE,
@@ -396,7 +483,7 @@ static void attach_vcpu(int idx) {
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_PF_ERROR_MATCH, 0);
 
     uint64_t cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_PG;
-    uint64_t cr4 = CR4_PAE | CR4_MCE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_VMXE;
+    uint64_t cr4 = CR4_PAE | CR4_MCE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_VMXE | (hvf_pcid_enabled ? CR4_PCIDE : 0ULL);
     uint64_t f0 = 0, f1 = ~0ULL, a0 = 0, a1 = ~0ULL;
     if (hv_vmx_read_capability(HV_VMX_CAP_CR0_FIXED0, &f0) == HV_SUCCESS &&
         hv_vmx_read_capability(HV_VMX_CAP_CR0_FIXED1, &f1) == HV_SUCCESS)
@@ -409,12 +496,13 @@ static void attach_vcpu(int idx) {
     if (hv_vmx_vcpu_get_cap_write_vmcs(vs->vcpu, VMCS_GUEST_CR4, &a0, &a1) == HV_SUCCESS)
         cr4 = (cr4 | a0) & a1;
 
+    uint64_t init_cr3 = slot_vmcs_cr3(&vs->real_root);
     hv_vcpu_write_register(vs->vcpu, HV_X86_CR0, cr0);
     hv_vcpu_write_register(vs->vcpu, HV_X86_CR4, cr4);
-    hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, vs->real_root.pml4_gpa);
+    hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, init_cr3);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR0, cr0);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR4, cr4);
-    hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, vs->real_root.pml4_gpa);
+    hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, init_cr3);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_CR0_MASK, 0);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_CR4_MASK, 0);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_IA32_EFER, 0x500ULL); /* LME | LMA */
@@ -469,8 +557,8 @@ static void attach_vcpu(int idx) {
         hv_vcpu_write_fpstate(vs->vcpu, fpbuf, sizeof fpbuf);
     }
 
-    vs->current_cr3 = vs->real_root.pml4_gpa;
-    shared_for_idx(vs->idx)->cur_cr3 = vs->real_root.pml4_gpa;
+    vs->current_cr3 = slot_guest_cr3(&vs->real_root);
+    shared_for_idx(vs->idx)->cur_cr3 = vs->current_cr3;
     sync_tsc_cal();
     atomic_store_explicit(&vs->attached, 1, memory_order_release);
     cur_vcpu = vs;
@@ -574,27 +662,93 @@ static int unmap_va_page(X64Cr3Slot *slot, uint32_t va_page) {
     return 0;
 }
 
-static void unmap_tlb_set(X64Cr3Slot *slot, uint32_t set) {
-    if (!slot->pdpt)
-        return;
-    for (uint32_t g = 0; g < 4; g++) {
+static int unmap_tlb_set(X64Cr3Slot *slot, uint32_t set) {
+    if (!slot->pdpt || !slot->pdpt_mask)
+        return 0;
+    int cleared = 0;
+    uint32_t gm = slot->pdpt_mask;
+    while (gm) {
+        uint32_t g = (uint32_t)__builtin_ctz(gm);
+        gm &= gm - 1u;
         uint64_t pdpte = slot->pdpt[g];
         if (!(pdpte & PTE_P))
             continue;
         uint64_t *pd = (uint64_t *)eng_gpa_to_host(pdpte & ~0xFFFULL);
         if (!pd)
             continue;
-        for (uint32_t pdi = 0; pdi < 512; pdi++) {
-            uint64_t pde = pd[pdi];
-            if (!(pde & PTE_P))
-                continue;
-            uint64_t *pt = (uint64_t *)eng_gpa_to_host(pde & ~0xFFFULL);
-            if (!pt)
-                continue;
-            for (uint32_t k = 0; k < 8; k++)
-                pt[set + (k << 6)] = 0;
+        for (uint32_t w = 0; w < 8; w++) {
+            uint64_t pm = slot->pd_present_mask[g][w];
+            while (pm) {
+                uint32_t b = (uint32_t)__builtin_ctzll(pm);
+                pm &= pm - 1ULL;
+                uint64_t pde = pd[(w << 6) | b];
+                if (!(pde & PTE_P))
+                    continue;
+                uint64_t *pt = (uint64_t *)eng_gpa_to_host(pde & ~0xFFFULL);
+                if (!pt)
+                    continue;
+                for (uint32_t k = 0; k < 8; k++) {
+                    if (pt[set + (k << 6)]) {
+                        pt[set + (k << 6)] = 0;
+                        cleared = 1;
+                    }
+                }
+            }
         }
     }
+    return cleared;
+}
+
+static int unmap_va_range(X64Cr3Slot *slot, uint32_t base_page, uint32_t npages) {
+    if (!slot->pdpt || !slot->pdpt_mask || !npages)
+        return 0;
+    int cleared = 0;
+    uint64_t end_page = (uint64_t)base_page + npages;
+    uint32_t gm = slot->pdpt_mask;
+    while (gm) {
+        uint32_t g = (uint32_t)__builtin_ctz(gm);
+        gm &= gm - 1u;
+        uint64_t g_start = (uint64_t)g << 18;
+        uint64_t g_end = g_start + (1ULL << 18);
+        if (g_end <= base_page || g_start >= end_page)
+            continue;
+        uint64_t pdpte = slot->pdpt[g];
+        if (!(pdpte & PTE_P))
+            continue;
+        uint64_t *pd = (uint64_t *)eng_gpa_to_host(pdpte & ~0xFFFULL);
+        if (!pd)
+            continue;
+        for (uint32_t w = 0; w < 8; w++) {
+            uint64_t w_start = g_start + ((uint64_t)w << 15);
+            uint64_t w_end = w_start + (1ULL << 15);
+            if (w_end <= base_page || w_start >= end_page)
+                continue;
+            uint64_t pm = slot->pd_present_mask[g][w];
+            while (pm) {
+                uint32_t b = (uint32_t)__builtin_ctzll(pm);
+                pm &= pm - 1ULL;
+                uint32_t pdi = (w << 6) | b;
+                uint32_t pt_start = (((uint32_t)g << 9) | pdi) << 9;
+                if ((uint64_t)pt_start + 512u <= base_page || (uint64_t)pt_start >= end_page)
+                    continue;
+                uint64_t pde = pd[pdi];
+                if (!(pde & PTE_P))
+                    continue;
+                uint64_t *pt = (uint64_t *)eng_gpa_to_host(pde & ~0xFFFULL);
+                if (!pt)
+                    continue;
+                uint32_t lo = base_page > pt_start ? base_page - pt_start : 0u;
+                uint32_t hi = end_page < (uint64_t)pt_start + 512u ? (uint32_t)(end_page - pt_start) : 512u;
+                for (uint32_t i = lo; i < hi; i++) {
+                    if (pt[i]) {
+                        pt[i] = 0;
+                        cleared = 1;
+                    }
+                }
+            }
+        }
+    }
+    return cleared;
 }
 
 static void drain_hvf_pending_tlbie(X64VcpuState *vs) {
@@ -602,23 +756,25 @@ static void drain_hvf_pending_tlbie(X64VcpuState *vs) {
     uint64_t mask = atomic_exchange_explicit(&vs->pending_tlbie_mask, 0, memory_order_seq_cst);
     if (!all && !mask)
         return;
+    int any_cleared = 0;
     if (all) {
-        for (int i = 0; i < X64_HV_DR1_SLOTS; i++)
-            vs->dr1_slots[i].pt_gen = 0;
-        shared_for_idx(vs->idx)->vs_ok = 0;
+        invalidate_all_dr1_slots(vs);
+        any_cleared = 1;
     } else {
         while (mask) {
             uint32_t set = (uint32_t)__builtin_ctzll(mask);
             mask &= mask - 1ULL;
             for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
-                if (vs->dr1_slots[s].pt_gen)
-                    unmap_tlb_set(&vs->dr1_slots[s], set);
+                if (vs->dr1_slots[s].pt_gen && unmap_tlb_set(&vs->dr1_slots[s], set))
+                    any_cleared = 1;
             }
         }
     }
-    hv_vcpu_invalidate_tlb(vs->vcpu);
-    if (__builtin_expect(pt_profile_on, 0))
-        atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
+    if (any_cleared) {
+        hv_vcpu_invalidate_tlb(vs->vcpu);
+        if (__builtin_expect(pt_profile_on, 0))
+            atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
+    }
 }
 
 void pt_x64_hvf_queue_tlbie(const CPU *sender, uint32_t set, int all) {
@@ -678,33 +834,35 @@ void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
         return;
     }
     if (tlbie_only && c->tlbie_n > 0) {
+        int any_cleared = 0;
         if (c->tlbie_n > 64) {
             pt_x64_hvf_queue_tlbie(c, 0, 1);
-            for (int i = 0; i < X64_HV_DR1_SLOTS; i++)
-                vs->dr1_slots[i].pt_gen = 0;
-            shared_for_idx(vs->idx)->vs_ok = 0;
+            invalidate_all_dr1_slots(vs);
+            any_cleared = 1;
         } else {
             for (uint32_t i = 0; i < c->tlbie_n; i++) {
                 uint32_t entry = c->tlbie_ea[i];
                 if (entry & 1u) {
                     uint32_t va_page = entry & ~0xFFFu;
                     for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
-                        if (vs->dr1_slots[s].pt_gen)
-                            unmap_va_page(&vs->dr1_slots[s], va_page);
+                        if (vs->dr1_slots[s].pt_gen && unmap_va_page(&vs->dr1_slots[s], va_page))
+                            any_cleared = 1;
                     }
                 } else {
                     uint32_t set = (entry >> 12) & 63u;
                     for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
-                        if (vs->dr1_slots[s].pt_gen)
-                            unmap_tlb_set(&vs->dr1_slots[s], set);
+                        if (vs->dr1_slots[s].pt_gen && unmap_tlb_set(&vs->dr1_slots[s], set))
+                            any_cleared = 1;
                     }
                     pt_x64_hvf_queue_tlbie(c, set, 0);
                 }
             }
         }
-        hv_vcpu_invalidate_tlb(vs->vcpu);
-        if (__builtin_expect(pt_profile_on, 0))
-            atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
+        if (any_cleared) {
+            hv_vcpu_invalidate_tlb(vs->vcpu);
+            if (__builtin_expect(pt_profile_on, 0))
+                atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
+        }
     }
 }
 
@@ -719,17 +877,13 @@ static X64Cr3Slot *active_root_for(CPU *c, X64VcpuState *vs, int *need_tlbi) {
     uint32_t tgen = (uint32_t)atomic_load(&global_tlbie_gen);
     if (tgen != vs->last_tlbie_gen) {
         vs->last_tlbie_gen = tgen;
-        for (int i = 0; i < X64_HV_DR1_SLOTS; i++)
-            vs->dr1_slots[i].pt_gen = 0;
-        sh->vs_ok = 0;
+        invalidate_all_dr1_slots(vs);
         *need_tlbi = 1;
     }
     if (c->bgen != vs->last_bgen || c->xgen != vs->last_xgen) {
         vs->last_bgen = c->bgen;
         vs->last_xgen = c->xgen;
-        for (int i = 0; i < X64_HV_DR1_SLOTS; i++)
-            vs->dr1_slots[i].pt_gen = 0;
-        sh->vs_ok = 0;
+        invalidate_all_dr1_slots(vs);
         *need_tlbi = 1;
     }
 
@@ -754,30 +908,39 @@ static X64Cr3Slot *active_root_for(CPU *c, X64VcpuState *vs, int *need_tlbi) {
         }
     }
 
-    /* Miss: initialize chosen slot with fresh zeroed PDPT[0..3] and publish into X64SharedArea. */
-    sh->vs_ok &= ~(1u << best);
+    /* Miss: reclaim old PD/PT pages from evicted slot and publish into X64SharedArea. */
+    sh->vs_ok &= ~(1ULL << best);
     X64Cr3Slot *dst = &vs->dr1_slots[best];
-    memset(&dst->pdpt[0], 0, 4 * sizeof(uint64_t));
+    reclaim_slot_pages(vs, dst);
     memcpy(dst->sr, c->sr, sizeof c->sr);
     dst->bgen = c->bgen;
     dst->xgen = c->xgen;
     dst->pr = pr;
     dst->pt_gen = vs->pt_gen;
     dst->used_tick = ++vs->slot_tick;
-    sh->vs_cr3[best] = dst->pml4_gpa;
+    sh->vs_cr3[best] = slot_guest_cr3(dst);
     sh->vs_pr[best] = pr;
     memcpy(sh->vs_sr[best], dst->sr, sizeof dst->sr);
-    sh->vs_ok |= (1u << best);
+    sh->vs_ok |= (1ULL << best);
     sh->srgen_ok = c->srgen;
     *need_tlbi = 1;
     return dst;
 }
 
-static inline X64Cr3Slot *slot_for_cr3(X64VcpuState *vs, uint64_t cr3_gpa) {
-    if (vs->real_root.pml4_gpa == cr3_gpa)
+static inline X64Cr3Slot *slot_for_cr3(X64VcpuState *vs, uint64_t cr3_val) {
+    uint64_t pml4 = cr3_val & ~(CR3_NOFLUSH | 0xFFFULL);
+    if (vs->real_root.pml4_gpa == pml4)
         return &vs->real_root;
+    if (hvf_pcid_enabled) {
+        uint64_t pcid = cr3_val & 0xFFFULL;
+        if (pcid >= 1 && pcid <= X64_HV_DR1_SLOTS) {
+            X64Cr3Slot *s = &vs->dr1_slots[pcid - 1];
+            if (s->pt_gen == vs->pt_gen && s->pml4_gpa == pml4)
+                return s;
+        }
+    }
     for (int i = 0; i < X64_HV_DR1_SLOTS; i++) {
-        if (vs->dr1_slots[i].pt_gen == vs->pt_gen && vs->dr1_slots[i].pml4_gpa == cr3_gpa)
+        if (vs->dr1_slots[i].pt_gen == vs->pt_gen && vs->dr1_slots[i].pml4_gpa == pml4)
             return &vs->dr1_slots[i];
     }
     return NULL;
@@ -792,6 +955,7 @@ static int hv_map_4k(X64VcpuState *vs, X64Cr3Slot *slot, uint32_t ea_page, uint3
         if (!pool_alloc_page(vs, &pd_gpa))
             return 0;
         slot->pdpt[g] = pd_gpa | PTE_P | PTE_W;
+        slot->pdpt_mask |= (uint8_t)(1u << g);
     }
     uint64_t *pd = (uint64_t *)eng_gpa_to_host(slot->pdpt[g] & ~0xFFFULL);
     uint32_t pdi = (ea_page >> 21) & 511u;
@@ -800,6 +964,7 @@ static int hv_map_4k(X64VcpuState *vs, X64Cr3Slot *slot, uint32_t ea_page, uint3
         if (!pool_alloc_page(vs, &pt_gpa))
             return 0;
         pd[pdi] = pt_gpa | PTE_P | PTE_W;
+        slot->pd_present_mask[g][pdi >> 6] |= 1ULL << (pdi & 63u);
     }
     uint64_t *pt = (uint64_t *)eng_gpa_to_host(pd[pdi] & ~0xFFFULL);
     uint32_t pti = (ea_page >> 12) & 511u;
@@ -1117,10 +1282,10 @@ void pt_hv_stats(void) {
                     100.0 * e_ns / pct_div, (unsigned long long)vmcs_ctrl_cpu_based,
                     !!(vmcs_ctrl_cpu_based & (1ULL << 15)));
             fprintf(stderr,
-                    "ptolemy: x86_64 hvf mmu ops: cr3_switches=%llu pool_resets=%llu tlbi=%llu notify_mmu=%llu\n",
+                    "ptolemy: x86_64 hvf mmu ops: cr3_switches=%llu pool_resets=%llu tlbi=%llu notify_mmu=%llu pcid=%d\n",
                     (unsigned long long)atomic_load(&st_cr3_switches),
                     (unsigned long long)atomic_load(&st_pool_resets), (unsigned long long)atomic_load(&prof_tlbi_cnt),
-                    (unsigned long long)atomic_load(&prof_notify_mmu_cnt));
+                    (unsigned long long)atomic_load(&prof_notify_mmu_cnt), hvf_pcid_enabled);
             for (int i = 0; i < PROF_CAT_COUNT; i++) {
                 uint64_t cnt = atomic_load(&prof_cat_cnt[i]);
                 if (!cnt)
@@ -1202,12 +1367,15 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
     vs->current_cr3 = sh->cur_cr3;
     int need_tlbi = 0;
     X64Cr3Slot *slot = active_root_for(c, vs, &need_tlbi);
-    if (vs->current_cr3 != slot->pml4_gpa) {
-        vs->current_cr3 = slot->pml4_gpa;
-        sh->cur_cr3 = slot->pml4_gpa;
-        hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, slot->pml4_gpa);
-        hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, slot->pml4_gpa);
-        need_tlbi = 1;
+    uint64_t want_gcr3 = slot_guest_cr3(slot);
+    if (vs->current_cr3 != want_gcr3) {
+        uint64_t vmcs_cr3 = slot_vmcs_cr3(slot);
+        vs->current_cr3 = want_gcr3;
+        sh->cur_cr3 = want_gcr3;
+        hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, vmcs_cr3);
+        hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, vmcs_cr3);
+        if (!hvf_pcid_enabled)
+            need_tlbi = 1;
         atomic_fetch_add(&st_cr3_switches, 1);
     }
     if (need_tlbi) {
@@ -1390,13 +1558,16 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                 ppc_tlb_invalidate(c, ea32);
                 c->icbi_lea = 0;
                 uint32_t set = (ea32 >> 12) & 63u;
+                int any_cleared = 0;
                 for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
-                    if (vs->dr1_slots[s].pt_gen)
-                        unmap_tlb_set(&vs->dr1_slots[s], set);
+                    if (vs->dr1_slots[s].pt_gen && unmap_tlb_set(&vs->dr1_slots[s], set))
+                        any_cleared = 1;
                 }
-                hv_vcpu_invalidate_tlb(vs->vcpu);
-                if (prof)
-                    atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
+                if (any_cleared) {
+                    hv_vcpu_invalidate_tlb(vs->vcpu);
+                    if (prof)
+                        atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
+                }
                 if (pt_smp_cpus() > 1) {
                     pt_x64_hvf_queue_tlbie(c, set, 0);
                     sh->tlbie_sync_needed = 1;
@@ -1424,12 +1595,12 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     int any_cleared = 0;
                     uint32_t ranges[2][2] = {{b0, n0}, {b1, n1}};
                     for (int r_idx = 0; r_idx < 2; r_idx++) {
-                        for (uint32_t k = 0; k < ranges[r_idx][1]; k++) {
-                            uint32_t va_page = (ranges[r_idx][0] + k) << 12;
-                            for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
-                                if (vs->dr1_slots[s].pt_gen && unmap_va_page(&vs->dr1_slots[s], va_page))
-                                    any_cleared = 1;
-                            }
+                        if (!ranges[r_idx][1])
+                            continue;
+                        for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
+                            if (vs->dr1_slots[s].pt_gen &&
+                                unmap_va_range(&vs->dr1_slots[s], ranges[r_idx][0], ranges[r_idx][1]))
+                                any_cleared = 1;
                         }
                     }
                     if (any_cleared) {
@@ -1471,16 +1642,17 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     why = pt_xlate(c, ea, is_write, !!(c->msr & MSR_PR), &ra, &wr);
                 if (why == 0) {
                     uint64_t gcr3 = sh->cur_cr3;
-                    if (gcr3 != slot->pml4_gpa) {
+                    if (gcr3 != slot_guest_cr3(slot)) {
                         X64Cr3Slot *gslot = slot_for_cr3(vs, gcr3);
                         if (gslot) {
                             slot = gslot;
                             vs->current_cr3 = gcr3;
                         } else {
                             slot = active_root_for(c, vs, &need_tlbi);
-                            vs->current_cr3 = sh->cur_cr3 = slot->pml4_gpa;
-                            hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, slot->pml4_gpa);
-                            hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, slot->pml4_gpa);
+                            uint64_t vmcs_cr3 = slot_vmcs_cr3(slot);
+                            vs->current_cr3 = sh->cur_cr3 = slot_guest_cr3(slot);
+                            hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, vmcs_cr3);
+                            hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, vmcs_cr3);
                             hv_vcpu_invalidate_tlb(vs->vcpu);
                             if (prof)
                                 atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);
@@ -1490,9 +1662,10 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded)) {
                         rebuild_vcpu_roots(vs);
                         slot = active_root_for(c, vs, &need_tlbi);
-                        hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, slot->pml4_gpa);
-                        hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, slot->pml4_gpa);
-                        vs->current_cr3 = sh->cur_cr3 = slot->pml4_gpa;
+                        uint64_t vmcs_cr3 = slot_vmcs_cr3(slot);
+                        hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, vmcs_cr3);
+                        hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, vmcs_cr3);
+                        vs->current_cr3 = sh->cur_cr3 = slot_guest_cr3(slot);
                         hv_vcpu_invalidate_tlb(vs->vcpu);
                         if (prof)
                             atomic_fetch_add_explicit(&prof_tlbi_cnt, 1, memory_order_relaxed);

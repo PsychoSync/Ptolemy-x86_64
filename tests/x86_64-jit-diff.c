@@ -2186,6 +2186,151 @@ static void test_phase7b_suites(void) {
            g_dut->gpr[13] == 0x12340001u && g_dut->gpr[14] == 0xCAFEBABEu);
 }
 
+static void setup_phase7d_pcid_tlbie(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint32_t vsid_a = 0x000ABC00u;
+    uint32_t ea = 0x10022000u;
+    uint32_t h_a = (vsid_a ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    wbe32(ram + DATA_BASE + 0x3000u, 0x2222BBBBu); /* PA 0x23000 for VSID 0xDEF */
+    wbe32(ram + DATA_BASE + 0x4000u, 0x3333CCCCu); /* PA 0x24000 new PA3 for VSID 0xABC */
+    c->gpr[28] = 0x80000000u + HTAB_BASE + h_a * 64u + 4u;
+    c->gpr[29] = (DATA_BASE + 0x4000u) | 2u;
+}
+
+static void setup_phase7d_pcid_68(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint32_t ea = 0x10022000u;
+    uint32_t api = (ea >> 22) & 0x3Fu;
+    for (uint32_t k = 0; k < 68u; k++) {
+        uint32_t vsid = 0x00020000u + k;
+        uint32_t pa = DATA_BASE + ((k & 7u) * 0x1000u);
+        uint32_t h = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+        wbe32(ram + HTAB_BASE + h * 64u, 0x80000000u | (vsid << 7) | api);
+        wbe32(ram + HTAB_BASE + h * 64u + 4u, pa | 2u);
+        wbe32(ram + pa + k * 4u, 0x5A000000u + k * 0x0101u);
+        wbe32(ram + DATA_BASE + 0x9000u + k * 4u, vsid);
+    }
+    c->gpr[4] = ea;
+    c->gpr[20] = 0x80029000u - 4u;
+    c->gpr[25] = 0;
+    c->gpr[26] = 0;
+}
+
+static void test_phase7d_suites(void) {
+    /* 1. Cross-ASID tlbie under PCID: tlbie in VSID B must invalidate VSID A even on CR3 NOFLUSH return */
+    const uint32_t cross_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),                           /* DR=1 */
+            insn_d(15, 4, 0, 0x1002), insn_d(24, 4, 4, 0x2000),     /* r4 = 0x10022000 */
+            insn_d(15, 5, 0, 0x000A), insn_d(24, 5, 5, 0xBC00),     /* VSID A */
+            insn_d(15, 6, 0, 0x000D), insn_d(24, 6, 6, 0xEF00),     /* VSID B */
+            insn_d(32, 18, 4, 0),                                   /* warm VSID A -> CAFEBABE */
+            (31u << 26) | (6u << 21) | (1u << 16) | (210u << 1),    /* mtsr 1, VSID B */
+            insn_xl(0, 0, 150, 0),                                  /* isync */
+            insn_d(32, 19, 4, 0),                                   /* warm VSID B -> 2222BBBB */
+            insn_d(36, 29, 28, 0),                                  /* remap VSID A HTAB PTE -> PA 0x24000 */
+            insn_x(31, 0, 0, 4, 306, 0),                            /* tlbie 0, r4 while STILL in VSID B */
+            insn_x(31, 0, 0, 0, 598, 0),                            /* sync */
+            insn_x(31, 0, 0, 0, 566, 0),                            /* tlbsync */
+            insn_x(31, 0, 0, 0, 598, 0),                            /* sync */
+            (31u << 26) | (5u << 21) | (1u << 16) | (210u << 1),    /* mtsr 1, VSID A (NOFLUSH CR3 return) */
+            insn_xl(0, 0, 150, 0),                                  /* isync */
+            insn_d(32, 20, 4, 0),                                   /* must see 3333CCCC */
+            insn_d(14, 21, 20, 1),
+            insn_d(36, 21, 4, 4),                                   /* store 3333CCCD to PA 0x24004 */
+    };
+    run_diff("pcid_cross_asid_tlbie", cross_prog, sizeof cross_prog / sizeof cross_prog[0],
+             setup_phase7d_pcid_tlbie, 1);
+    assert(g_dut->gpr[18] == 0xCAFEBABEu && g_dut->gpr[19] == 0x2222BBBBu &&
+           g_dut->gpr[20] == 0x3333CCCCu);
+
+    /* 2. 68-ASID cycling (>32 hit slots + >64 slot eviction & PT page recycling) */
+    const uint32_t asid68_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),                           /* DR=1 */
+            /* Pass 1: all 68 VSIDs (0..67) */
+            insn_d(14, 7, 0, 68),
+            insn_mtspr(9, 7),                                       /* mtctr r7 */
+            insn_d(14, 9, 0, 0),
+            insn_d(33, 6, 20, 4),                                   /* lwzu r6, 4(r20) */
+            (31u << 26) | (6u << 21) | (1u << 16) | (210u << 1),    /* mtsr 1, r6 */
+            insn_xl(0, 0, 150, 0),                                  /* isync */
+            insn_x(31, 10, 4, 9, 23, 0),                            /* lwzx r10, r4, r9 */
+            insn_x(31, 25, 10, 25, 316, 0),                         /* xor r25, r25, r10 */
+            insn_xo(26, 26, 10, 0, 266, 0),                         /* add r26, r26, r10 */
+            insn_d(14, 9, 9, 4),
+            insn_bc(16, 0, -28, 0, 0),                              /* bdnz -28 */
+            /* Pass 2: VSIDs 34..67 (hits upper 34..63 slots directly without eviction) */
+            insn_d(14, 7, 0, 34),
+            insn_mtspr(9, 7),
+            insn_d(14, 9, 0, 34 * 4),
+            insn_d(15, 20, 0, (int32_t)(int16_t)0x8002u),
+            insn_d(24, 20, 20, 0x9000u + 34u * 4u - 4u),
+            insn_d(33, 6, 20, 4),
+            (31u << 26) | (6u << 21) | (1u << 16) | (210u << 1),
+            insn_xl(0, 0, 150, 0),
+            insn_x(31, 10, 4, 9, 23, 0),
+            insn_x(31, 25, 10, 25, 316, 0),
+            insn_xo(26, 26, 10, 0, 266, 0),
+            insn_d(14, 9, 9, 4),
+            insn_bc(16, 0, -28, 0, 0),
+            /* Pass 3: VSIDs 0..15 (evicted slots reallocated via recycled PT pages) */
+            insn_d(14, 7, 0, 16),
+            insn_mtspr(9, 7),
+            insn_d(14, 9, 0, 0),
+            insn_d(15, 20, 0, (int32_t)(int16_t)0x8002u),
+            insn_d(24, 20, 20, 0x9000u - 4u),
+            insn_d(33, 6, 20, 4),
+            (31u << 26) | (6u << 21) | (1u << 16) | (210u << 1),
+            insn_xl(0, 0, 150, 0),
+            insn_x(31, 10, 4, 9, 23, 0),
+            insn_x(31, 25, 10, 25, 316, 0),
+            insn_xo(26, 26, 10, 0, 266, 0),
+            insn_d(14, 9, 9, 4),
+            insn_bc(16, 0, -28, 0, 0),
+    };
+    run_diff("pcid_68_asid_recycle", asid68_prog, sizeof asid68_prog / sizeof asid68_prog[0],
+             setup_phase7d_pcid_68, 1);
+
+    /* 3. Large (>= 4 MiB / 8 MiB) DBAT range invalidation without flushing unrelated HTAB translations */
+    const uint32_t big_dbat_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),                           /* DR=1 */
+            insn_d(15, 20, 0, 0x2002), insn_d(24, 20, 20, 0x4000),  /* r20 = 0x20024000 */
+            insn_d(32, 10, 22, 0),                                  /* warm HTAB 0x10022000 -> CAFEBABE */
+            /* 4 MiB DBAT1: 0x20000000..0x203FFFFF -> PA 0x00000000 */
+            insn_d(14, 4, 0, 2),
+            insn_mtspr(539, 4),
+            insn_d(15, 5, 0, 0x2000), insn_d(24, 5, 5, 0x007F),
+            insn_mtspr(538, 5),
+            insn_d(32, 11, 20, 0),                                  /* read 0x20024000 -> 12340001 */
+            /* Disable DBAT1 (clears 4 MiB range) and remap to 128 KiB -> PA 0x40000 */
+            insn_d(14, 7, 0, 0),
+            insn_mtspr(538, 7),
+            insn_d(15, 4, 0, 0x0004), insn_d(24, 4, 4, 0x0002),
+            insn_mtspr(539, 4),
+            insn_d(15, 5, 0, 0x2002), insn_d(24, 5, 5, 0x0003),
+            insn_mtspr(538, 5),
+            insn_d(32, 12, 20, 0),                                  /* read 0x20024000 -> 56780002 */
+            /* Expand DBAT1 to 8 MiB (0x200000FF) -> PA 0 */
+            insn_d(14, 7, 0, 0),
+            insn_mtspr(538, 7),
+            insn_d(14, 4, 0, 2),
+            insn_mtspr(539, 4),
+            insn_d(15, 5, 0, 0x2000), insn_d(24, 5, 5, 0x00FF),
+            insn_mtspr(538, 5),
+            insn_d(32, 13, 20, 0),                                  /* read 0x20024000 -> 12340001 */
+            insn_d(32, 14, 22, 0),                                  /* HTAB 0x10022000 still CAFEBABE */
+    };
+    run_diff("mtdbat_large_range", big_dbat_prog, sizeof big_dbat_prog / sizeof big_dbat_prog[0],
+             setup_phase7b_mtdbat, 1);
+    assert(g_dut->gpr[11] == 0x12340001u && g_dut->gpr[12] == 0x56780002u &&
+           g_dut->gpr[13] == 0x12340001u && g_dut->gpr[14] == 0xCAFEBABEu);
+}
+
 static void test_vmx_random_stress(void) {
     uint32_t prog[32];
     static const uint32_t bin_xos[] = {
@@ -2506,6 +2651,7 @@ int main(int argc, char **argv) {
     test_vmx_suites();
     test_phase7a_suites();
     test_phase7b_suites();
+    test_phase7d_suites();
     test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");

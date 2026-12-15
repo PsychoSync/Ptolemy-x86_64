@@ -832,6 +832,13 @@ static inline void x64_bsf_rr32(X64Buf *b, int dst, int src) {
     x64_modrm_rr(b, dst, src);
 }
 
+static inline void x64_bsf_rr64(X64Buf *b, int dst, int src) {
+    x64_rex(b, 1, dst, 0, src);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xBC);
+    x64_modrm_rr(b, dst, src);
+}
+
 static inline void x64_bsr_rr32(X64Buf *b, int dst, int src) {
     x64_rex(b, 0, dst, 0, src);
     x64_emit8(b, 0x0F);

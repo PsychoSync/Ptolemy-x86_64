@@ -325,7 +325,7 @@ static void invalidate_all_tlbs(void) {
     for (size_t i = 0; i < sizeof cpu_states / sizeof cpu_states[0]; i++) {
         if (cpu_states[i].active && cpu_states[i].tlb) {
             X64Tlb *t = cpu_states[i].tlb;
-            __atomic_store_n(&t->sh.vs_ok, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&t->sh.vs_ok, 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&t->sh.real_cr3, 0ULL, __ATOMIC_RELEASE);
             atomic_store_explicit(&t->sh.rd_gen, 0, memory_order_release);
             atomic_store_explicit(&t->sh.wr_gen, 0, memory_order_release);
@@ -349,7 +349,7 @@ static uint64_t alloc_asid_epoch(X64CpuState *st) {
     if (!e) {
         memset(st->tlb->rd, 0, sizeof st->tlb->rd);
         memset(st->tlb->wr, 0, sizeof st->tlb->wr);
-        st->tlb->sh.vs_ok = 0;
+        st->tlb->sh.vs_ok = 0ULL;
         memset(st->asid_used, 0, sizeof st->asid_used);
         st->tlb->sh.real_cr3 = 0;
         e = st->next_asid_epoch = 1;
@@ -358,7 +358,7 @@ static uint64_t alloc_asid_epoch(X64CpuState *st) {
 }
 
 static void us_tlb_reset_all(X64CpuState *st) {
-    st->tlb->sh.vs_ok = 0;
+    st->tlb->sh.vs_ok = 0ULL;
     memset(st->asid_used, 0, sizeof st->asid_used);
     uint64_t r = alloc_asid_epoch(st);
     st->tlb->sh.real_cr3 = r;
@@ -377,11 +377,11 @@ static void us_tlb_select_asid(const CPU *c, X64CpuState *st) {
         return;
     }
     uint32_t pr = !!(c->msr & MSR_PR);
-    uint32_t ok = sh->vs_ok;
+    uint64_t ok = sh->vs_ok;
     int best = -1;
     uint64_t best_tick = UINT64_MAX;
     for (int i = 0; i < X64_HV_DR1_SLOTS; i++) {
-        if ((ok & (1u << i)) && sh->vs_pr[i] == pr && memcmp(sh->vs_sr[i], c->sr, 64) == 0) {
+        if ((ok & (1ULL << i)) && sh->vs_pr[i] == pr && memcmp(sh->vs_sr[i], c->sr, 64) == 0) {
             st->asid_used[i] = ++st->asid_tick;
             uint64_t ep = sh->vs_cr3[i];
             atomic_store_explicit(&sh->rd_gen, ep, memory_order_release);
@@ -389,7 +389,7 @@ static void us_tlb_select_asid(const CPU *c, X64CpuState *st) {
             sh->srgen_ok = c->srgen;
             return;
         }
-        uint64_t tick = (ok & (1u << i)) ? st->asid_used[i] : 0;
+        uint64_t tick = (ok & (1ULL << i)) ? st->asid_used[i] : 0;
         if (best < 0 || tick < best_tick) {
             best = i;
             best_tick = tick;
@@ -400,7 +400,7 @@ static void us_tlb_select_asid(const CPU *c, X64CpuState *st) {
     memcpy(sh->vs_sr[best], c->sr, 64);
     sh->vs_cr3[best] = ep;
     st->asid_used[best] = ++st->asid_tick;
-    sh->vs_ok |= (1u << best);
+    sh->vs_ok |= (1ULL << best);
     sh->srgen_ok = c->srgen;
     atomic_store_explicit(&sh->rd_gen, ep, memory_order_release);
     atomic_store_explicit(&sh->wr_gen, ep, memory_order_release);
@@ -647,15 +647,15 @@ static void emit_runtime_helpers(X64Buf *b) {
     while (((uintptr_t)b->p & 15u) != 0)
         x64_nop(b);
     srsw_fn = b->p;
-    x64_mov_rm32(b, X64_RDI, X64_R12, SHARED_OFF(vs_ok));
-    x64_test_rr32(b, X64_RDI, X64_RDI);
+    x64_mov_rm64(b, X64_RDI, X64_R12, SHARED_OFF(vs_ok));
+    x64_test_rr64(b, X64_RDI, X64_RDI);
     size_t j_srsw_empty = x64_jcc_rel32(b, X64_CC_Z);
     x64_movdqu_xm(b, X64_XMM0, X64_RBP, CPU_OFF(sr));
     x64_movdqu_xm(b, X64_XMM1, X64_RBP, CPU_OFF(sr) + 16);
     x64_movdqu_xm(b, X64_XMM2, X64_RBP, CPU_OFF(sr) + 32);
     x64_movdqu_xm(b, X64_XMM3, X64_RBP, CPU_OFF(sr) + 48);
     uint8_t *srsw_loop = b->p;
-    x64_bsf_rr32(b, X64_RCX, X64_RDI);
+    x64_bsf_rr64(b, X64_RCX, X64_RDI);
     x64_mov_sib_rm32(b, X64_RDX, X64_R12, X64_RCX, 2, SHARED_OFF(vs_pr));
     x64_cmp_rr32(b, X64_RDX, X64_RSI);
     size_t j_srsw_next = x64_jcc_rel32(b, X64_CC_NE);
@@ -677,9 +677,9 @@ static void emit_runtime_helpers(X64Buf *b) {
     x64_cmp_ri32(b, X64_RAX, 0xFFFF);
     size_t j_srsw_hit = x64_jcc_rel32(b, X64_CC_E);
     x64_patch_rel32(b, j_srsw_next, b->p);
-    x64_mov_rr32(b, X64_RDX, X64_RDI);
-    x64_sub_ri32(b, X64_RDX, 1);
-    x64_and_rr32(b, X64_RDI, X64_RDX);
+    x64_mov_rr64(b, X64_RDX, X64_RDI);
+    x64_sub_ri64(b, X64_RDX, 1);
+    x64_and_rr64(b, X64_RDI, X64_RDX);
     size_t j_srsw_loop = x64_jcc_rel32(b, X64_CC_NZ);
     x64_patch_rel32(b, j_srsw_loop, srsw_loop);
     x64_patch_rel32(b, j_srsw_empty, b->p);
@@ -1668,14 +1668,9 @@ int pt_x64_jit_apply_mtdbat(CPU *c, uint32_t spr, uint32_t s, uint32_t *b0, uint
     for (int k = 0; k < 2 - (v[0] == v[1]); k++) {
         if (!(v[k] & 3u))
             continue;
-        uint32_t n = ((v[k] >> 2 & 0x7FFu) + 1u) << 5;
-        if (n > 128u) {
-            c->spr[spr] = s;
-            c->bgen++;
-            c->srgen++;
-            return 1;
-        }
-        uint32_t bp = (v[k] & 0xFFFE0000u) >> 12;
+        uint32_t m = ppc_bat_mask(c, v[k]);
+        uint32_t bp = (v[k] & ~m & 0xFFFE0000u) >> 12;
+        uint32_t n = (m >> 12) + 1u;
         if (k == 0) {
             *b0 = bp;
             *n0 = n;

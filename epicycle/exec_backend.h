@@ -58,7 +58,7 @@ enum {
     X64_VMCALL_MTDBAT = 13
 };
 
-enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 16384, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 32 };
+enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 16384, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 64 };
 
 typedef struct {
     uint64_t key;
@@ -148,10 +148,11 @@ typedef struct {
     uint64_t l2_epoch;
     uint64_t real_cr3;
     uint64_t cur_cr3;
-    uint32_t vs_ok;
+    uint64_t vs_ok;
     uint32_t srgen_ok;
     uint32_t const_tag_bits;
     uint32_t tlbie_sync_needed;
+    uint32_t vs_pad;
     uint64_t tsc_base;
     uint64_t mat_base;
     uint64_t tsc_to_mat_mul;
