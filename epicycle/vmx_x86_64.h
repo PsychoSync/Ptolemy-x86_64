@@ -236,6 +236,93 @@ static inline void emit_vmx_accum_bad_f32(X64Buf *b, int reg, int bad_acc, int t
     x64_por_xx(b, bad_acc, t1);
 }
 
+/* reg = mask ? src : reg (bitwise). Clobbers `mask`. */
+static inline void vmx_blend_mask(X64Buf *b, int reg, int src, int mask) {
+    x64_pand_xx(b, src, mask);
+    x64_pandn_xx(b, mask, reg);
+    x64_por_xx(b, mask, src);
+    x64_movdqa_xx(b, reg, mask);
+}
+
+/* NJ flush of native f32 lanes: denormals (exponent 0) become signed zero, as altivec.c vf_bits. */
+static inline void vmx_flush_denorm_f32(X64Buf *b, int reg, int t0, int t1) {
+    x64_movdqa_xx(b, t0, reg);
+    x64_pand_xm(b, t0, X64_R12, VMX_CONST_OFF(exp32_le));
+    x64_pxor_xx(b, t1, t1);
+    x64_pcmpeqd_xx(b, t0, t1);
+    x64_pand_xm(b, t0, X64_R12, VMX_CONST_OFF(abs32_le));
+    x64_pandn_xx(b, t0, reg);
+    x64_movdqa_xx(b, reg, t0);
+}
+
+/* Per-lane variable shift/rotate (vrl/vsl/vsr/vsra b/h/w) by binary stages. XMM0 = values (native lanes for 16/32),
+ * XMM1 = counts already masked to the lane width. Result in XMM0. Clobbers XMM2..XMM5 and RAX. */
+static inline void vmx_emit_var_shift(X64Buf *b, unsigned family, unsigned lane) {
+    unsigned bits = 8u << lane;
+    for (unsigned k = 1; k < bits; k <<= 1) {
+        uint32_t ksplat = lane == 0 ? 0x01010101u * k : lane == 1 ? 0x00010001u * k : k;
+        vmx_splat_eax(b, X64_XMM4, ksplat);
+        x64_movdqa_xx(b, X64_XMM2, X64_XMM1);
+        x64_pand_xx(b, X64_XMM2, X64_XMM4);
+        if (lane == 0) x64_pcmpeqb_xx(b, X64_XMM2, X64_XMM4);
+        else if (lane == 1) x64_pcmpeqw_xx(b, X64_XMM2, X64_XMM4);
+        else x64_pcmpeqd_xx(b, X64_XMM2, X64_XMM4);
+        x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
+        if (lane == 0) {
+            uint32_t lo_keep = ((0xFFu << k) & 0xFFu) * 0x01010101u, hi_keep = (0xFFu >> k) * 0x01010101u;
+            if (family == 0x104u) {
+                x64_psllw_imm(b, X64_XMM3, (uint8_t)k);
+                vmx_splat_eax(b, X64_XMM4, lo_keep);
+                x64_pand_xx(b, X64_XMM3, X64_XMM4);
+            } else if (family == 0x204u) {
+                x64_psrlw_imm(b, X64_XMM3, (uint8_t)k);
+                vmx_splat_eax(b, X64_XMM4, hi_keep);
+                x64_pand_xx(b, X64_XMM3, X64_XMM4);
+            } else if (family == 0x304u) {
+                x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
+                x64_psraw_imm(b, X64_XMM3, (uint8_t)k);
+                x64_psllw_imm(b, X64_XMM5, 8);
+                x64_psraw_imm(b, X64_XMM5, (uint8_t)k);
+                x64_psrlw_imm(b, X64_XMM5, 8);
+                x64_movdqa_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(mask8_lo));
+                x64_pandn_xx(b, X64_XMM4, X64_XMM3);
+                x64_por_xx(b, X64_XMM4, X64_XMM5);
+                x64_movdqa_xx(b, X64_XMM3, X64_XMM4);
+            } else {
+                x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
+                x64_psllw_imm(b, X64_XMM3, (uint8_t)k);
+                vmx_splat_eax(b, X64_XMM4, lo_keep);
+                x64_pand_xx(b, X64_XMM3, X64_XMM4);
+                x64_psrlw_imm(b, X64_XMM5, (uint8_t)(8u - k));
+                vmx_splat_eax(b, X64_XMM4, (0xFFu >> (8u - k)) * 0x01010101u);
+                x64_pand_xx(b, X64_XMM5, X64_XMM4);
+                x64_por_xx(b, X64_XMM3, X64_XMM5);
+            }
+        } else if (lane == 1) {
+            if (family == 0x104u) x64_psllw_imm(b, X64_XMM3, (uint8_t)k);
+            else if (family == 0x204u) x64_psrlw_imm(b, X64_XMM3, (uint8_t)k);
+            else if (family == 0x304u) x64_psraw_imm(b, X64_XMM3, (uint8_t)k);
+            else {
+                x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
+                x64_psllw_imm(b, X64_XMM3, (uint8_t)k);
+                x64_psrlw_imm(b, X64_XMM5, (uint8_t)(16u - k));
+                x64_por_xx(b, X64_XMM3, X64_XMM5);
+            }
+        } else {
+            if (family == 0x104u) x64_pslld_imm(b, X64_XMM3, (uint8_t)k);
+            else if (family == 0x204u) x64_psrld_imm(b, X64_XMM3, (uint8_t)k);
+            else if (family == 0x304u) x64_psrad_imm(b, X64_XMM3, (uint8_t)k);
+            else {
+                x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
+                x64_pslld_imm(b, X64_XMM3, (uint8_t)k);
+                x64_psrld_imm(b, X64_XMM5, (uint8_t)(32u - k));
+                x64_por_xx(b, X64_XMM3, X64_XMM5);
+            }
+        }
+        vmx_blend_mask(b, X64_XMM0, X64_XMM3, X64_XMM2);
+    }
+}
+
 /* Opcode 31 VMX memory instructions: returns -1 if unsupported/should stop, 0 if handled, 1 if exception/end. */
 static int vmx_translate_mem(X64Ctx *ctx, uint32_t in) {
     X64Buf *b = &ctx->b;
@@ -842,6 +929,75 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         ctx->insns++;
         return 0;
     }
+    if ((low == 36u || low == 37u) && b->has_ssse3) { /* vmsumubm / vmsummbm (modulo) */
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        int xc = vr_read(ctx, (int)creg);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        x64_movdqa_xx(b, X64_XMM1, xb);
+        x64_pxor_xx(b, X64_XMM5, X64_XMM5);
+        x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
+        if (low == 37u) {
+            x64_punpcklbw_xx(b, X64_XMM3, X64_XMM3);
+            x64_psraw_imm(b, X64_XMM3, 8);
+            x64_punpckhbw_xx(b, X64_XMM0, X64_XMM0);
+            x64_psraw_imm(b, X64_XMM0, 8);
+        } else {
+            x64_punpcklbw_xx(b, X64_XMM3, X64_XMM5);
+            x64_punpckhbw_xx(b, X64_XMM0, X64_XMM5);
+        }
+        x64_movdqa_xx(b, X64_XMM4, X64_XMM1);
+        x64_punpcklbw_xx(b, X64_XMM4, X64_XMM5);
+        x64_punpckhbw_xx(b, X64_XMM1, X64_XMM5);
+        x64_pmaddwd_xx(b, X64_XMM3, X64_XMM4);
+        x64_pmaddwd_xx(b, X64_XMM0, X64_XMM1);
+        x64_phaddd_xx(b, X64_XMM3, X64_XMM0);
+        x64_movdqa_xx(b, X64_XMM2, xc);
+        vmx_swap_lanes(b, X64_XMM2, 4);
+        x64_paddd_xx(b, X64_XMM3, X64_XMM2);
+        vmx_swap_lanes(b, X64_XMM3, 4);
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, xd, X64_XMM3);
+        ctx->insns++;
+        return 0;
+    }
+    if (xo == 0x30eu && b->has_ssse3 && b->has_sse41) { /* vpkpx */
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        x64_movdqa_xx(b, X64_XMM1, xb);
+        vmx_swap_lanes(b, X64_XMM0, 4);
+        vmx_swap_lanes(b, X64_XMM1, 4);
+        x64_movdqa_xx(b, X64_XMM2, X64_XMM0);
+        x64_movdqa_xx(b, X64_XMM3, X64_XMM1);
+        x64_psrld_imm(b, X64_XMM2, 9);
+        x64_psrld_imm(b, X64_XMM3, 9);
+        vmx_splat_eax(b, X64_XMM4, 0xFC00u);
+        x64_pand_xx(b, X64_XMM2, X64_XMM4);
+        x64_pand_xx(b, X64_XMM3, X64_XMM4);
+        x64_psrld_imm(b, X64_XMM0, 3);
+        x64_psrld_imm(b, X64_XMM1, 3);
+        vmx_splat_eax(b, X64_XMM4, 0x1Fu);
+        x64_movdqa_xx(b, X64_XMM5, X64_XMM0);
+        x64_pand_xx(b, X64_XMM5, X64_XMM4);
+        x64_por_xx(b, X64_XMM2, X64_XMM5);
+        x64_movdqa_xx(b, X64_XMM5, X64_XMM1);
+        x64_pand_xx(b, X64_XMM5, X64_XMM4);
+        x64_por_xx(b, X64_XMM3, X64_XMM5);
+        x64_psrld_imm(b, X64_XMM0, 3);
+        x64_psrld_imm(b, X64_XMM1, 3);
+        vmx_splat_eax(b, X64_XMM4, 0x3E0u);
+        x64_pand_xx(b, X64_XMM0, X64_XMM4);
+        x64_pand_xx(b, X64_XMM1, X64_XMM4);
+        x64_por_xx(b, X64_XMM2, X64_XMM0);
+        x64_por_xx(b, X64_XMM3, X64_XMM1);
+        x64_packusdw_xx(b, X64_XMM2, X64_XMM3);
+        vmx_swap_lanes(b, X64_XMM2, 2);
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, xd, X64_XMM2);
+        ctx->insns++;
+        return 0;
+    }
     if ((xo == 0x20e || xo == 0x24e || xo == 0x28e || xo == 0x2ce) && b->has_ssse3 && b->has_sse41) {
         int xb = vr_read(ctx, (int)breg);
         int half = !!(xo & 0x40u), lo = !!(xo & 0x80u);
@@ -1133,17 +1289,13 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         return 0;
     }
 
-    /* 8-bit Shifts & Rotates (vrlb/vslb/vsrb/vsrab): uniform shift count fast path, helper fallback if heterogeneous */
+    /* 8-bit Shifts & Rotates (vrlb/vslb/vsrb/vsrab): uniform shift count fast path, inline staged per-lane path if
+     * heterogeneous */
     if ((xo & 63u) == 4u && lane == 0 &&
         (family == 4u || family == 0x104u || family == 0x204u || family == 0x304u)) {
-        if (ctx->nstubs >= X64_MAX_STUBS)
-            return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
-        int d_slot = -1;
-        int xd = vr_write_nodirty(ctx, (int)d, &d_slot);
-        X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        st->insn = in;
+        int xd = vr_write(ctx, (int)d);
         x64_movdqa_xx(b, X64_XMM1, xb);
         x64_pand_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(mask7));
         x64_movd_rx(b, X64_RCX, X64_XMM1);
@@ -1154,7 +1306,7 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         x64_pcmpeqb_xx(b, X64_XMM2, X64_XMM1);
         x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
         x64_cmp_ri32(b, X64_RAX, 0xFFFF);
-        st->jcc1 = x64_jcc_rel32(b, X64_CC_NE);
+        size_t j_het = x64_jcc_rel32(b, X64_CC_NE);
 
         /* Uniform byte shift count in ECX (0..7) */
         x64_movd_xr(b, X64_XMM1, X64_RCX);
@@ -1216,22 +1368,22 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
             x64_por_xx(b, X64_XMM0, X64_XMM3);
             x64_movdqa_xx(b, xd, X64_XMM0);
         }
-        st->resume = b->p;
-        ctx->vr_slot_dirty[d_slot] = 1;
+        size_t j_done = x64_jmp_rel32(b);
+        x64_patch_rel32(b, j_het, b->p);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        vmx_emit_var_shift(b, family, 0);
+        x64_movdqa_xx(b, xd, X64_XMM0);
+        x64_patch_rel32(b, j_done, b->p);
         ctx->insns++;
         return 0;
     }
 
-    /* 16-bit and 32-bit Shifts & Rotates: uniform shift count fast path, helper fallback if heterogeneous */
+    /* 16-bit and 32-bit Shifts & Rotates: uniform shift count fast path, inline staged per-lane path if heterogeneous */
     if ((xo & 63u) == 4u && (lane == 1 || lane == 2) &&
         (family == 4u || family == 0x104u || family == 0x204u || family == 0x304u) && b->has_ssse3) {
-        if (ctx->nstubs >= X64_MAX_STUBS)
-            return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
         int xd = vr_write(ctx, (int)d);
-        X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        st->insn = in;
         x64_movdqa_xx(b, X64_XMM1, xb);
         vmx_swap_lanes(b, X64_XMM1, (int)n);
         if (lane == 1) {
@@ -1252,7 +1404,7 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         }
         x64_pmovmskb_rx(b, X64_RCX, X64_XMM2);
         x64_cmp_ri32(b, X64_RCX, 0xFFFF);
-        st->jcc1 = x64_jcc_rel32(b, X64_CC_NE);
+        size_t j_het = x64_jcc_rel32(b, X64_CC_NE);
 
         /* Uniform shift: RAX = shift amount (low 4 or 5 bits). Isolate low 32 bits in XMM1! */
         x64_mov_rr32(b, X64_RAX, X64_RAX);
@@ -1283,9 +1435,14 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
             }
             x64_por_xx(b, X64_XMM0, X64_XMM3);
         }
+        size_t j_done = x64_jmp_rel32(b);
+        x64_patch_rel32(b, j_het, b->p);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        vmx_swap_lanes(b, X64_XMM0, (int)n);
+        vmx_emit_var_shift(b, family, lane);
+        x64_patch_rel32(b, j_done, b->p);
         vmx_swap_lanes(b, X64_XMM0, (int)n);
         x64_movdqa_xx(b, xd, X64_XMM0);
-        st->resume = b->p;
         ctx->insns++;
         return 0;
     }
@@ -1531,8 +1688,32 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         return 0;
     }
 
-    /* Vector Float Estimates: vrefp (0x10a), vrsqrtefp (0x14a) */
-    if ((xo == 0x10a || xo == 0x14a) && b->has_ssse3 && b->has_sse41) {
+    /* vrefp (0x10a): 1.0f / b on every input. divps matches the interpreter's NaN propagation (b | quiet bit) and
+     * Inf/zero results; VSCR[NJ] flushes denormal inputs and outputs to signed zero exactly as vf_bits/fv. */
+    if (xo == 0x10a && b->has_ssse3) {
+        int xb = vr_read(ctx, (int)breg);
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, X64_XMM0, xb);
+        x64_pshufb_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(rev32));
+        x64_test_mi32(b, X64_RBP, CPU_OFF(vscr), 0x10000);
+        size_t j_nj0 = x64_jcc_rel32(b, X64_CC_Z);
+        vmx_flush_denorm_f32(b, X64_XMM0, X64_XMM2, X64_XMM3);
+        x64_movdqa_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(one_f32));
+        x64_divps_xx(b, X64_XMM1, X64_XMM0);
+        vmx_flush_denorm_f32(b, X64_XMM1, X64_XMM2, X64_XMM3);
+        size_t j_out = x64_jmp_rel32(b);
+        x64_patch_rel32(b, j_nj0, b->p);
+        x64_movdqa_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(one_f32));
+        x64_divps_xx(b, X64_XMM1, X64_XMM0);
+        x64_patch_rel32(b, j_out, b->p);
+        x64_pshufb_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(rev32));
+        x64_movdqa_xx(b, xd, X64_XMM1);
+        ctx->insns++;
+        return 0;
+    }
+
+    /* Vector Float Estimates: vrsqrtefp (0x14a) */
+    if (xo == 0x14a && b->has_ssse3 && b->has_sse41) {
         if (ctx->nstubs >= X64_MAX_STUBS)
             return -1;
         int xb = vr_read(ctx, (int)breg);
@@ -1580,14 +1761,18 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
 
     /* Vector FMA: vmaddfp (low=46), vnmsubfp (low=47). Hardware FMA3 if available, else SSE2 double + tie guard. */
     if ((low == 46 || low == 47) && b->has_ssse3 && b->has_sse41) {
-        if (ctx->nstubs >= X64_MAX_STUBS)
+        if (!b->has_fma3 && ctx->nstubs >= X64_MAX_STUBS)
             return -1;
         int xa = vr_read(ctx, (int)a);
         int xb = vr_read(ctx, (int)breg);
         int xc = vr_read(ctx, (int)creg);
         int xd = vr_write(ctx, (int)d);
-        X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
-        st->insn = in;
+        X64Stub *st = NULL;
+        size_t j_slow1 = 0, j_slow2 = 0;
+        if (!b->has_fma3) {
+            st = add_stub(ctx, STUB_VMX_HELPER);
+            st->insn = in;
+        }
         x64_movdqa_xx(b, X64_XMM0, xa);
         x64_movdqa_xx(b, X64_XMM1, xb);
         x64_movdqa_xx(b, X64_XMM2, xc);
@@ -1600,7 +1785,10 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         emit_vmx_accum_bad_f32(b, X64_XMM1, X64_XMM5, X64_XMM3, X64_XMM4);
         emit_vmx_accum_bad_f32(b, X64_XMM2, X64_XMM5, X64_XMM3, X64_XMM4);
         x64_ptest_xx(b, X64_XMM5, X64_XMM5);
-        st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
+        if (st)
+            st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
+        else
+            j_slow1 = x64_jcc_rel32(b, X64_CC_NZ);
 
         if (b->has_fma3) {
             if (low == 46) {
@@ -1612,8 +1800,7 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
             x64_pxor_xx(b, X64_XMM5, X64_XMM5);
             emit_vmx_accum_bad_f32(b, X64_XMM0, X64_XMM5, X64_XMM3, X64_XMM4);
             x64_ptest_xx(b, X64_XMM5, X64_XMM5);
-            st->has_jcc2 = 1;
-            st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
+            j_slow2 = x64_jcc_rel32(b, X64_CC_NZ);
             x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
         } else {
             x64_cvtps2pd_xx(b, X64_XMM3, X64_XMM0);
@@ -1657,9 +1844,55 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
             st->jcc2 = x64_jcc_rel32(b, X64_CC_NZ);
         }
 
+        if (b->has_fma3) {
+            /* Inf/NaN/denormal lanes: full vec_float semantics inline (NJ flush, default NaN 0x7fc00000, first NaN
+             * input of a, b, c quieted). */
+            size_t j_fast = x64_jmp_rel32(b);
+            x64_patch_rel32(b, j_slow1, b->p);
+            x64_patch_rel32(b, j_slow2, b->p);
+            x64_movdqa_xx(b, X64_XMM0, xa);
+            x64_movdqa_xx(b, X64_XMM1, xb);
+            x64_movdqa_xx(b, X64_XMM2, xc);
+            x64_pshufb_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(rev32));
+            x64_pshufb_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(rev32));
+            x64_pshufb_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(rev32));
+            x64_test_mi32(b, X64_RBP, CPU_OFF(vscr), 0x10000);
+            size_t j_nj0 = x64_jcc_rel32(b, X64_CC_Z);
+            vmx_flush_denorm_f32(b, X64_XMM0, X64_XMM3, X64_XMM4);
+            vmx_flush_denorm_f32(b, X64_XMM1, X64_XMM3, X64_XMM4);
+            vmx_flush_denorm_f32(b, X64_XMM2, X64_XMM3, X64_XMM4);
+            x64_patch_rel32(b, j_nj0, b->p);
+            x64_movdqa_xx(b, X64_XMM3, X64_XMM0);
+            if (low == 46) {
+                x64_vfmadd213ps_xxx(b, X64_XMM3, X64_XMM2, X64_XMM1);
+            } else {
+                x64_vfmsub213ps_xxx(b, X64_XMM3, X64_XMM2, X64_XMM1);
+                x64_pxor_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(sign32));
+            }
+            x64_test_mi32(b, X64_RBP, CPU_OFF(vscr), 0x10000);
+            size_t j_nj0b = x64_jcc_rel32(b, X64_CC_Z);
+            vmx_flush_denorm_f32(b, X64_XMM3, X64_XMM4, X64_XMM5);
+            x64_patch_rel32(b, j_nj0b, b->p);
+            x64_movdqa_xx(b, X64_XMM4, X64_XMM3);
+            x64_cmpps_xx(b, X64_XMM4, X64_XMM3, 3); /* unordered: NaN result */
+            vmx_splat_eax(b, X64_XMM5, 0x7FC00000u);
+            vmx_blend_mask(b, X64_XMM3, X64_XMM5, X64_XMM4);
+            static const int nan_order[3] = {X64_XMM2, X64_XMM1, X64_XMM0}; /* lowest priority first */
+            for (int i = 0; i < 3; i++) {
+                int v = nan_order[i];
+                x64_movdqa_xx(b, X64_XMM4, v);
+                x64_pand_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(abs32_le));
+                x64_pcmpgtd_xm(b, X64_XMM4, X64_R12, VMX_CONST_OFF(exp32_le));
+                vmx_splat_eax(b, X64_XMM5, 0x00400000u);
+                x64_por_xx(b, X64_XMM5, v);
+                vmx_blend_mask(b, X64_XMM3, X64_XMM5, X64_XMM4);
+            }
+            x64_patch_rel32(b, j_fast, b->p);
+        }
         x64_pshufb_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(rev32));
         x64_movdqa_xx(b, xd, X64_XMM3);
-        st->resume = b->p;
+        if (st)
+            st->resume = b->p;
         ctx->insns++;
         return 0;
     }

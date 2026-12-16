@@ -3133,6 +3133,309 @@ static void test_phase9_agent_fp_vmx(void) {
     }
 }
 
+/* --- Phase 10A: the real panion path (Leopard ___sqrt / _sin FPSCR probes) and the remaining VMX helper exits --- */
+static const uint64_t p10a_fpool[16] = {
+        0x7FF0000000000000ull, /* f16: +Inf (___sqrt f11) */
+        0xFFF0000000000000ull, /* f17: -Inf */
+        0x0010000000000000ull, /* f18: DBL_MIN */
+        0x0000000000000001ull, /* f19: min subnormal */
+        0x8010000000000000ull, /* f20: -DBL_MIN */
+        0x7FEFFFFFFFFFFFFFull, /* f21: DBL_MAX */
+        0x3FF8000000000000ull, /* f22: 1.5 */
+        0x0000000000000000ull, /* f23: +0 */
+        0x8000000000000000ull, /* f24: -0 */
+        0x7FF8000000001234ull, /* f25: QNaN */
+        0x4000000000000000ull, /* f26: 2.0 */
+        0xC008000000000000ull, /* f27: -3.0 */
+        0x3FE0000000000001ull, /* f28: 0.5 + ulp (___sqrt f9) */
+        0x0700000000000000ull, /* f29: ___sqrt tiny addend */
+        0x47F0000000000000ull, /* f30: 2^128 (___sqrt f12) */
+        0x37F0000000000000ull, /* f31: 2^-128 (___sqrt f13) */
+};
+static double g_p10a_x;
+
+static void setup_p10a_fp(CPU *c, uint8_t *ram) {
+    setup_fp_p8(c, ram);
+    for (int i = 0; i < 16; i++)
+        memcpy(&c->fpr[16 + i], &p10a_fpool[i], 8);
+    /* ___sqrt operand and its two single-precision seeds (what the lhzx table + lfs pair produce) */
+    c->fpr[1] = g_p10a_x;
+    c->fpr[2] = (double)(float)sqrt(g_p10a_x);
+    c->fpr[3] = (double)(float)(0.5 / sqrt(g_p10a_x));
+}
+
+static void setup_p10a_fp_rand(CPU *c, uint8_t *ram) {
+    setup_fp_p8(c, ram);
+    for (int i = 0; i < 32; i++)
+        memcpy(&c->fpr[i], &p10a_fpool[xr32() & 15u], 8);
+    c->fpscr = (xr32() & 3u) | ((xr32() & 1u) ? 0x82000000u : 0u) | ((xr32() & 1u) ? 0x00004000u : 0u);
+}
+
+static void setup_p10a_vmx(CPU *c, uint8_t *ram) {
+    setup_fp_p8(c, ram);
+    static const uint32_t vv[24][4] = {
+            {0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u}, /* v0 */
+            {0x00017F80u, 0x81FEFF55u, 0xAA33CC0Fu, 0xF096695Au}, /* v1: signed/unsigned byte edges */
+            {0xFF80017Fu, 0xFFFFFFFFu, 0x80808080u, 0x02FD7E81u}, /* v2: byte multipliers */
+            {0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x12345678u}, /* v3: accumulators (wrap) */
+            {0x01040710u, 0x13161A1Du, 0xF8FA0B0Eu, 0x21AF3CC5u}, /* v4: heterogeneous byte counts + high bits */
+            {0x0000FFF1u, 0x0010000Fu, 0x80070008u, 0x7FF20003u}, /* v5: heterogeneous halfword counts */
+            {0x00000000u, 0xFFFFFFE1u, 0x0000001Fu, 0x80000010u}, /* v6: heterogeneous word counts */
+            {0x01FFFFFFu, 0x00808080u, 0xFF123456u, 0x80000000u}, /* v7: vpkpx pixels */
+            {0x7F7F7F7Fu, 0x00F8F8F8u, 0x01070707u, 0xFEDCBA98u}, /* v8: vpkpx pixels */
+            {0x00000005u, 0x00000005u, 0x00000005u, 0x00000005u}, /* v9: uniform count 5 */
+            {0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u}, /* v10: +-0, +-Inf */
+            {0x7FC01234u, 0x7F800001u, 0x00000001u, 0x807FFFFFu}, /* v11: QNaN, SNaN, +-denormal */
+            {0x7F000000u, 0xFF000000u, 0x7E800000u, 0x3FC00000u}, /* v12: +-2^127, 2^126, 1.5 */
+            {0x00800000u, 0x00400000u, 0x40400000u, 0xBE800000u}, /* v13: FLT_MIN, denormal, 3, -0.25 */
+            {0xFFC0ABCDu, 0x3F800000u, 0x7F7FFFFFu, 0x1F800000u}, /* v14: -QNaN, 1, FLT_MAX, 2^-64 */
+            {0x1F800000u, 0x3F000000u, 0xBF800000u, 0x7F800000u}, /* v15: 2^-64, 0.5, -1, +Inf */
+            {0x7FA00000u, 0x00000000u, 0x80000000u, 0x00800000u}, /* v16: SNaN, +0, -0, FLT_MIN */
+            {0x3F000000u, 0x3F000000u, 0x80800000u, 0x00FFFFFFu}, /* v17: 0.5, 0.5, -FLT_MIN, ~2*FLT_MIN */
+            {0x5F800000u, 0xDF800000u, 0x7FC00000u, 0x3F800001u}, /* v18: 2^64, -2^64, QNaN, 1+ulp */
+    };
+    for (int r = 0; r < 19; r++)
+        for (int l = 0; l < 4; l++)
+            wbe32(c->vr[r] + 4 * l, vv[r][l]);
+}
+
+static void setup_p10a_vmx_rand(CPU *c, uint8_t *ram) {
+    setup_fp_p8(c, ram);
+    static const uint32_t pool32[24] = {
+            0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC01234u, 0x7F800001u, 0xFFC0ABCDu, 0x00000001u,
+            0x807FFFFFu, 0x00800000u, 0x80800000u, 0x00400000u, 0x7F7FFFFFu, 0x7F000000u, 0x1F800000u, 0x20000000u,
+            0x3F800000u, 0xBF800000u, 0x3F000000u, 0x40400000u, 0x5F800000u, 0x3F800001u, 0x00FFFFFFu, 0x34000000u,
+    };
+    c->vscr = (xr32() & 1u) ? 0x10000u : 0u;
+    for (int v = 0; v < 32; v++)
+        for (int l = 0; l < 4; l++)
+            wbe32(c->vr[v] + 4 * l, (xr32() & 3u) ? pool32[xr32() % 24u] : xr32());
+}
+
+static void test_phase10a_real_panion(void) {
+    g_p8_vscr = 0u;
+    g_p10a_x = 2.0;
+
+    /* 1. Double FP fast path with +-Inf operands (no invalid case: exact +-Inf, FPRF 0x05/0x09, no flags), invalid
+     *    cases (helper), x/0 and overflow (helper), zero-factor FMA with DBL_MIN/subnormal/DBL_MAX addends (the
+     *    Leopard _sin probe), across RN=0..3, XX=0/1, Rc=0/1, and with VE/ZE enables (fast path off). */
+    static const uint32_t ens[3] = {0u, 0x80u, 0x10u};
+    for (int en = 0; en < 3; en++) {
+        for (int rn = 0; rn < 4; rn++) {
+            for (int xx = 0; xx <= 1; xx++) {
+                for (int rc = 0; rc <= 1; rc++) {
+                    if (en && (rn || rc))
+                        continue;
+                    g_p8_fpscr = (uint32_t)rn | (xx ? 0x82000000u : 0u) | ens[en];
+                    const uint32_t inf_prog[] = {
+                            insn_a(63, 0, 16, 22, 0, 21, rc),  /* fadd   +Inf + 1.5 */
+                            insn_a(63, 1, 16, 17, 0, 21, rc),  /* fadd   +Inf + -Inf (VXISI) */
+                            insn_a(63, 2, 17, 22, 0, 20, rc),  /* fsub   -Inf - 1.5 */
+                            insn_a(63, 3, 16, 16, 0, 20, rc),  /* fsub   +Inf - +Inf (VXISI) */
+                            insn_a(63, 4, 16, 0, 27, 25, rc),  /* fmul   +Inf * -3 */
+                            insn_a(63, 5, 16, 0, 23, 25, rc),  /* fmul   +Inf * +0 (VXIMZ) */
+                            insn_a(63, 6, 22, 16, 0, 18, rc),  /* fdiv   1.5 / +Inf = +0 */
+                            insn_a(63, 7, 17, 27, 0, 18, rc),  /* fdiv   -Inf / -3 = +Inf */
+                            insn_a(63, 8, 16, 17, 0, 18, rc),  /* fdiv   Inf / Inf (VXIDI) */
+                            insn_a(63, 9, 22, 23, 0, 18, rc),  /* fdiv   1.5 / +0 (ZX) */
+                            insn_a(63, 10, 21, 0, 26, 25, rc), /* fmul   DBL_MAX * 2 (OX) */
+                            insn_a(63, 11, 23, 19, 22, 29, rc),/* fmadd  0 * 1.5 + subnormal */
+                            insn_a(63, 12, 22, 18, 23, 29, rc),/* fmadd  1.5 * 0 + DBL_MIN */
+                            insn_a(63, 13, 23, 20, 27, 28, rc),/* fmsub  0 * -3 - -DBL_MIN */
+                            insn_a(63, 14, 16, 26, 22, 31, rc),/* fnmadd -(Inf * 1.5 + 2) */
+                            insn_a(63, 15, 22, 16, 16, 30, rc),/* fnmsub -(1.5 * Inf - Inf) (VXISI) */
+                            insn_a(63, 0, 16, 17, 22, 29, rc), /* fmadd  Inf * 1.5 + -Inf (VXISI) */
+                            insn_a(63, 1, 25, 26, 22, 29, rc), /* fmadd  NaN * 1.5 + 2 */
+                            insn_a(63, 2, 23, 19, 24, 30, rc), /* fnmsub -(0 * -0 - subnormal) */
+                            insn_a(63, 3, 31, 20, 23, 29, rc), /* fmadd  2^-128 * 0 + -DBL_MIN */
+                            insn_a(63, 4, 23, 24, 27, 29, rc), /* fmadd  0 * -3 + -0 = -0 */
+                            insn_a(63, 5, 28, 29, 16, 29, rc), /* fmadd  (0.5+ulp) * Inf + tiny (___sqrt) */
+                            insn_a(63, 6, 16, 29, 23, 29, rc), /* fmadd  Inf * 0 + tiny (VXIMZ) */
+                            insn_a(63, 7, 22, 16, 22, 31, rc), /* fnmadd -(1.5 * 1.5 + Inf) */
+                            insn_a(63, 8, 17, 0, 17, 25, rc),  /* fmul   -Inf * -Inf */
+                            insn_a(63, 9, 16, 25, 0, 21, rc),  /* fadd   Inf + NaN */
+                            insn_a(63, 10, 21, 21, 0, 21, rc), /* fadd   DBL_MAX + DBL_MAX (OX) */
+                            insn_a(63, 11, 19, 19, 0, 20, rc), /* fsub   subnormal - subnormal */
+                            insn_a(63, 12, 18, 0, 31, 25, rc), /* fmul   DBL_MIN * 2^-128 (UX) */
+                            insn_a(63, 13, 23, 21, 26, 29, rc),/* fmadd  0 * 2 + DBL_MAX */
+                            insn_a(59, 14, 16, 22, 0, 21, rc), /* fadds  +Inf + 1.5 */
+                            insn_a(59, 15, 16, 0, 27, 25, rc), /* fmuls  +Inf * -3 */
+                            insn_a(59, 0, 23, 19, 22, 29, rc), /* fmadds 0 * 1.5 + subnormal */
+                            insn_x(63, 14, 0, 0, 583, 0),      /* mffs */
+                    };
+                    char lbl[48];
+                    snprintf(lbl, sizeof lbl, "p10a_fp_inf_en%d_rn%d_xx%d_rc%d", en, rn, xx, rc);
+                    run_diff(lbl, inf_prog, sizeof inf_prog / sizeof inf_prog[0], setup_p10a_fp, 1);
+                    /* Each op alone, with its own FPRF/FX/FR/FI observed by an mffs right after it */
+                    for (size_t k = 0; k + 1 < sizeof inf_prog / sizeof inf_prog[0]; k++) {
+                        uint32_t d = (inf_prog[k] >> 21) & 31u;
+                        const uint32_t one[2] = {inf_prog[k], insn_x(63, (d + 1u) & 15u, 0, 0, 583, 0)};
+                        snprintf(lbl, sizeof lbl, "p10a_fp_inf_en%d_rn%d_xx%d_rc%d_op%02zu", en, rn, xx, rc, k);
+                        run_diff(lbl, one, 2, setup_p10a_fp, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Leopard libSystem ___sqrt transcribed (the sqrtf path panion takes): save FPSCR, 2^-128*2^128 probe,
+     *    mtfsf 255 (clear), (0.5+ulp)*Inf+tiny probe, range fcmpu, Newton body, mtfsf 255 restore, final fmadd. */
+    static const uint32_t sq_fpscr[4] = {0u, 0x82000000u, 0x00000001u, 0x82004003u};
+    static const double sq_x[4] = {2.0, 0.3, 1e10, 123456.789};
+    for (int fi = 0; fi < 4; fi++) {
+        for (int xi = 0; xi < 4; xi++) {
+            g_p8_fpscr = sq_fpscr[fi];
+            g_p10a_x = sq_x[xi];
+            const uint32_t sqrt_prog[] = {
+                    insn_x(63, 15, 0, 0, 583, 0),                               /* mffs f15 (saved f31) */
+                    insn_x(63, 13, 0, 31, 72, 0),                               /* fmr f13, 2^-128 */
+                    insn_x(63, 12, 0, 30, 72, 0),                               /* fmr f12, 2^128 */
+                    insn_x(63, 0, 0, 23, 72, 0),                                /* fmr f0, +0 */
+                    insn_a(63, 13, 13, 0, 12, 29, 0),                           /* fmadd 13,13,12,0 */
+                    (63u << 26) | (0xFFu << 17) | (0u << 11) | (711u << 1),     /* mtfsf 255, f0 */
+                    insn_x(63, 9, 0, 28, 72, 0),                                /* fmr f9, 0.5+ulp */
+                    insn_x(63, 0, 0, 29, 72, 0),                                /* fmr f0, tiny */
+                    insn_x(63, 11, 0, 16, 72, 0),                               /* fmr f11, +Inf */
+                    insn_a(63, 0, 9, 0, 11, 29, 0),                             /* fmadd 0,9,11,0 */
+                    insn_x(63, 0, 0, 31, 72, 0),                                /* fmr f0, 2^-128 */
+                    insn_x(63, 7u << 2, 1, 0, 0, 0),                            /* fcmpu cr7, f1, f0 */
+                    insn_x(63, 7u << 2, 1, 12, 0, 0),                           /* fcmpu cr7, f1, f12 */
+                    insn_x(63, 11, 0, 2, 72, 0),                                /* fmr f11, sqrt seed (lfs) */
+                    insn_x(63, 0, 0, 3, 72, 0),                                 /* fmr f0, rsqrt/2 seed (lfs) */
+                    insn_a(63, 12, 11, 1, 11, 30, 0),                           /* fnmsub 12,11,11,1 */
+                    insn_a(63, 12, 0, 11, 12, 29, 0),                           /* fmadd 12,0,12,11 */
+                    insn_a(63, 13, 0, 9, 12, 30, 0),                            /* fnmsub 13,0,12,9 */
+                    insn_a(63, 11, 12, 1, 12, 30, 0),                           /* fnmsub 11,12,12,1 */
+                    insn_a(63, 10, 0, 0, 0, 21, 0),                             /* fadd 10,0,0 */
+                    insn_a(63, 13, 13, 0, 10, 29, 0),                           /* fmadd 13,13,10,0 */
+                    insn_a(63, 11, 13, 12, 11, 29, 0),                          /* fmadd 11,13,11,12 */
+                    insn_a(63, 10, 13, 13, 0, 21, 0),                           /* fadd 10,13,13 */
+                    insn_a(63, 0, 13, 9, 11, 30, 0),                            /* fnmsub 0,13,11,9 */
+                    insn_a(63, 12, 11, 1, 11, 30, 0),                           /* fnmsub 12,11,11,1 */
+                    insn_a(63, 0, 0, 13, 10, 29, 0),                            /* fmadd 0,0,10,13 */
+                    insn_a(63, 12, 0, 11, 12, 29, 0),                           /* fmadd 12,0,12,11 */
+                    insn_a(63, 13, 0, 0, 0, 21, 0),                             /* fadd 13,0,0 */
+                    insn_a(63, 10, 0, 9, 12, 30, 0),                            /* fnmsub 10,0,12,9 */
+                    insn_a(63, 11, 12, 1, 12, 30, 0),                           /* fnmsub 11,12,12,1 */
+                    insn_a(63, 10, 10, 0, 13, 29, 0),                           /* fmadd 10,10,13,0 */
+                    (63u << 26) | (0xFFu << 17) | (15u << 11) | (711u << 1),    /* mtfsf 255, f15 */
+                    insn_a(63, 1, 10, 12, 11, 29, 0),                           /* fmadd 1,10,11,12 */
+                    insn_x(63, 1, 0, 1, 12, 0),                                 /* frsp (sqrtf) */
+                    insn_x(63, 14, 0, 0, 583, 0),                               /* mffs f14 */
+            };
+            char lbl[48];
+            snprintf(lbl, sizeof lbl, "p10a_leopard_sqrt_f%d_x%d", fi, xi);
+            run_diff(lbl, sqrt_prog, sizeof sqrt_prog / sizeof sqrt_prog[0], setup_p10a_fp, 1);
+        }
+    }
+
+    /* 3. Random double/single arithmetic over +-Inf/+-0/DBL_MIN/subnormal/NaN/DBL_MAX/2^+-128 operands */
+    for (int iter = 0; iter < 400; iter++) {
+        uint32_t prog[40];
+        size_t n = 0;
+        static const uint32_t xos[8] = {18, 20, 21, 25, 28, 29, 30, 31};
+        while (n < 32) {
+            uint32_t xo = xos[xr32() & 7u], op = (xr32() & 3u) ? 63u : 59u;
+            uint32_t fd = xr32() & 31u, fa = xr32() & 31u, fb = xr32() & 31u, fc = xr32() & 31u;
+            int rc = (int)(xr32() & 1u);
+            prog[n++] = insn_a(op, fd, fa, xo == 25 ? 0 : fb, (xo == 25 || xo >= 28) ? fc : 0, xo, rc);
+            if (xr32() & 1u)
+                prog[n++] = insn_x(63, (fd + 1u + (xr32() & 3u)) & 31u, 0, 0, 583, 0);
+        }
+        prog[n++] = insn_x(63, 0, 0, 0, 583, 0);
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p10a_fp_rand_%03d", iter);
+        run_diff(lbl, prog, n, setup_p10a_fp_rand, 1);
+    }
+
+    /* 4. vmsummbm/vmsumubm (byte edges, wrapping accumulators, aliasing), vpkpx, heterogeneous per-lane shifts and
+     *    rotates on bytes/halfwords/words (all four families, d==a / d==b aliasing), and the uniform path. */
+    for (int nj = 0; nj <= 1; nj++) {
+        g_p8_vscr = nj ? 0x10000u : 0u;
+        g_p8_fpscr = 0u;
+        const uint32_t vint_prog[] = {
+                insn_va(20, 1, 2, 3, 37),     /* vmsummbm */
+                insn_va(21, 1, 2, 3, 36),     /* vmsumubm */
+                insn_va(22, 2, 1, 22, 37),    /* vmsummbm (c = stale d) */
+                insn_va(23, 3, 3, 3, 36),     /* vmsumubm a==b==c */
+                insn_v(24, 7, 8, 0x30E, 0),   /* vpkpx */
+                insn_v(25, 8, 7, 0x30E, 0),   /* vpkpx swapped */
+                insn_v(26, 1, 4, 0x104, 0),   /* vslb */
+                insn_v(27, 1, 4, 0x204, 0),   /* vsrb */
+                insn_v(28, 1, 4, 0x304, 0),   /* vsrab */
+                insn_v(29, 1, 4, 0x004, 0),   /* vrlb */
+                insn_v(30, 2, 5, 0x144, 0),   /* vslh */
+                insn_v(31, 2, 5, 0x244, 0),   /* vsrh */
+                insn_v(19, 2, 5, 0x344, 0),   /* vsrah */
+                insn_v(18, 2, 5, 0x044, 0),   /* vrlh */
+                insn_v(17, 3, 6, 0x184, 0),   /* vslw */
+                insn_v(16, 3, 6, 0x284, 0),   /* vsrw */
+                insn_v(15, 3, 6, 0x384, 0),   /* vsraw */
+                insn_v(14, 3, 6, 0x084, 0),   /* vrlw */
+                insn_v(13, 2, 9, 0x284, 0),   /* vsrw uniform */
+                insn_v(4, 1, 4, 0x004, 0),    /* vrlb d==b */
+                insn_v(1, 1, 5, 0x344, 0),    /* vsrah d==a */
+                insn_v(6, 6, 6, 0x084, 0),    /* vrlw d==a==b */
+                insn_v(7, 7, 7, 0x30E, 0),    /* vpkpx d==a==b */
+                insn_va(3, 3, 2, 3, 37),      /* vmsummbm d==a==c */
+        };
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p10a_vmx_int_nj%d", nj);
+        run_diff(lbl, vint_prog, sizeof vint_prog / sizeof vint_prog[0], setup_p10a_vmx, 1);
+
+        /* 5. vrefp on +-0/+-Inf/QNaN/SNaN/denormals/2^127/2^126 and vmaddfp/vnmsubfp with Inf/NaN (input priority
+         *    a, b, c), Inf*0, Inf-Inf, denormal inputs, denormal/overflowing results, signed zeros; NJ=0 and NJ=1. */
+        const uint32_t vfp_prog[] = {
+                insn_v(19, 0, 10, 0x10A, 0),    /* vrefp +-0, +-Inf */
+                insn_v(20, 0, 11, 0x10A, 0),    /* vrefp NaNs, denormals */
+                insn_v(21, 0, 12, 0x10A, 0),    /* vrefp 2^127 -> denormal */
+                insn_v(22, 0, 13, 0x10A, 0),    /* vrefp FLT_MIN, denormal */
+                insn_v(23, 0, 14, 0x10A, 0),    /* vrefp -QNaN, FLT_MAX */
+                insn_va(24, 10, 11, 12, 46),    /* vmaddfp Inf/NaN mix */
+                insn_va(25, 11, 10, 14, 46),    /* vmaddfp NaN priority */
+                insn_va(26, 13, 13, 15, 46),    /* vmaddfp denormal products */
+                insn_va(27, 12, 15, 12, 46),    /* vmaddfp overflow */
+                insn_va(28, 14, 11, 13, 47),    /* vnmsubfp NaN priority */
+                insn_va(29, 10, 10, 10, 47),    /* vnmsubfp Inf*Inf - Inf */
+                insn_va(30, 17, 16, 13, 46),    /* vmaddfp FLT_MIN*0.5 -> denormal; SNaN addend */
+                insn_va(31, 17, 16, 17, 47),    /* vnmsubfp denormal result, signed zero */
+                insn_va(9, 18, 16, 18, 46),     /* vmaddfp 2^64*2^64 */
+                insn_va(8, 16, 0, 16, 47),      /* vnmsubfp SNaN a, +-0 */
+                insn_va(7, 15, 18, 14, 46),     /* vmaddfp */
+                insn_va(6, 16, 18, 11, 47),     /* vnmsubfp three NaNs in lane 0 */
+                insn_va(1, 2, 3, 4, 46),        /* vmaddfp random bits */
+                insn_va(5, 5, 5, 5, 47),        /* vnmsubfp d==a==b==c */
+                insn_v(4, 0, 4, 0x10A, 0),      /* vrefp d==b */
+                insn_va(2, 17, 2, 13, 46),      /* vmaddfp normal fast path */
+        };
+        snprintf(lbl, sizeof lbl, "p10a_vmx_fp_nj%d", nj);
+        run_diff(lbl, vfp_prog, sizeof vfp_prog / sizeof vfp_prog[0], setup_p10a_vmx, 1);
+    }
+
+    /* 6. Random mixes of the newly inlined VMX opcodes over special-value pools, NJ random */
+    static const uint32_t vx_ops[] = {0x104, 0x204, 0x304, 0x004, 0x144, 0x244, 0x344, 0x044,
+                                      0x184, 0x284, 0x384, 0x084, 0x30E, 0x10A};
+    for (int iter = 0; iter < 400; iter++) {
+        uint32_t prog[24];
+        size_t n = 0;
+        while (n < 20) {
+            uint32_t vd = xr32() & 31u, va = xr32() & 31u, vb = xr32() & 31u, vc = xr32() & 31u;
+            uint32_t pick = xr32() % 4u;
+            if (pick < 2) {
+                prog[n++] = insn_v(vd, va, vb, vx_ops[xr32() % (sizeof vx_ops / sizeof vx_ops[0])], 0);
+            } else {
+                static const uint32_t lows[4] = {36u, 37u, 46u, 47u};
+                prog[n++] = insn_va(vd, va, vb, vc, lows[xr32() & 3u]);
+            }
+        }
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p10a_vmx_rand_%03d", iter);
+        run_diff(lbl, prog, n, setup_p10a_vmx_rand, 1);
+    }
+    g_p8_vscr = 0u;
+    g_p8_fpscr = 0u;
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -3696,6 +3999,249 @@ static void run_bench_mode(int mode) {
         if (mode != 0)
             pt_hv_stats();
     }
+    /* 8. panion-sqrt: the sqrtf() panion.c really executes on Leopard - libSystem ___sqrt (0x1c840) through a dyld
+     *    bctr stub: PIC bcl, FPSCR save (mffs), 2^-128*2^128 probe, mtfsf 255 clear, the (0.5+ulp)*Inf+tiny probe
+     *    (helper exit before Phase 10A), range fcmpu/bf, integer exponent/table seed (host-computed table),
+     *    lfs seeds, the 16-op FMA Newton body, mtfsf 255 restore and final fmadd; then frsp/stfs in the caller. */
+    {
+        uint32_t main_pc = 0x10000u, stub_pc = 0x10800u, sqrt_pc = 0x10900u;
+        uint32_t stack_ea = 0x00200000u, const_ea = 0x00220000u, table_ea = 0x00221000u;
+        uint32_t in_ea = 0x00240000u, out_ea = 0x00250000u;
+        memset(ram, 0, 0x400000u);
+        memset(c, 0, sizeof *c);
+        c->mem = ram;
+        c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+        c->npreg = 1;
+        c->sys = 1;
+        c->spr[287] = 0x80030102u;
+        c->msr = MSR_FP | MSR_VEC;
+        c->fpscr = 0u;
+        static const uint64_t sq_consts[6] = {0x7FF0000000000000ull, 0x47F0000000000000ull, 0ull,
+                                              0x37F0000000000000ull, 0x3FE0000000000001ull, 0x0700000000000000ull};
+        for (int i = 0; i < 6; i++) {
+            wbe32(ram + const_ea + 8 * i, (uint32_t)(sq_consts[i] >> 32));
+            wbe32(ram + const_ea + 8 * i + 4, (uint32_t)sq_consts[i]);
+        }
+        wbe32(ram + const_ea + 56, sqrt_pc);
+        /* Seed table indexed by (exponent lsb, top 8 mantissa bits): {sqrt, 0.5/sqrt} of the bucket midpoint */
+        for (uint32_t i = 0; i < 512u; i++) {
+            double m = 1.0 + ((double)(i & 255u) + 0.5) / 256.0;
+            if (!(i & 256u))
+                m *= 2.0;
+            float g = (float)sqrt(m), y = (float)(0.5 / sqrt(m));
+            uint32_t gb, yb;
+            memcpy(&gb, &g, 4);
+            memcpy(&yb, &y, 4);
+            wbe32(ram + table_ea + 8 * i, gb);
+            wbe32(ram + table_ea + 8 * i + 4, yb);
+        }
+        float xs[1024];
+        for (int i = 0; i < 1024; i++) {
+            xs[i] = (float)(0.01 + (double)i * 9.765625 + (double)(i % 7) * 0.013);
+            uint32_t xb;
+            memcpy(&xb, &xs[i], 4);
+            wbe32(ram + in_ea + 4 * i, xb);
+        }
+
+        const uint32_t stub_code[] = {
+                insn_mfspr(0, 8),
+                insn_bc(20, 31, 4, 0, 1),
+                insn_mfspr(11, 8),
+                insn_mtspr(8, 0),
+                insn_d(32, 12, 22, 56), /* lwz r12, 56(r22) */
+                insn_mtspr(9, 12),      /* mtctr r12 */
+                insn_xl(20, 0, 528, 0), /* bctr */
+        };
+        write_insns(ram, stub_pc, stub_code, sizeof stub_code / sizeof stub_code[0]);
+
+        uint32_t pic = sqrt_pc + 16u; /* address after bcl */
+        uint32_t tdelta = table_ea - pic;
+        uint32_t sq[96];
+        size_t sn = 0;
+        sq[sn++] = insn_mfspr(0, 8);                /* mflr r0 */
+        sq[sn++] = insn_d(36, 31, 1, -12);          /* stw r31, -12(r1) */
+        sq[sn++] = insn_d(54, 31, 1, -8);           /* stfd f31, -8(r1) */
+        sq[sn++] = insn_bc(20, 31, 4, 0, 1);        /* bcl 20,31,$+4 */
+        sq[sn++] = insn_mfspr(31, 8);               /* mflr r31 */
+        sq[sn++] = insn_d(36, 0, 1, 8);             /* stw r0, 8(r1) */
+        sq[sn++] = insn_d(14, 0, 0, 0);             /* li r0, 0 */
+        sq[sn++] = insn_d(37, 1, 1, -128);          /* stwu r1, -128(r1) */
+        sq[sn++] = insn_d(50, 11, 22, 0);           /* lfd f11, +Inf */
+        sq[sn++] = insn_d(36, 0, 1, 76);            /* stw r0, 76(r1) */
+        sq[sn++] = insn_d(36, 0, 1, 84);            /* stw r0, 84(r1) */
+        sq[sn++] = insn_d(54, 1, 1, 64);            /* stfd f1, 64(r1) */
+        sq[sn++] = insn_x(63, 31, 0, 0, 583, 0);    /* mffs f31 */
+        sq[sn++] = insn_d(50, 12, 22, 8);           /* lfd f12, 2^128 */
+        sq[sn++] = insn_d(50, 0, 22, 16);           /* lfd f0, 0.0 */
+        sq[sn++] = insn_d(50, 13, 22, 24);          /* lfd f13, 2^-128 */
+        sq[sn++] = insn_a(63, 13, 13, 0, 12, 29, 0);/* fmadd f13, f13, f12, f0 */
+        sq[sn++] = (63u << 26) | (0xFFu << 17) | (0u << 11) | (711u << 1); /* mtfsf 255, f0 */
+        sq[sn++] = insn_d(50, 9, 22, 32);           /* lfd f9, 0.5+ulp */
+        sq[sn++] = insn_d(50, 0, 22, 40);           /* lfd f0, tiny */
+        sq[sn++] = insn_a(63, 0, 9, 0, 11, 29, 0);  /* fmadd f0, f9, f11, f0 (the +Inf probe) */
+        sq[sn++] = insn_d(50, 0, 22, 24);           /* lfd f0, 2^-128 */
+        sq[sn++] = insn_x(63, 7u << 2, 1, 0, 0, 0); /* fcmpu cr7, f1, f0 */
+        size_t bf1 = sn++;                          /* bf 29, out */
+        sq[sn++] = insn_x(63, 7u << 2, 1, 12, 0, 0);/* fcmpu cr7, f1, f12 */
+        size_t bf2 = sn++;                          /* bf 28, out */
+        sq[sn++] = insn_d(32, 3, 1, 64);            /* lwz r3, 64(r1) (high word of x) */
+        sq[sn++] = insn_rlw(21, 3, 4, 23, 20, 28, 0);/* rlwinm r4, r3, 23, 20, 28: ((hi >> 12) & 0x1ff) << 3 */
+        sq[sn++] = insn_rlw(21, 3, 5, 12, 21, 31, 0);/* rlwinm r5, r3, 12, 21, 31: biased exponent */
+        sq[sn++] = insn_d(14, 5, 5, -1023);         /* addi r5, r5, -1023 */
+        sq[sn++] = insn_x(31, 5, 5, 1, 824, 0);     /* srawi r5, r5, 1 */
+        sq[sn++] = insn_rlw(21, 5, 5, 23, 0, 8, 0); /* slwi r5, r5, 23 */
+        sq[sn++] = insn_d(15, 7, 31, (int16_t)((tdelta + 0x8000u) >> 16)); /* addis r7, r31, ha(table) */
+        sq[sn++] = insn_d(14, 7, 7, (int16_t)(tdelta & 0xFFFFu));          /* addi r7, r7, lo(table) */
+        sq[sn++] = insn_x(31, 6, 7, 4, 23, 0);      /* lwzx r6, r7, r4 */
+        sq[sn++] = insn_xo(6, 6, 5, 0, 266, 0);     /* add r6, r6, r5 */
+        sq[sn++] = insn_d(36, 6, 1, 56);            /* stw r6, 56(r1) */
+        sq[sn++] = insn_d(14, 4, 4, 4);             /* addi r4, r4, 4 */
+        sq[sn++] = insn_x(31, 6, 7, 4, 23, 0);      /* lwzx r6, r7, r4 */
+        sq[sn++] = insn_xo(6, 5, 6, 0, 40, 0);      /* subf r6, r5, r6 */
+        sq[sn++] = insn_d(36, 6, 1, 60);            /* stw r6, 60(r1) */
+        sq[sn++] = insn_d(48, 11, 1, 56);           /* lfs f11, 56(r1) */
+        sq[sn++] = insn_d(48, 0, 1, 60);            /* lfs f0, 60(r1) */
+        static const uint8_t nb[16][5] = {
+                {12, 11, 1, 11, 30}, {12, 0, 11, 12, 29}, {13, 0, 9, 12, 30}, {11, 12, 1, 12, 30},
+                {10, 0, 0, 0, 21},   {13, 13, 0, 10, 29}, {11, 13, 12, 11, 29}, {10, 13, 13, 0, 21},
+                {0, 13, 9, 11, 30},  {12, 11, 1, 11, 30}, {0, 0, 13, 10, 29}, {12, 0, 11, 12, 29},
+                {13, 0, 0, 0, 21},   {10, 0, 9, 12, 30},  {11, 12, 1, 12, 30}, {10, 10, 0, 13, 29},
+        };
+        for (int i = 0; i < 16; i++)
+            sq[sn++] = insn_a(63, nb[i][0], nb[i][1], nb[i][2], nb[i][3], nb[i][4], 0);
+        sq[sn++] = (63u << 26) | (0xFFu << 17) | (31u << 11) | (711u << 1); /* mtfsf 255, f31 */
+        sq[sn++] = insn_a(63, 1, 10, 12, 11, 29, 0);/* fmadd f1, f10, f11, f12 */
+        size_t ret = sn;
+        sq[sn++] = insn_d(14, 1, 1, 128);           /* addi r1, r1, 128 */
+        sq[sn++] = insn_d(32, 0, 1, 8);             /* lwz r0, 8(r1) */
+        sq[sn++] = insn_mtspr(8, 0);                /* mtlr r0 */
+        sq[sn++] = insn_d(32, 31, 1, -12);          /* lwz r31, -12(r1) */
+        sq[sn++] = insn_d(50, 31, 1, -8);           /* lfd f31, -8(r1) */
+        sq[sn++] = insn_xl(20, 0, 16, 0);           /* blr */
+        size_t out = sn;
+        sq[sn++] = (63u << 26) | (0xFFu << 17) | (31u << 11) | (711u << 1); /* mtfsf 255, f31 */
+        sq[sn] = insn_b(-4 * (int32_t)(sn - ret), 0, 0); sn++;             /* b ret */
+        sq[bf1] = insn_bc(4, 29, 4 * (int32_t)(out - bf1), 0, 0);
+        sq[bf2] = insn_bc(4, 28, 4 * (int32_t)(out - bf2), 0, 0);
+        write_insns(ram, sqrt_pc, sq, sn);
+
+        uint32_t n_calls = (mode == 0) ? 2000u : 62600u;
+        uint32_t main_code[16];
+        size_t mn = 0;
+        size_t mloop = mn;
+        main_code[mn++] = insn_x(31, 1, 24, 18, 535, 0);                                      /* lfsx f1, r24, r18 */
+        main_code[mn] = insn_b((int32_t)(stub_pc - (main_pc + 4 * (uint32_t)mn)), 0, 1); mn++; /* bl sqrtf stub */
+        main_code[mn++] = insn_x(63, 1, 0, 1, 12, 0);                                         /* frsp f1, f1 */
+        main_code[mn++] = insn_x(31, 1, 23, 18, 663, 0);                                      /* stfsx f1, r23, r18 */
+        main_code[mn++] = insn_d(14, 18, 18, 4);                                              /* addi r18, r18, 4 */
+        main_code[mn++] = insn_rlw(21, 18, 18, 0, 20, 29, 0);                                 /* r18 &= 0xffc */
+        main_code[mn++] = insn_d(14, 17, 17, -1);                                             /* addi r17, r17, -1 */
+        main_code[mn++] = insn_d(11, 0, 17, 0);                                               /* cmpwi r17, 0 */
+        main_code[mn] = insn_bc(4, 2, -4 * (int32_t)(mn - mloop), 0, 0); mn++;                /* bne loop */
+        write_insns_halt(ram, main_pc, main_code, mn);
+
+        c->gpr[1] = stack_ea;
+        c->gpr[17] = n_calls;
+        c->gpr[18] = 0;
+        c->gpr[22] = const_ea;
+        c->gpr[23] = out_ea;
+        c->gpr[24] = in_ea;
+        c->pc = main_pc;
+        if (mode != 0)
+            pt_x64_jit_flush();
+        t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == 0) {
+            while (!c->halted)
+                interp_step(c);
+        } else {
+            jit_run(c);
+        }
+        t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dt = (double)(t_end - t_start) / 1e9;
+        uint64_t h = 1469598103934665603ull;
+        unsigned bad = 0;
+        for (int i = 0; i < 1024; i++) {
+            uint32_t ob = be32(ram + out_ea + 4 * i), rb;
+            float r = sqrtf(xs[i]);
+            memcpy(&rb, &r, 4);
+            bad += (ob != rb);
+            h = (h ^ ob) * 1099511628211ull;
+        }
+        fprintf(stderr,
+                "BENCH panion-sqrt [%s]: insns=%llu time=%.4fs mips=%.1f calls=%u us/call=%.3f hash=%016llx "
+                "sqrtf_mismatch=%u fpscr=%08x\n",
+                mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"), (unsigned long long)c->icount, dt,
+                (double)c->icount / (dt * 1e6), n_calls, dt * 1e6 / (double)n_calls, (unsigned long long)h, bad,
+                c->fpscr);
+        if (mode != 0)
+            pt_hv_stats();
+    }
+    /* 9. vmx-p10a: the top "VMX interpreter" xo of the live Antiochus session (vmsummbm, vslb/vrlb with per-lane
+     *    counts, vsrw, vpkpx) and a vrefp + vnmsubfp/vmaddfp Newton vec_div over a zero lane (Inf intermediates). */
+    {
+        uint32_t main_pc = 0x10000u;
+        memset(ram, 0, 0x100000u);
+        memset(c, 0, sizeof *c);
+        c->mem = ram;
+        c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+        c->npreg = 1;
+        c->sys = 1;
+        c->spr[287] = 0x80030102u;
+        c->msr = MSR_FP | MSR_VEC;
+        static const uint32_t vinit[9][4] = {
+                {0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u}, /* v0: 1.0 */
+                {0x00017F80u, 0x81FEFF55u, 0xAA33CC0Fu, 0xF096695Au}, /* v1 */
+                {0xFF80017Fu, 0x7F7F7F7Fu, 0x80808080u, 0x02FD7E81u}, /* v2 */
+                {0x7FFFFFFFu, 0x80000000u, 0x00001234u, 0x12345678u}, /* v3 */
+                {0x01020304u, 0x05060701u, 0x02030405u, 0x06070102u}, /* v4: per-lane byte counts */
+                {0x00000000u, 0x40000000u, 0x3F000000u, 0x41200000u}, /* v5: 0, 2, 0.5, 10 */
+                {0x00000001u, 0x00000007u, 0x0000000Du, 0x00000013u}, /* v6: per-lane word counts */
+                {0x01FFFFFFu, 0x00808080u, 0xFF123456u, 0x80000000u}, /* v7: pixels */
+                {0x7F7F7F7Fu, 0x00F8F8F8u, 0x01070707u, 0xFEDCBA98u}, /* v8: pixels */
+        };
+        for (int r = 0; r < 9; r++)
+            for (int l = 0; l < 4; l++)
+                wbe32(c->vr[r] + 4 * l, vinit[r][l]);
+        uint32_t n_iter = (mode == 0) ? 4000u : 100000u;
+        uint32_t vc[24];
+        size_t vn = 0;
+        vc[vn++] = insn_mtspr(9, 16);              /* mtctr r16 */
+        size_t vloop = vn;
+        vc[vn++] = insn_va(10, 1, 2, 3, 37);       /* vmsummbm v10, v1, v2, v3 */
+        vc[vn++] = insn_v(11, 1, 4, 0x104, 0);     /* vslb v11, v1, v4 */
+        vc[vn++] = insn_v(12, 1, 4, 0x004, 0);     /* vrlb v12, v1, v4 */
+        vc[vn++] = insn_v(13, 10, 6, 0x284, 0);    /* vsrw v13, v10, v6 */
+        vc[vn++] = insn_v(14, 7, 8, 0x30E, 0);     /* vpkpx v14, v7, v8 */
+        vc[vn++] = insn_v(15, 0, 5, 0x10A, 0);     /* vrefp v15, v5 (1/0 = +Inf lane) */
+        vc[vn++] = insn_va(16, 15, 5, 0, 47);      /* vnmsubfp v16, v15, v5, v0: 1 - y*b (Inf*0) */
+        vc[vn++] = insn_va(17, 16, 15, 15, 46);    /* vmaddfp v17, v16, v15, v15: y + y*e */
+        vc[vn++] = insn_va(18, 17, 5, 0, 47);      /* vnmsubfp v18, v17, v5, v0 */
+        vc[vn++] = insn_va(19, 18, 17, 17, 46);    /* vmaddfp v19, v18, v17, v17 */
+        vc[vn++] = insn_v(3, 3, 13, 0x080, 0);     /* vadduwm v3, v3, v13 (carry the chain) */
+        vc[vn++] = insn_v(1, 1, 12, 0x4C4, 0);     /* vxor v1, v1, v12 */
+        vc[vn] = insn_bc(16, 0, -4 * (int32_t)(vn - vloop), 0, 0); vn++; /* bdnz */
+        write_insns_halt(ram, main_pc, vc, vn);
+        c->gpr[16] = n_iter;
+        c->pc = main_pc;
+        if (mode != 0)
+            pt_x64_jit_flush();
+        t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == 0) {
+            while (!c->halted)
+                interp_step(c);
+        } else {
+            jit_run(c);
+        }
+        t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dt = (double)(t_end - t_start) / 1e9;
+        fprintf(stderr,
+                "BENCH vmx-p10a [%s]: insns=%llu time=%.4fs mips=%.1f iters=%u ns/iter=%.1f v19=%08x%08x v3=%08x v1=%08x\n",
+                mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"), (unsigned long long)c->icount, dt,
+                (double)c->icount / (dt * 1e6), n_iter, dt * 1e9 / (double)n_iter, be32(c->vr[19]),
+                be32(c->vr[19] + 4), be32(c->vr[3] + 12), be32(c->vr[1] + 12));
+        if (mode != 0)
+            pt_hv_stats();
+    }
     munmap(ram, BENCH_RAM);
 }
 
@@ -3765,6 +4311,7 @@ int main(int argc, char **argv) {
     test_phase8a_fp_fma();
     test_phase8c_libm_vmx();
     test_phase9_agent_fp_vmx();
+    test_phase10a_real_panion();
     test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");

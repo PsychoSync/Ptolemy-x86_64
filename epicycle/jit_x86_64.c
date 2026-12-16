@@ -3131,9 +3131,10 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
             jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
             x64_patch_rel32(b, jz, b->p);
         } else {
+            /* NaN operands leave; +-Inf operands stay inline (exact +-Inf results commit in the cold path below) */
             x64_mov_ri64(b, X64_RSI, UINT64_C(0xFFE0000000000000));
             x64_cmp_rr64(b, X64_RCX, X64_RSI);
-            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_AE);
+            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
         }
     }
 
@@ -3177,7 +3178,11 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
     x64_shr_ri64(b, X64_RSI, 53);
     x64_sub_ri32(b, X64_RSI, lo_exp);
     x64_cmp_ri32(b, X64_RSI, hi_exp - lo_exp);
-    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+    size_t j_res_range = 0;
+    if (sgl)
+        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+    else
+        j_res_range = x64_jcc_rel32(b, X64_CC_A);
     size_t j_res_ok = x64_jmp_rel32(b);
 
     x64_patch_rel32(b, j_res_zero, b->p);
@@ -3267,6 +3272,73 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
         emit_fp_rc1(b);
     size_t jok2 = x64_jmp_rel32(b);
 
+    size_t jok3 = 0;
+    if (!sgl) {
+        /* Out-of-range double result without exceptions, committed as interp.c does (FR = FI = 0, sticky bits
+         * unchanged, FPRF from the result): an exact +-Inf from an +-Inf operand (the NaN and invalid cases
+         * already produced a NaN), and an FMA with a zero factor, exactly +-frB even when denormal or at the
+         * smallest normal exponent. Overflow, divide-by-zero and rounded tiny results take the helper. */
+        x64_patch_rel32(b, j_res_range, b->p);
+        x64_mov_rr64(b, X64_RSI, X64_RCX);
+        x64_shl_ri64(b, X64_RSI, 1);
+        x64_mov_ri64(b, X64_RDX, UINT64_C(0xFFE0000000000000));
+        x64_cmp_rr64(b, X64_RSI, X64_RDX);
+        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+        size_t j_res_inf = x64_jcc_rel32(b, X64_CC_E);
+        size_t j_commit_cls = 0;
+        if (is_fma) {
+            x64_movq_rx(b, X64_RSI, xa);
+            x64_shl_ri64(b, X64_RSI, 1);
+            size_t j_za = x64_jcc_rel32(b, X64_CC_Z);
+            x64_movq_rx(b, X64_RSI, xc);
+            x64_shl_ri64(b, X64_RSI, 1);
+            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+            x64_patch_rel32(b, j_za, b->p);
+            x64_mov_rr64(b, X64_RDX, X64_RCX);
+            x64_shr_ri64(b, X64_RDX, 52);
+            x64_and_ri32(b, X64_RDX, 0x7FF);
+            x64_mov_ri32(b, X64_RSI, 0x04000);
+            x64_mov_ri32(b, X64_R11, 0x08000);
+            x64_test_rr32(b, X64_RDX, X64_RDX);
+            size_t j_norm = x64_jcc_rel32(b, X64_CC_NZ);
+            x64_mov_ri32(b, X64_RSI, 0x14000);
+            x64_mov_ri32(b, X64_R11, 0x18000);
+            x64_patch_rel32(b, j_norm, b->p);
+            j_commit_cls = x64_jmp_rel32(b);
+        } else {
+            jf[n_jf++] = x64_jmp_rel32(b);
+        }
+        x64_patch_rel32(b, j_res_inf, b->p);
+        size_t j_inf_op[3];
+        int n_inf_op = 0;
+        for (int k = 0; k < 3; k++) {
+            if (src_xmms[k] < 0)
+                continue;
+            x64_movq_rx(b, X64_RSI, src_xmms[k]);
+            x64_shl_ri64(b, X64_RSI, 1);
+            x64_cmp_rr64(b, X64_RSI, X64_RDX);
+            j_inf_op[n_inf_op++] = x64_jcc_rel32(b, X64_CC_E);
+        }
+        jf[n_jf++] = x64_jmp_rel32(b);
+        for (int k = 0; k < n_inf_op; k++)
+            x64_patch_rel32(b, j_inf_op[k], b->p);
+        x64_mov_ri32(b, X64_RSI, 0x05000);
+        x64_mov_ri32(b, X64_R11, 0x09000);
+        if (is_fma)
+            x64_patch_rel32(b, j_commit_cls, b->p);
+        x64_test_rr64(b, X64_RCX, X64_RCX);
+        x64_cmovcc_rr32(b, X64_CC_S, X64_RSI, X64_R11);
+        x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+        x64_and_ri32(b, X64_RAX, ~0x0007F000);
+        x64_or_rr32(b, X64_RAX, X64_RSI);
+        x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
+        x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
+        x64_movq_xr(b, xd, X64_RCX);
+        if (rc)
+            emit_fp_rc1(b);
+        jok3 = x64_jmp_rel32(b);
+    }
+
     uint8_t *slow_bridge = b->p;
     for (int k = 0; k < n_jf; k++)
         x64_patch_rel32(b, jf[k], slow_bridge);
@@ -3278,6 +3350,8 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
     }
     x64_patch_rel32(b, jok1, b->p);
     x64_patch_rel32(b, jok2, b->p);
+    if (!sgl)
+        x64_patch_rel32(b, jok3, b->p);
     st->resume = b->p;
     ctx->vr_slot_dirty[d_slot] = 1;
     return 1;
