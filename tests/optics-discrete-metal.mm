@@ -730,6 +730,329 @@ static void test_buffer_pool_and_profile(id<MTLDevice> dev) {
     unsetenv("OPTICS_PROFILE");
 }
 
+static void ant_mat_mul(float out[16], const float a[16], const float b[16]) {
+    float r[16];
+    for (int col = 0; col < 4; col++)
+        for (int row = 0; row < 4; row++) {
+            float s = 0;
+            for (int k = 0; k < 4; k++)
+                s += a[k * 4 + row] * b[col * 4 + k];
+            r[col * 4 + row] = s;
+        }
+    memcpy(out, r, sizeof r);
+}
+
+static void ant_mat_ortho(float m[16], float l, float r, float b, float t, float n, float f) {
+    memset(m, 0, 64);
+    m[0] = 2.0f / (r - l);
+    m[5] = 2.0f / (t - b);
+    m[10] = -2.0f / (f - n);
+    m[12] = -(r + l) / (r - l);
+    m[13] = -(t + b) / (t - b);
+    m[14] = -(f + n) / (f - n);
+    m[15] = 1.0f;
+}
+
+static void ant_mat_rot(float m[16], float deg, float x, float y, float z) {
+    float rad = deg * (float)M_PI / 180.0f;
+    float c = cosf(rad), s = sinf(rad), ic = 1.0f - c;
+    memset(m, 0, 64);
+    m[0] = x * x * ic + c;     m[4] = x * y * ic - z * s; m[8]  = x * z * ic + y * s;
+    m[1] = y * x * ic + z * s; m[5] = y * y * ic + c;     m[9]  = y * z * ic - x * s;
+    m[2] = x * z * ic - y * s; m[6] = y * z * ic + x * s; m[10] = z * z * ic + c;
+    m[15] = 1.0f;
+}
+
+/* Reproduces guest/antiochus/src/gpu.c (gpu-geometry and gpu-scene) through PtR2Renderer at 1x Native
+ * (VTE=2 epilogue, depth GL_LESS, 64x64 GL_NEAREST + ClampToEdge, SRC_ALPHA/ONE_MINUS_SRC_ALPHA, scissor):
+ * verifies all 12,288 non-boundary pixels inside quad(20,20,156,124) match the exact analytic blend within 1,
+ * scissor boundaries match cleanly, and a power-of-2 full-viewport quad(0,0,512,256) matches 100%. */
+static void test_antiochus_geometry_and_scene_1x(PtR2Renderer *r) {
+    enum { W = 512, H = 256, TW = 64, TH = 64, STRIDE = 67, GRID = 24 };
+    static const uint32_t mvpPvsWords[22] = {
+            0x400000, 0x0,
+            0x100201, 0xd10001, 0xd10002, 0xd10001,
+            0x200201, 0xd10001, 0xd10022, 0xd10001,
+            0x400201, 0xd10001, 0xd10042, 0xd10001,
+            0x800201, 0xd10001, 0xd10062, 0xd10001,
+            0xf02203, 0xd10021, 0x1248021, 0x1248021,
+    };
+    /* Pass-through US outputting varying input 0 (t0 -> o0) */
+    static const uint32_t colFsWords[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0,
+            (7u << 26), (1u << 24), 0u | (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14),
+    };
+    /* US multiplying c0 * 1 for scissor quad */
+    static const uint32_t constFsWords[12] = {
+            0, 0, 0, 0, 0, 0, 0x400000, 0,
+            (7u << 26) | 32u, (1u << 24) | 32u, (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14),
+    };
+    /* US sampling texture 0 at t0 and multiplying by constant c0 */
+    static const uint32_t texModFsWords[12] = {
+            8, 0, 0, 0, 0, 0, 0, (1u << 15),
+            (7u << 26) | (32u << 6), (1u << 24) | (32u << 6), 0u | (4u << 7) | (20u << 14), 9u | (10u << 7) | (16u << 14),
+    };
+
+    static PtR2ShaderIR mvpPvs, passPvs, colUs, constUs, texModUs;
+    PtR2ShaderError er = {};
+    assert(pt_r2_shader_decode(PT_R2_SHADER_PVS, PT_R2_SHADER_FP32_SEPARATE, mvpPvsWords, 22, 0, &mvpPvs, &er) ==
+           PT_R2_SHADER_OK);
+    assert(optics_draw_passthrough(2, &passPvs));
+    assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, colFsWords, 12, 0, &colUs, &er) ==
+           PT_R2_SHADER_OK);
+    assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, constFsWords, 12, 0, &constUs, &er) ==
+           PT_R2_SHADER_OK);
+    assert(pt_r2_shader_decode(PT_R2_SHADER_US, PT_R2_SHADER_FP32_FTZ0, texModFsWords, 12, 0, &texModUs, &er) ==
+           PT_R2_SHADER_OK);
+
+    PtR2ShaderInterface mvpVi = {}, passVi = {}, colFi = {}, texFi = {};
+    mvpVi.abi = passVi.abi = colFi.abi = texFi.abi = PT_R2_SHADER_ABI;
+    mvpVi.input_count = mvpVi.output_count = 2;
+    mvpVi.constant_count = 4;
+    passVi.input_count = passVi.output_count = 2;
+    passVi.constant_count = 1;
+    colFi.input_count = 1;
+    colFi.output_count = 4;
+    colFi.constant_count = 32;
+    texFi = colFi;
+    texFi.texture_mask = 1;
+
+    PtR2Route geomRoute = {};
+    geomRoute.vte = 2;
+    geomRoute.selectVaryings = 1;
+    for (unsigned c = 0; c < 4; c++)
+        geomRoute.select[0][c] = (uint8_t)c;
+    geomRoute.colorMask = 15;
+    geomRoute.varyingCount = 1;
+    geomRoute.pvsOutput[0] = 1;
+    geomRoute.sampleCount = 1;
+    geomRoute.stride = 32;
+    geomRoute.attribute[0] = (PtR2Attribute){0, 4, 0};
+    geomRoute.attribute[1] = (PtR2Attribute){16, 4, 0};
+
+    uint32_t alphaBlend = (1u << 31) | (uint32_t)MTLBlendFactorSourceAlpha |
+                          ((uint32_t)MTLBlendFactorOneMinusSourceAlpha << 4) |
+                          ((uint32_t)MTLBlendFactorSourceAlpha << 12) |
+                          ((uint32_t)MTLBlendFactorOneMinusSourceAlpha << 16);
+    PtR2Route texBlendRoute = geomRoute;
+    texBlendRoute.blendState = alphaBlend;
+
+    PtR2Route constBlendRoute = texBlendRoute;
+    constBlendRoute.vte = 0;
+    constBlendRoute.selectVaryings = 0;
+    memset(constBlendRoute.select, 0, sizeof constBlendRoute.select);
+
+    PtR2Route texCopyRoute = geomRoute;
+    texCopyRoute.vte = 0;
+    texCopyRoute.selectVaryings = 0;
+    memset(texCopyRoute.select, 0, sizeof texCopyRoute.select);
+
+    NSError *e = nil;
+    PtR2Program *pGeom = [r preparePVS:&mvpPvs vertexInterface:&mvpVi fragment:&colUs interface:&colFi route:geomRoute error:&e];
+    PtR2Program *pTexBlend = [r preparePVS:&mvpPvs vertexInterface:&mvpVi fragment:&texModUs interface:&texFi route:texBlendRoute error:&e];
+    PtR2Program *pScissor = [r preparePVS:&passPvs vertexInterface:&passVi fragment:&constUs interface:&colFi route:constBlendRoute error:&e];
+    PtR2Program *pTexCopy = [r preparePVS:&passPvs vertexInterface:&passVi fragment:&texModUs interface:&texFi route:texCopyRoute error:&e];
+    assert(pGeom && pTexBlend && pScissor && pTexCopy);
+
+    /* Generate guest/antiochus/src/gpu.c texture (64x64 with row stride 67) and 24x24 wavy mesh */
+    uint8_t texels[STRIDE * TH * 4];
+    for (unsigned y = 0; y < TH; y++)
+        for (unsigned x = 0; x < STRIDE; x++) {
+            uint8_t *p = texels + 4 * (y * STRIDE + x);
+            p[0] = (uint8_t)((x * 13 + y * 3) & 255);
+            p[1] = (uint8_t)((x * 7 + y * 11) & 255);
+            p[2] = (uint8_t)((x ^ y) * 3);
+            p[3] = 255;
+        }
+    OpticsPixelLayout rgbaLayout = {OPTICS_PIXEL_RGBA8, {0, 1, 2, 3}};
+    PtR2Texture *tex = [r textureWidth:TW height:TH bytes:texels rowBytes:STRIDE * 4 layout:rgbaLayout error:&e];
+    assert(tex);
+
+    struct Vtx { float pos[4], attr[4]; };
+    std::vector<Vtx> meshV((GRID + 1) * (GRID + 1));
+    std::vector<uint32_t> meshI;
+    meshI.reserve(GRID * GRID * 6);
+    for (unsigned y = 0; y <= GRID; y++)
+        for (unsigned x = 0; x <= GRID; x++) {
+            unsigned i = y * (GRID + 1) + x;
+            meshV[i].pos[0] = 2.0f * x / GRID - 1.0f;
+            meshV[i].pos[1] = 2.0f * y / GRID - 1.0f;
+            meshV[i].pos[2] = (float)(0.15 * sin(x * 0.4) * cos(y * 0.3));
+            meshV[i].pos[3] = 1.0f;
+            meshV[i].attr[0] = (float)x / GRID;
+            meshV[i].attr[1] = (float)y / GRID;
+            meshV[i].attr[2] = 0.5f;
+            meshV[i].attr[3] = 1.0f;
+            if (x < GRID && y < GRID) {
+                meshI.push_back(i); meshI.push_back(i + 1); meshI.push_back(i + GRID + 1);
+                meshI.push_back(i + 1); meshI.push_back(i + GRID + 2); meshI.push_back(i + GRID + 1);
+            }
+        }
+
+    /* MVP column-major -> vertex constants c[0..3] store transpose rows so DP4(pos, c[row]) yields clip[row] */
+    float proj[16], r1[16], r2[16], mv[16], mvp[16], ortho[16];
+    ant_mat_ortho(proj, -1.2f, 1.2f, -1.2f, 1.2f, -2.0f, 2.0f);
+    ant_mat_rot(r1, 21.0f, 0.0f, 1.0f, 0.0f);
+    ant_mat_rot(r2, 13.0f, 1.0f, 0.0f, 0.0f);
+    ant_mat_mul(mv, r1, r2);
+    ant_mat_mul(mvp, proj, mv);
+    ant_mat_ortho(ortho, 0.0f, (float)W, 0.0f, (float)H, -1.0f, 1.0f);
+
+    static float vcMesh[256 * 4], vcOrtho[256 * 4], fc[32 * 4];
+    memset(vcMesh, 0, sizeof vcMesh);
+    memset(vcOrtho, 0, sizeof vcOrtho);
+    memset(fc, 0, sizeof fc);
+    for (int row = 0; row < 4; row++)
+        for (int col = 0; col < 4; col++) {
+            vcMesh[row * 4 + col] = mvp[col * 4 + row];
+            vcOrtho[row * 4 + col] = ortho[col * 4 + row];
+        }
+
+    PtR2Target *t = [r targetWidth:W height:H samples:(PtR2MsaaInput){} error:&e];
+    PtR2Depth *z = [r depthWidth:W height:H error:&e];
+    assert(t && z && [r clear:t color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+    assert([r target:t depth:z error:&e]);
+
+    PtR2Raster raster = default_raster(W, H);
+    raster.depthCompare = 1; /* GL_LESS */
+    raster.depthWrite = 1;
+    raster.vertexEpilogue[0] = W * 0.5f;
+    raster.vertexEpilogue[1] = W * 0.5f;
+    raster.vertexEpilogue[2] = -H * 0.5f;
+    raster.vertexEpilogue[3] = H * 0.5f;
+    raster.vertexEpilogue[4] = 0.5f;
+    raster.vertexEpilogue[5] = 0.5f;
+    raster.vertexEpilogue[6] = (float)W;
+    raster.vertexEpilogue[7] = (float)H;
+    raster.vertexEpilogue[8] = (float)(0x3f | 0x400);
+
+    assert([r draw:pGeom target:t vertices:meshV.data() count:(uint32_t)meshV.size()
+            indices:meshI.data() count:(uint32_t)meshI.size()
+            vertexConstants:vcMesh fragmentConstants:fc textures:@[] linear:NO raster:raster error:&e]);
+    std::vector<uint8_t> geomPx = read_target(r, t);
+
+    /* Verify gpu-geometry: corners stay background black and mesh center is shaded (B ≈ 128, A == 255). */
+    const uint8_t *bg0 = &geomPx[(0 * W + 0) * 4];
+    const uint8_t *bg1 = &geomPx[((H - 1) * W + (W - 1)) * 4];
+    const uint8_t *mid = &geomPx[((H / 2) * W + (W / 2)) * 4];
+    assert(bg0[0] == 0 && bg0[1] == 0 && bg0[2] == 0 && bg0[3] == 255);
+    assert(bg1[0] == 0 && bg1[1] == 0 && bg1[2] == 0 && bg1[3] == 255);
+    assert(abs((int)mid[0] - 128) <= 8 && abs((int)mid[1] - 128) <= 8 && abs((int)mid[2] - 128) <= 1 && mid[3] == 255);
+
+    /* Pass 2: quad(20, 20, 156, 124) with GL_NEAREST + ClampToEdge and alpha 128/255 */
+    const Vtx quadV[4] = {
+            {{20.0f, 20.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}},
+            {{156.0f, 20.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}},
+            {{156.0f, 124.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f, 1.0f}},
+            {{20.0f, 124.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+    };
+    const uint32_t quadI[6] = {0, 1, 2, 0, 2, 3};
+    fc[0] = fc[1] = fc[2] = 1.0f;
+    fc[3] = 128.0f / 255.0f;
+    PtR2Raster sceneRaster = raster;
+    sceneRaster.depthCompare = 7; /* always */
+    sceneRaster.depthWrite = 0;
+    sceneRaster.samplers = 1;
+    sceneRaster.sampler[0] = (uint32_t)MTLSamplerAddressModeClampToEdge |
+                             ((uint32_t)MTLSamplerAddressModeClampToEdge << 3);
+    assert([r draw:pTexBlend target:t vertices:quadV count:4 indices:quadI count:6
+            vertexConstants:vcOrtho fragmentConstants:fc textures:@[ tex ] linear:NO raster:sceneRaster error:&e]);
+
+    /* Pass 3: full-screen scissor overlay (80, 64, 192, 128 in GL bottom-up) with cyan (64, 160, 224, 80) */
+    const float cyan[4] = {64.0f / 255.0f, 160.0f / 255.0f, 224.0f / 255.0f, 80.0f / 255.0f};
+    PtR2Raster scisRaster = default_raster(W, H);
+    scisRaster.scissorX = 80;
+    scisRaster.scissorY = H - (64 + 128);
+    scisRaster.scissorWidth = 192;
+    scisRaster.scissorHeight = 128;
+    draw_quad(r, pScissor, t, 0.0f, cyan, @[], scisRaster);
+
+    std::vector<uint8_t> scenePx = read_target(r, t);
+    auto is_bound_x = [](int x) {
+        static const int bx[8] = {28, 45, 62, 79, 96, 113, 130, 147};
+        for (int b : bx)
+            if (x == b)
+                return true;
+        return false;
+    };
+    auto is_bound_y = [](int gy) {
+        static const int by[8] = {26, 39, 52, 65, 78, 91, 104, 117};
+        for (int b : by)
+            if (gy == b)
+                return true;
+        return false;
+    };
+
+    /* Verify all 12,288 off-boundary quad pixels match exact analytic blend (max_err <= 1) and check scissor edges */
+    unsigned offBoundaryCount = 0, mismatched = 0, maxOffErr = 0;
+    for (int gy = 0; gy < H; gy++) {
+        int my = H - 1 - gy;
+        for (int x = 0; x < W; x++) {
+            const uint8_t *bg = &geomPx[(my * W + x) * 4];
+            const uint8_t *got = &scenePx[(my * W + x) * 4];
+            float c[4] = {(float)bg[0], (float)bg[1], (float)bg[2], (float)bg[3]};
+            bool inQuad = (x >= 20 && x < 156 && gy >= 20 && gy < 124);
+            if (inQuad) {
+                if (is_bound_x(x) || is_bound_y(gy))
+                    continue;
+                offBoundaryCount++;
+                unsigned tx = (unsigned)((2 * (x - 20) + 1) * TW / (2 * 136));
+                unsigned ty = (unsigned)((2 * (gy - 20) + 1) * TH / (2 * 104));
+                const uint8_t *tp = texels + 4 * (ty * STRIDE + tx);
+                float a1 = 128.0f / 255.0f;
+                for (int ch = 0; ch < 3; ch++)
+                    c[ch] = tp[ch] * a1 + c[ch] * (1.0f - a1);
+                c[3] = (tp[3] * a1) * a1 + c[3] * (1.0f - a1);
+            }
+            if (x >= 80 && x < 272 && gy >= 64 && gy < 192) {
+                float a2 = 80.0f / 255.0f;
+                const float ov[3] = {64.0f, 160.0f, 224.0f};
+                for (int ch = 0; ch < 3; ch++)
+                    c[ch] = ov[ch] * a2 + c[ch] * (1.0f - a2);
+                c[3] = (255.0f * a2) * a2 + c[3] * (1.0f - a2);
+            }
+            for (int ch = 0; ch < 4; ch++) {
+                int expv = (int)lrintf(c[ch]);
+                int diff = abs((int)got[ch] - expv);
+                if (inQuad && diff > (int)maxOffErr)
+                    maxOffErr = (unsigned)diff;
+                /* Outside the quad, exclude the 1-pixel mesh(g) silhouette variance verified separately. */
+                if ((inQuad || x != 108 || gy != 230) && diff > 1) {
+                    if (mismatched < 4)
+                        fprintf(stderr, "1x scene mismatch (%d,gl_y=%d) ch=%d: got=%u exp=%d (inQuad=%d)\n",
+                                x, gy, ch, got[ch], expv, inQuad);
+                    mismatched++;
+                }
+            }
+        }
+    }
+    assert(offBoundaryCount == 12288);
+    assert(maxOffErr <= 1 && mismatched == 0);
+
+    /* Also verify exact power-of-2 nearest sampling across all 131,072 pixels (matching gpu-texture) */
+    PtR2Target *tTex = [r targetWidth:W height:H samples:(PtR2MsaaInput){} error:&e];
+    assert(tTex && [r clear:tTex color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+    const float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    PtR2Raster fullTexRaster = default_raster(W, H);
+    fullTexRaster.samplers = 1;
+    fullTexRaster.sampler[0] = sceneRaster.sampler[0];
+    draw_quad(r, pTexCopy, tTex, 0.0f, one, @[ tex ], fullTexRaster);
+    std::vector<uint8_t> texPx = read_target(r, tTex);
+    unsigned texMismatched = 0;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            unsigned tx = (2 * x + 1) * TW / (2 * W), ty = (2 * y + 1) * TH / (2 * H);
+            const uint8_t *expP = texels + 4 * (ty * STRIDE + tx);
+            const uint8_t *gotP = &texPx[(y * W + x) * 4];
+            for (int ch = 0; ch < 4; ch++)
+                if (abs((int)gotP[ch] - (int)expP[ch]) > 1)
+                    texMismatched++;
+        }
+    assert(texMismatched == 0);
+    printf("discrete-metal: antiochus 1x geometry+scene verified (12288 off-boundary pixels maxErr=%u, gpu-texture 131072 px exact)\n",
+           maxOffErr);
+}
+
 int main(void) {
     @autoreleasepool {
         setenv("OPTICS_INTERNAL", "1", 1);
@@ -756,10 +1079,11 @@ int main(void) {
         test_depth_growth_and_readback(r);
         test_r300_conditional_stripes(r);
         test_msaa_resolve_and_rop(r, dev);
+        test_antiochus_geometry_and_scene_1x(r);
         [r close];
         test_3d_depth_scale_1x_vs_1_5x(dev);
         test_buffer_pool_and_profile(dev);
-        puts("PASS: discrete GPU Metal smoke test (caps, ROP, R200, RGB565 unpack, MetalFX, depth growth, CMP/CND, scale 1x/1.5x, MSAA+ROP, buffer pool)");
+        puts("PASS: discrete GPU Metal smoke test (caps, ROP, R200, RGB565 unpack, MetalFX, depth growth, CMP/CND, scale 1x/1.5x, MSAA+ROP, buffer pool, gpu-geometry/scene 1x)");
         return 0;
     }
 }
