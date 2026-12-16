@@ -553,6 +553,13 @@ static inline void x64_lea_sib32(X64Buf *b, int dst, int base, int idx, int scal
     x64_modrm_sib(b, dst, base, idx, scale, disp);
 }
 
+/* lea r32, [base + disp]: 32-bit wrapping add without touching EFLAGS */
+static inline void x64_lea_rm32(X64Buf *b, int dst, int base, int32_t disp) {
+    x64_rex(b, 0, dst, 0, base);
+    x64_emit8(b, 0x8D);
+    x64_modrm_mem(b, dst, base, disp);
+}
+
 /* --- ALU helpers (opcodes: ADD=0, OR=1, ADC=2, SBB=3, AND=4, SUB=5, XOR=6, CMP=7) --- */
 enum {
     X64_OP_ADD = 0,

@@ -188,6 +188,20 @@ typedef struct {
     int nstubs;
     X64MemSite mem_sites[256];
     int n_mem_sites;
+    /* Self-loop register residency: pass 1 records the cache state at the first branch back to start_pc
+     * (loop_seen); pass 2 preloads that state before loop_top and every back-edge reconciles to it, adds its
+     * icount, re-checks budget/IRQ and jumps to loop_top without flushing. */
+    int loop_ok;
+    int loop_seen;
+    uint8_t *loop_top;
+    uint8_t loop_guest[6];
+    uint8_t loop_dirty[6];
+    int8_t loop_vr_guest[X64_VR_CACHE_SLOTS];
+    uint8_t loop_vr_dirty[X64_VR_CACHE_SLOTS];
+    uint8_t loop_xmm_is_fpr;
+    /* code position right after a cmp/Rc=1 CR store whose signed CR value is still live in RAX */
+    const uint8_t *cr_rax_pos;
+    int cr_rax_f;
 } X64Ctx;
 
 /* Runtime code buffer, tables, stats, and trampolines (protected by engine lock on translation). */
@@ -247,9 +261,10 @@ int jit_stats_on = 0;
 static int jit_inited = 0;
 static int maxblk = X64_DEFAULT_MAXBLK;
 static int nolink = 0;
+static int loop_on = 1;
 static int64_t hvf_budget = X64_HVF_BUDGET;
 
-static _Atomic uint64_t st_compiled, st_flushes, st_links, st_icbi_kept, st_icbi_killed;
+static _Atomic uint64_t st_compiled, st_flushes, st_links, st_icbi_kept, st_icbi_killed, st_loop_blocks;
 static _Atomic uint64_t st_exits[8];
 static _Atomic uint64_t st_flush_code_full, st_flush_sites_full, st_flush_icbi, st_flush_xgen, st_flush_bgen,
         st_flush_explicit;
@@ -997,6 +1012,8 @@ static void init_jit(void) {
         mach_timebase_info(&jit_tb_info);
     fallback_prof_on = env_on("PT_X64_FALLBACK_PROF") || pt_profile_on;
     nolink = env_on("PT_NOLINK");
+    const char *lp = getenv("PT_X64_LOOP");
+    loop_on = !nolink && !(lp && *lp == '0');
     const char *mb = getenv("PT_MAXBLK");
     if (mb && *mb) {
         int v = atoi(mb);
@@ -1174,12 +1191,13 @@ void pt_x64_jit_stats(void) {
     }
     fprintf(stderr,
             "ptolemy: x86_64 jit (%s): blocks=%llu compiled=%llu flushes=%llu links=%llu ind_exits=%llu "
-            "interp_fallbacks=%llu tlb_misses=%llu code_kb=%zu mem_sites=%zu (movbe=%d)\n",
+            "interp_fallbacks=%llu tlb_misses=%llu code_kb=%zu mem_sites=%zu loops=%llu (movbe=%d)\n",
             hvf_mode ? "hvf" : "userspace", (unsigned long long)tot_blocks,
             (unsigned long long)atomic_load(&st_compiled), (unsigned long long)atomic_load(&st_flushes),
             (unsigned long long)atomic_load(&st_links), (unsigned long long)tot_ind,
             (unsigned long long)tot_fallbacks, (unsigned long long)tot_misses,
-            (size_t)(code_buf.p - code_reset_ptr) >> 10, (size_t)atomic_load(&g_n_mem_sites), code_buf.has_movbe);
+            (size_t)(code_buf.p - code_reset_ptr) >> 10, (size_t)atomic_load(&g_n_mem_sites),
+            (unsigned long long)atomic_load(&st_loop_blocks), code_buf.has_movbe);
     if (pt_smp_cpus() > 1 && active_n > 1) {
         for (size_t i = 0; i < sizeof cpu_states / sizeof cpu_states[0]; i++) {
             if (!cpu_states[i].has_stats)
@@ -2115,14 +2133,29 @@ static int rc_rw(X64Ctx *ctx, int g) {
 static X64Stub *add_stub(X64Ctx *ctx, int kind);
 static int emit_require_vec(X64Ctx *ctx);
 
+/* rd = ra + imm (32-bit, zero-extended); avoids the mov+add pair. */
+static void emit_add_imm32(X64Buf *b, int rd, int ra, int32_t imm) {
+    if (rd == ra) {
+        if (imm)
+            x64_add_ri32(b, rd, imm);
+        else
+            x64_mov_rr32(b, rd, ra); /* keep the explicit zero-extension */
+    } else if (imm) {
+        x64_lea_rm32(b, rd, ra, imm);
+    } else {
+        x64_mov_rr32(b, rd, ra);
+    }
+}
+
 static void emit_ea_disp(X64Ctx *ctx, int a, int32_t simm) {
     if (a == 0) {
         x64_mov_ri32(&ctx->b, X64_RDI, (uint32_t)simm);
     } else {
         int ra = rc_read(ctx, a);
-        x64_mov_rr32(&ctx->b, X64_RDI, ra);
         if (simm)
-            x64_add_ri32(&ctx->b, X64_RDI, simm);
+            x64_lea_rm32(&ctx->b, X64_RDI, ra, simm);
+        else
+            x64_mov_rr32(&ctx->b, X64_RDI, ra);
     }
 }
 
@@ -2264,6 +2297,100 @@ static void emit_exit_ind_rax(X64Ctx *ctx, uint32_t done) {
     emit_exit_l1_rax(b);
 }
 
+/* --- Self-loop back-edges (branch to the block's own start_pc) --- */
+static int loop_backedge(const X64Ctx *ctx, uint32_t tgt) {
+    return loop_on && tgt == ctx->start_pc;
+}
+
+/* Pass 1: the cache state at the first back-edge becomes the loop-top state of pass 2. */
+static void loop_note(X64Ctx *ctx) {
+    if (ctx->loop_ok || ctx->loop_seen)
+        return;
+    ctx->loop_seen = 1;
+    rc_snapshot_take(ctx, ctx->loop_guest, ctx->loop_dirty);
+    vr_snapshot_take(ctx, ctx->loop_vr_guest, ctx->loop_vr_dirty);
+    ctx->loop_xmm_is_fpr = ctx->xmm_is_fpr;
+}
+
+/* Pass 2, after the entry budget/IRQ check: load the loop-top state; loop_top follows. A slot marked dirty here
+ * still equals memory on entry (an exit before its first write stores the same value). */
+static void loop_prologue(X64Ctx *ctx) {
+    X64Buf *b = &ctx->b;
+    for (int s = 0; s < 6; s++) {
+        if (ctx->loop_guest[s] == 0xff)
+            continue;
+        x64_mov_rm32(b, kPool[s], X64_RBP, CPU_OFF(gpr) + 4 * ctx->loop_guest[s]);
+        ctx->slot_guest[s] = ctx->loop_guest[s];
+        ctx->slot_dirty[s] = ctx->loop_dirty[s];
+        ctx->slot_age[s] = ++ctx->tick;
+    }
+    ctx->xmm_is_fpr = ctx->loop_xmm_is_fpr;
+    for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
+        if (ctx->loop_vr_guest[s] < 0)
+            continue;
+        xmm_load_slot(b, ctx->xmm_is_fpr, kVrPool[s], ctx->loop_vr_guest[s]);
+        ctx->vr_slot_guest[s] = ctx->loop_vr_guest[s];
+        ctx->vr_slot_dirty[s] = ctx->loop_vr_dirty[s];
+        ctx->vr_slot_age[s] = ++ctx->vr_tick;
+    }
+    ctx->loop_top = b->p;
+}
+
+static int loop_can_backedge(const X64Ctx *ctx) {
+    return ctx->loop_ok && ctx->loop_top && ctx->nstubs < X64_MAX_STUBS;
+}
+
+/* Pass 2 taken back-edge: reconcile the cache to the loop-top state (moves only, EFLAGS untouched until the
+ * icount add), count the `done` instructions of this iteration, then the block-entry budget/IRQ check (exit at
+ * start_pc with the loop-top state flushed) and jump to loop_top. Emits nothing and returns -1 without a stub. */
+static int emit_loop_backedge(X64Ctx *ctx, uint32_t done) {
+    X64Buf *b = &ctx->b;
+    if (!loop_can_backedge(ctx))
+        return -1;
+    X64Stub *st = add_stub(ctx, STUB_SO_EXIT);
+    if (!st)
+        return -1;
+    int same_mode = ctx->xmm_is_fpr == ctx->loop_xmm_is_fpr;
+    for (int s = 0; s < 6; s++) {
+        int cur = ctx->slot_guest[s];
+        int want = ctx->loop_guest[s] == 0xff ? -1 : ctx->loop_guest[s];
+        if (cur >= 0 && ctx->slot_dirty[s] && (cur != want || !ctx->loop_dirty[s]))
+            x64_mov_mr32(b, X64_RBP, CPU_OFF(gpr) + 4 * cur, kPool[s]);
+    }
+    for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
+        int cur = ctx->vr_slot_guest[s], want = ctx->loop_vr_guest[s];
+        if (cur >= 0 && ctx->vr_slot_dirty[s] && (!same_mode || cur != want || !ctx->loop_vr_dirty[s]))
+            xmm_store_slot(b, ctx->xmm_is_fpr, cur, kVrPool[s]);
+    }
+    for (int s = 0; s < 6; s++) {
+        int want = ctx->loop_guest[s] == 0xff ? -1 : ctx->loop_guest[s];
+        if (want >= 0 && ctx->slot_guest[s] != want)
+            x64_mov_rm32(b, kPool[s], X64_RBP, CPU_OFF(gpr) + 4 * want);
+    }
+    for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
+        int want = ctx->loop_vr_guest[s];
+        if (want >= 0 && (!same_mode || ctx->vr_slot_guest[s] != want))
+            xmm_load_slot(b, ctx->loop_xmm_is_fpr, kVrPool[s], want);
+    }
+    emit_icount_add(b, done);
+    x64_sub_ri64(b, X64_R13, 1);
+    st->jcc1 = x64_jcc_rel32(b, X64_CC_LE);
+    x64_cmp_mi32(b, X64_RBP, CPU_OFF(irq), 0);
+    st->has_jcc2 = 1;
+    st->jcc2 = x64_jcc_rel32(b, X64_CC_NE);
+    x64_jmp_to(b, ctx->loop_top);
+    memcpy(st->snap_guest, ctx->loop_guest, sizeof st->snap_guest);
+    memcpy(st->snap_dirty, ctx->loop_dirty, sizeof st->snap_dirty);
+    memcpy(st->snap_vr_guest, ctx->loop_vr_guest, sizeof st->snap_vr_guest);
+    memcpy(st->snap_vr_dirty, ctx->loop_vr_dirty, sizeof st->snap_vr_dirty);
+    st->snap_xmm_is_fpr = ctx->loop_xmm_is_fpr;
+    st->icount_done = 0;
+    st->tgt_pc = ctx->start_pc;
+    st->exit_why = X64_EXIT_BUDGET;
+    ctx->loop_seen++;
+    return 0;
+}
+
 /* --- CR field update helpers --- */
 /* Updates c->cr[f] from 64-bit signed CR-value already in RAX. Uses RDX, RCX, RSI if so==1. */
 static void emit_cr_store_rax(X64Ctx *ctx, int f) {
@@ -2282,9 +2409,20 @@ static void emit_cr_store_rax(X64Ctx *ctx, int f) {
     x64_mov_mr64(b, X64_RBP, off, X64_RDX);
 }
 
+/*
+ * RAX holds a sign-carrying CR value (a 64-bit compare difference or a sign-extended Rc=1 result)
+ * that was just stored to CR[f]. A bc translated with nothing emitted in between may test RAX
+ * directly: LT <=> RAX<0, GT <=> RAX>0, EQ <=> RAX==0. Any emitted code invalidates the note.
+ */
+static void emit_cr_note_rax(X64Ctx *ctx, int f) {
+    ctx->cr_rax_pos = ctx->b.p;
+    ctx->cr_rax_f = f;
+}
+
 static void emit_cr0_from_r32(X64Ctx *ctx, int r32) {
     x64_movsxd_r64_r32(&ctx->b, X64_RAX, r32);
     emit_cr_store_rax(ctx, 0);
+    emit_cr_note_rax(ctx, 0);
 }
 
 /* Sets EFLAGS bits (ZF/NZ/G/L) for bit (bi & 3) of CR[bi>>2] == expected. */
@@ -3113,29 +3251,24 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
     size_t jf[16];
     int n_jf = 0;
 
-    /* Validate used operands directly from cached FPR XMM registers */
+    /* Validate used operands directly from cached FPR XMM registers. Double operands need no check: a NaN operand
+     * makes a NaN result, which the result range check below sends to the helper (the op runs in XMM0..2, so the
+     * operands stay intact), and +-Inf operands stay inline (exact +-Inf results commit in the cold path below). */
     int src_xmms[3] = {xa, xb, xc};
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; sgl && k < 3; k++) {
         if (src_xmms[k] < 0)
             continue;
         x64_movq_rx(b, X64_RDX, src_xmms[k]);
         x64_mov_rr64(b, X64_RCX, X64_RDX);
         x64_shl_ri64(b, X64_RCX, 1);
-        if (sgl) {
-            size_t jz = x64_jcc_rel32(b, X64_CC_Z);
-            x64_test_ri32(b, X64_RDX, 0x1FFFFFFF);
-            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
-            x64_shr_ri64(b, X64_RCX, 53);
-            x64_sub_ri32(b, X64_RCX, 897);
-            x64_cmp_ri32(b, X64_RCX, 1150 - 897);
-            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
-            x64_patch_rel32(b, jz, b->p);
-        } else {
-            /* NaN operands leave; +-Inf operands stay inline (exact +-Inf results commit in the cold path below) */
-            x64_mov_ri64(b, X64_RSI, UINT64_C(0xFFE0000000000000));
-            x64_cmp_rr64(b, X64_RCX, X64_RSI);
-            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
-        }
+        size_t jz = x64_jcc_rel32(b, X64_CC_Z);
+        x64_test_ri32(b, X64_RDX, 0x1FFFFFFF);
+        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+        x64_shr_ri64(b, X64_RCX, 53);
+        x64_sub_ri32(b, X64_RCX, 897);
+        x64_cmp_ri32(b, X64_RCX, 1150 - 897);
+        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+        x64_patch_rel32(b, jz, b->p);
     }
 
     /* Single FPSCR load: fast path for XX==1 && RN==0 (EAX=0x02000000), cold path for XX==0 || RN!=0 (EAX=RN) */
@@ -3724,6 +3857,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_sub_ri64(b, X64_RAX, (int32_t)uimm);
         }
         emit_cr_store_rax(ctx, f);
+        emit_cr_note_rax(ctx, f);
         ctx->insns++;
 
         /* Try cmpi/cmpli + immediate bc fusion within same 4 KiB page */
@@ -3754,6 +3888,15 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                                       : (exp ? X64_CC_E : X64_CC_NE);
                     ctx->cur_pc = bc_pc;
                     ctx->insns++;
+                    if (loop_backedge(ctx, tgt)) {
+                        if (loop_can_backedge(ctx)) {
+                            size_t j_skip = x64_jcc_rel32(b, cc ^ 1);
+                            emit_loop_backedge(ctx, ctx->insns);
+                            x64_patch_rel32(b, j_skip, b->p);
+                            return 0;
+                        }
+                        loop_note(ctx);
+                    }
                     X64Stub *st = add_stub(ctx, STUB_LINK_EXIT);
                     if (!st) {
                         /* Fallback without consuming bc if stub table is full */
@@ -3791,9 +3934,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
         } else {
             int ra = rc_read(ctx, a);
             int rd = rc_write(ctx, d);
-            x64_mov_rr32(b, rd, ra);
-            if (simm)
-                x64_add_ri32(b, rd, simm);
+            emit_add_imm32(b, rd, ra, simm);
         }
         ctx->insns++;
         return 0;
@@ -3806,9 +3947,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
         } else {
             int ra = rc_read(ctx, a);
             int rd = rc_write(ctx, d);
-            x64_mov_rr32(b, rd, ra);
-            if (val)
-                x64_add_ri32(b, rd, (int32_t)val);
+            emit_add_imm32(b, rd, ra, (int32_t)val);
         }
         ctx->insns++;
         return 0;
@@ -3822,6 +3961,11 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
         if (lk)
             x64_mov_mi32(b, X64_RBP, CPU_OFF(lr), pc + 4);
         ctx->insns++;
+        if (loop_backedge(ctx, tgt)) {
+            if (emit_loop_backedge(ctx, ctx->insns) == 0)
+                return 1;
+            loop_note(ctx);
+        }
         rc_flush_all(ctx);
         emit_exit_direct_or_link(ctx, tgt, ctx->insns);
         return 1;
@@ -3829,6 +3973,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
     case 16: { /* bc */
         int bo = d, bi = a, lk = in & 1;
         uint32_t tgt = ((in & 2) ? 0u : pc) + (uint32_t)(int32_t)(int16_t)(in & 0xFFFCu);
+        int cr_in_rax = ctx->cr_rax_pos == b->p && ctx->cr_rax_f == (bi >> 2) && (bi & 3) != 3;
         if (lk)
             x64_mov_mi32(b, X64_RBP, CPU_OFF(lr), pc + 4);
         if ((bo & 20) == 20) {
@@ -3837,28 +3982,52 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 return 0;
             }
             ctx->insns++;
+            if (loop_backedge(ctx, tgt)) {
+                if (emit_loop_backedge(ctx, ctx->insns) == 0)
+                    return 1;
+                loop_note(ctx);
+            }
             rc_flush_all(ctx);
             emit_exit_direct_or_link(ctx, tgt, ctx->insns);
             return 1;
         }
         size_t j_not_ctr = 0, j_not_cr = 0;
         int has_ctr = !(bo & 4), has_cr = !(bo & 16);
+        if (ctx->nstubs >= X64_MAX_STUBS)
+            return -1;
         if (has_ctr) {
             x64_sub_mi32(b, X64_RBP, CPU_OFF(ctr), 1);
             j_not_ctr = x64_jcc_rel32(b, ((bo >> 1) & 1) ? X64_CC_NZ : X64_CC_Z);
         }
         if (has_cr) {
-            int cc_false = emit_test_cr_bit_cc(b, bi, !((bo >> 3) & 1));
+            int cc_false;
+            if (cr_in_rax) {
+                int want = !((bo >> 3) & 1), sub = bi & 3;
+                x64_test_rr64(b, X64_RAX, X64_RAX);
+                cc_false = sub == 0 ? (want ? X64_CC_L : X64_CC_GE)
+                         : sub == 1 ? (want ? X64_CC_G : X64_CC_LE)
+                                    : (want ? X64_CC_E : X64_CC_NE);
+            } else {
+                cc_false = emit_test_cr_bit_cc(b, bi, !((bo >> 3) & 1));
+            }
             j_not_cr = x64_jcc_rel32(b, cc_false);
         }
         ctx->insns++;
-        X64Stub *st = add_stub(ctx, STUB_LINK_EXIT);
-        if (!st) {
-            ctx->insns--;
-            return -1;
+        int looped = 0;
+        if (loop_backedge(ctx, tgt)) {
+            looped = emit_loop_backedge(ctx, ctx->insns) == 0;
+            if (!looped)
+                loop_note(ctx);
         }
-        st->tgt_pc = tgt;
-        st->jcc1 = x64_jmp_rel32(b);
+        if (!looped) {
+            X64Stub *st = add_stub(ctx, STUB_LINK_EXIT);
+            if (!st) {
+                ctx->insns--;
+                return -1;
+            }
+            st->tgt_pc = tgt;
+            st->jcc1 = x64_jmp_rel32(b);
+        }
         if (has_ctr)
             x64_patch_rel32(b, j_not_ctr, b->p);
         if (has_cr)
@@ -4058,7 +4227,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
         uint32_t m = ppc_mask(mb, me);
         int rs = rc_read(ctx, d);
         int ra = rc_write(ctx, a);
-        x64_mov_rr32(b, ra, rs);
+        if (ra != rs || (!sh && m == 0xFFFFFFFFu))
+            x64_mov_rr32(b, ra, rs);
         if (sh)
             x64_rol_ri32(b, ra, (uint8_t)sh);
         if (m != 0xFFFFFFFFu)
@@ -4094,7 +4264,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
         uint32_t imm = (op & 1) ? (uimm << 16) : uimm;
         int rs = rc_read(ctx, d);
         int ra = rc_write(ctx, a);
-        x64_mov_rr32(b, ra, rs);
+        if (ra != rs || (op <= 27 && !imm))
+            x64_mov_rr32(b, ra, rs);
         if (op <= 25) {
             if (imm)
                 x64_or_ri32(b, ra, (int32_t)imm);
@@ -4248,6 +4419,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_sub_rr64(b, X64_RAX, X64_RDX);
             }
             emit_cr_store_rax(ctx, f);
+            emit_cr_note_rax(ctx, f);
             ctx->insns++;
 
             if (remaining >= 2 && ((pc + 4) & 0xFFFu) != 0) {
@@ -4275,6 +4447,15 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                                           : (exp ? X64_CC_E : X64_CC_NE);
                         ctx->cur_pc = bc_pc;
                         ctx->insns++;
+                        if (loop_backedge(ctx, tgt)) {
+                            if (loop_can_backedge(ctx)) {
+                                size_t j_skip = x64_jcc_rel32(b, cc ^ 1);
+                                emit_loop_backedge(ctx, ctx->insns);
+                                x64_patch_rel32(b, j_skip, b->p);
+                                return 0;
+                            }
+                            loop_note(ctx);
+                        }
                         X64Stub *st = add_stub(ctx, STUB_LINK_EXIT);
                         if (!st) {
                             ctx->insns--;
@@ -4287,6 +4468,51 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                     }
                 }
             }
+            return 0;
+        }
+
+        /* add / subf (no OE) and and / or / xor / mr: compute in place, no RAX staging */
+        if (((xo9 == 266 || xo9 == 40) && !oe) || xo == 28 || xo == 444 || xo == 316) {
+            int arith = (xo9 == 266 || xo9 == 40) && !oe;
+            int s1 = rc_read(ctx, arith ? a : d);
+            int s2 = rc_read(ctx, breg);
+            int dst = rc_write(ctx, arith ? d : a);
+            if (xo9 == 40 && arith) { /* subf: dst = s2 - s1 */
+                if (dst == s2) {
+                    x64_sub_rr32(b, dst, s1);
+                } else if (dst == s1) {
+                    x64_neg_r32(b, dst);
+                    x64_add_rr32(b, dst, s2);
+                } else {
+                    x64_mov_rr32(b, dst, s2);
+                    x64_sub_rr32(b, dst, s1);
+                }
+            } else if (s1 == s2 && xo9 != 266 && xo != 316) { /* and/or rA,rS,rS == mr */
+                if (dst != s1)
+                    x64_mov_rr32(b, dst, s1);
+            } else if (xo9 == 266 && arith && dst != s1 && dst != s2) {
+                x64_lea_sib32(b, dst, s1, s2, 0, 0);
+            } else {
+                int src = s2;
+                if (dst != s1) {
+                    if (dst == s2) {
+                        src = s1; /* all four ops are commutative */
+                    } else {
+                        x64_mov_rr32(b, dst, s1);
+                    }
+                }
+                if (xo9 == 266)
+                    x64_add_rr32(b, dst, src);
+                else if (xo == 28)
+                    x64_and_rr32(b, dst, src);
+                else if (xo == 444)
+                    x64_or_rr32(b, dst, src);
+                else
+                    x64_xor_rr32(b, dst, src);
+            }
+            if (rc)
+                emit_cr0_from_r32(ctx, dst);
+            ctx->insns++;
             return 0;
         }
 
@@ -6170,6 +6396,62 @@ static void sync_cpu_state(CPU *c, X64CpuState *st) {
         update_l1_epoch(c, st, bump_l1 || l2_changed);
 }
 
+/* One translation pass over the block at ctx->start_pc into ctx->b; 0 = ok. */
+static int compile_pass(X64Ctx *ctx, const uint8_t *page_host, uint8_t **out_entry, uint8_t **out_dead) {
+    uint32_t pc = ctx->start_pc;
+    while (((uintptr_t)ctx->b.p & 15u) != 0)
+        x64_nop(&ctx->b);
+    uint8_t *entry = ctx->b.p;
+
+    x64_sub_ri64(&ctx->b, X64_R13, 1);
+    size_t jbudget = x64_jcc_rel32(&ctx->b, X64_CC_LE);
+    x64_cmp_mi32(&ctx->b, X64_RBP, CPU_OFF(irq), 0);
+    size_t jirq = x64_jcc_rel32(&ctx->b, X64_CC_NE);
+    if (ctx->loop_ok)
+        loop_prologue(ctx);
+
+    int ended = 0;
+    for (int i = 0; i < maxblk && ((ctx->cur_pc >> 12) == (pc >> 12)); i++) {
+        uint32_t in = x64_be32(page_host + (ctx->cur_pc & 0xFFFu));
+        int rc = translate_one(ctx, in, page_host, maxblk - i);
+        if (rc < 0) {
+            if (ctx->insns == 0)
+                return -1;
+            rc_flush_all(ctx);
+            emit_icount_add(&ctx->b, ctx->insns);
+            x64_mov_mi32(&ctx->b, X64_RBP, CPU_OFF(pc), ctx->cur_pc);
+            x64_mov_mi32(&ctx->b, X64_RBP, CPU_OFF(jit_exit), X64_EXIT_INTERP);
+            x64_jmp_to(&ctx->b, exit_common_fn);
+            ended = 1;
+            break;
+        }
+        if (rc > 0) {
+            ended = 1;
+            break;
+        }
+        ctx->cur_pc += 4;
+    }
+
+    if (!ended) {
+        rc_flush_all(ctx);
+        emit_exit_direct_or_link(ctx, ctx->cur_pc, ctx->insns);
+    }
+
+    uint8_t *dead_exit = ctx->b.p;
+    x64_patch_rel32(&ctx->b, jbudget, dead_exit);
+    x64_patch_rel32(&ctx->b, jirq, dead_exit);
+    x64_mov_mi32(&ctx->b, X64_RBP, CPU_OFF(pc), pc);
+    x64_mov_mi32(&ctx->b, X64_RBP, CPU_OFF(jit_exit), X64_EXIT_BUDGET);
+    x64_jmp_to(&ctx->b, exit_common_fn);
+
+    emit_stubs(ctx);
+    if (ctx->b.overflow)
+        return -1;
+    *out_entry = entry;
+    *out_dead = dead_exit;
+    return 0;
+}
+
 static uint8_t *compile_block(CPU *c, uint32_t pc, uint32_t phys_page, uint32_t mode, uint8_t **out_dead,
                               uint16_t *out_ppc_bytes, uint64_t *out_sum) {
     (void)mode;
@@ -6180,53 +6462,38 @@ static uint8_t *compile_block(CPU *c, uint32_t pc, uint32_t phys_page, uint32_t 
         return NULL;
 
     X64Ctx ctx;
+    uint8_t *entry = NULL, *dead_exit = NULL;
     ctx_init(&ctx, code_buf, c, pc, phys_page);
-    while (((uintptr_t)ctx.b.p & 15u) != 0)
-        x64_nop(&ctx.b);
-    uint8_t *entry = ctx.b.p;
-
-    x64_sub_ri64(&ctx.b, X64_R13, 1);
-    size_t jbudget = x64_jcc_rel32(&ctx.b, X64_CC_LE);
-    x64_cmp_mi32(&ctx.b, X64_RBP, CPU_OFF(irq), 0);
-    size_t jirq = x64_jcc_rel32(&ctx.b, X64_CC_NE);
-
-    int ended = 0;
-    for (int i = 0; i < maxblk && ((ctx.cur_pc >> 12) == (pc >> 12)); i++) {
-        uint32_t in = x64_be32(page_host + (ctx.cur_pc & 0xFFFu));
-        int rc = translate_one(&ctx, in, page_host, maxblk - i);
-        if (rc < 0) {
-            if (ctx.insns == 0)
+    if (compile_pass(&ctx, page_host, &entry, &dead_exit) < 0)
+        return NULL;
+    if (ctx.loop_seen) {
+        /* Pass 2 with the loop-top state; keep it only if it covers the same instructions with a back-edge. */
+        uint8_t lg[6], ld[6], lvd[X64_VR_CACHE_SLOTS], lfpr = ctx.loop_xmm_is_fpr;
+        int8_t lvg[X64_VR_CACHE_SLOTS];
+        uint32_t insns1 = ctx.insns;
+        memcpy(lg, ctx.loop_guest, sizeof lg);
+        memcpy(ld, ctx.loop_dirty, sizeof ld);
+        memcpy(lvg, ctx.loop_vr_guest, sizeof lvg);
+        memcpy(lvd, ctx.loop_vr_dirty, sizeof lvd);
+        ctx_init(&ctx, code_buf, c, pc, phys_page);
+        ctx.loop_ok = 1;
+        memcpy(ctx.loop_guest, lg, sizeof lg);
+        memcpy(ctx.loop_dirty, ld, sizeof ld);
+        memcpy(ctx.loop_vr_guest, lvg, sizeof lvg);
+        memcpy(ctx.loop_vr_dirty, lvd, sizeof lvd);
+        ctx.loop_xmm_is_fpr = lfpr;
+        if (compile_pass(&ctx, page_host, &entry, &dead_exit) == 0 && ctx.loop_seen > 0 && ctx.insns == insns1) {
+            st_loop_blocks++;
+        } else {
+            ctx_init(&ctx, code_buf, c, pc, phys_page);
+            ctx.loop_seen = 1;
+            if (compile_pass(&ctx, page_host, &entry, &dead_exit) < 0)
                 return NULL;
-            rc_flush_all(&ctx);
-            emit_icount_add(&ctx.b, ctx.insns);
-            x64_mov_mi32(&ctx.b, X64_RBP, CPU_OFF(pc), ctx.cur_pc);
-            x64_mov_mi32(&ctx.b, X64_RBP, CPU_OFF(jit_exit), X64_EXIT_INTERP);
-            x64_jmp_to(&ctx.b, exit_common_fn);
-            ended = 1;
-            break;
         }
-        if (rc > 0) {
-            ended = 1;
-            break;
-        }
-        ctx.cur_pc += 4;
     }
 
-    if (!ended) {
-        rc_flush_all(&ctx);
-        emit_exit_direct_or_link(&ctx, ctx.cur_pc, ctx.insns);
-    }
-
-    uint8_t *dead_exit = ctx.b.p;
-    x64_patch_rel32(&ctx.b, jbudget, dead_exit);
-    x64_patch_rel32(&ctx.b, jirq, dead_exit);
-    x64_mov_mi32(&ctx.b, X64_RBP, CPU_OFF(pc), pc);
-    x64_mov_mi32(&ctx.b, X64_RBP, CPU_OFF(jit_exit), X64_EXIT_BUDGET);
-    x64_jmp_to(&ctx.b, exit_common_fn);
-
-    emit_stubs(&ctx);
     size_t prev_sites = atomic_load_explicit(&g_n_mem_sites, memory_order_relaxed);
-    if (ctx.b.overflow || prev_sites + (size_t)ctx.n_mem_sites > X64_MAX_MEM_SITES)
+    if (prev_sites + (size_t)ctx.n_mem_sites > X64_MAX_MEM_SITES)
         return NULL;
 
     if (ctx.n_mem_sites > 0) {

@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -20,7 +21,7 @@ enum {
     DATA_BASE = 0x20000u,
     VRAM_BASE = 0x40000u,
     HTAB_BASE = 0x60000u,
-    MAX_STEPS = 200000
+    MAX_STEPS = 1000000
 };
 
 int sys_call(CPU *c) {
@@ -3436,6 +3437,569 @@ static void test_phase10a_real_panion(void) {
     g_p8_fpscr = 0u;
 }
 
+/* --- Phase 10B: self-loop register residency, in-place ALU / lea EA, CR-in-RAX bc, ucomisd NaN operand check --- */
+static uint32_t g_p10b_r3, g_p10b_r4, g_p10b_r5, g_p10b_so, g_p10b_ctr, g_p10b_r20;
+
+static void p10b_fill(CPU *c, uint8_t *ram) {
+    c->gpr[3] = g_p10b_r3;
+    c->gpr[4] = g_p10b_r4;
+    c->gpr[5] = g_p10b_r5;
+    c->gpr[27] = 2u;
+    c->gpr[28] = 1u;
+    c->so = g_p10b_so;
+    c->ctr = g_p10b_ctr;
+    for (int f = 0; f < 8; f++)
+        cr_set_field(c, f, (uint32_t)(f * 5 + 3) & 15u);
+    wbe32(ram + DATA_BASE + 0x140u, g_p10b_r3);
+    wbe32(ram + DATA_BASE + 0x144u, g_p10b_r4);
+    wbe32(ram + DATA_BASE + 0x148u, g_p10b_r5);
+    for (uint32_t i = 0; i < 0x400u; i += 4) {
+        wbe32(ram + DATA_BASE + 0x1000u + i, 0x9E3779B9u * (i + 1u));
+        if (i < 0x100u)
+            wbe32(ram + 0x1000u + i, 0x01020304u + 0x11111111u * (i >> 2));
+    }
+    for (int v = 0; v < 8; v++)
+        for (int k = 0; k < 4; k++) {
+            float fv = (float)(v + 1) * 0.5f + (float)k;
+            uint32_t u;
+            memcpy(&u, &fv, 4);
+            wbe32(c->vr[v] + 4 * k, v == 2 ? 1u : (v == 1 ? 0u : u));
+        }
+}
+
+static void setup_p10b(CPU *c, uint8_t *ram) {
+    setup_fp(c, ram);
+    p10b_fill(c, ram);
+}
+
+static void setup_p10b_wrap(CPU *c, uint8_t *ram) {
+    setup_p10b(c, ram);
+    c->gpr[6] = 0xFFFFA000u;
+    c->gpr[7] = 0x1100u;
+    c->gpr[8] = 0x7004u;
+}
+
+static void setup_p10b_dsi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    c->fpr[1] = 0.0;
+    c->fpr[2] = 1.25;
+    p10b_fill(c, ram);
+    c->msr = MSR_FP | MSR_VEC | MSR_ME | MSR_IR | MSR_DR;
+    c->gpr[20] = g_p10b_r20;
+    c->gpr[21] = 0x10099000u; /* unmapped -> DSI */
+    c->gpr[22] = 16u;
+    c->gpr[23] = 0x10023000u; /* PP=3 read-only -> store DSI */
+}
+
+static void setup_p10b_dec(CPU *c, uint8_t *ram) {
+    setup_p10b(c, ram);
+    c->env_spr = det_dec_spr;
+    c->decv = 0x10u;
+    c->dec_armed = 0;
+    c->dec_pend = 0;
+    c->msr = MSR_FP | MSR_ME | MSR_EE;
+}
+
+static uint64_t p10b_rng = 0x0DDB1A5E5BAD5EEDull;
+static uint32_t p10b_r32(void) {
+    uint64_t x = p10b_rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    p10b_rng = x;
+    return (uint32_t)((x * 0x2545F4914F6CDD1Dull) >> 32);
+}
+
+static void setup_p10b_rand(CPU *c, uint8_t *ram) {
+    setup_fp(c, ram);
+    for (uint32_t r = 4; r < 30; r++)
+        c->gpr[r] = p10b_r32();
+    c->gpr[1] = DATA_BASE + 0x400u;
+    c->gpr[2] = DATA_BASE + 0x800u;
+    c->gpr[3] = DATA_BASE + 0xC00u;
+    c->gpr[30] = 0u;
+    c->gpr[31] = 0u;
+    c->ctr = 1u + (p10b_r32() % 24u);
+    c->so = p10b_r32() & 1u;
+    c->ca = p10b_r32() & 1u;
+    c->fpscr = (p10b_r32() & 1u) ? 0x02000000u : 0u;
+    for (int v = 0; v < 16; v++)
+        for (int k = 0; k < 16; k++)
+            c->vr[v][k] = (uint8_t)p10b_r32();
+    for (uint32_t i = 0; i < 4096; i += 4)
+        wbe32(ram + DATA_BASE + i, p10b_r32());
+}
+
+static _Atomic int g_p10b_ext;
+static uint32_t p10b_env_irq(CPU *c, uint32_t ack) {
+    (void)c;
+    (void)ack;
+    return g_p10b_ext ? PEND_EXT : 0u;
+}
+
+static void *p10b_irq_thread(void *arg) {
+    CPU *c = arg;
+    usleep(20000);
+    g_p10b_ext = 1;
+    c->irq = 1u;
+    return NULL;
+}
+
+/* JIT only: an external interrupt raised by another thread stops a resident 5-instruction loop at its top (any
+ * instruction under PT_MAXBLK=1) with every dirty GPR/FPR/VR flushed and icount exact, from either the back-edge or
+ * the block-entry check. */
+static void p10b_async_irq_run(int preset, uint64_t *icount, uint32_t *iters) {
+    const uint32_t loop[] = {
+            insn_d(14, 3, 3, 1), insn_d(14, 4, 4, 2), insn_a(63, 1, 1, 2, 0, 21, 0), insn_v(1, 1, 2, 128, 0),
+            insn_bc(16, 0, -16, 0, 0),
+    };
+    pt_x64_jit_flush();
+    init_cpu_common(g_dut, g_dut_ram, NULL);
+    write_insns_halt(g_dut_ram, CODE_BASE, loop, sizeof loop / sizeof loop[0]);
+    g_dut->msr = MSR_FP | MSR_VEC | MSR_EE | MSR_ME;
+    g_dut->env_irq = p10b_env_irq;
+    g_dut->ctr = 0x40000000u;
+    g_dut->fpr[1] = 0.0;
+    g_dut->fpr[2] = 1.0;
+    for (int k = 0; k < 4; k++)
+        wbe32(g_dut->vr[2] + 4 * k, 1u);
+    pthread_t th;
+    g_p10b_ext = preset;
+    if (preset)
+        g_dut->irq = 1u;
+    else
+        assert(pthread_create(&th, NULL, p10b_irq_thread, g_dut) == 0);
+    jit_run(g_dut);
+    if (!preset)
+        pthread_join(th, NULL);
+    g_p10b_ext = 0;
+    /* PT_MAXBLK=1 can stop at any instruction p of iteration m+1: everything before p in it has retired */
+    uint32_t m = 0x40000000u - g_dut->ctr, p = (g_dut->spr[SPR_SRR0] - CODE_BASE) >> 2;
+    int ok = g_dut->halted && p < 5u && ((g_dut->spr[SPR_SRR0] - CODE_BASE) & 3u) == 0 &&
+             g_dut->gpr[3] == m + (p > 0) && g_dut->gpr[4] == 2u * (m + (p > 1)) &&
+             g_dut->fpr[1] == (double)(m + (p > 2)) && (preset ? m == 0 && p == 0 : m + p > 0);
+    for (int k = 0; k < 4; k++)
+        ok = ok && be32(g_dut->vr[1] + 4 * k) == m + (p > 3);
+    if (!ok) {
+        fprintf(stderr,
+                "FAIL [p10b_async_irq_loop preset=%d]: halted=%d srr0=%08x r3=%08x r4=%08x ctr=%08x f1=%g v1=%08x\n",
+                preset, g_dut->halted, g_dut->spr[SPR_SRR0], g_dut->gpr[3], g_dut->gpr[4], g_dut->ctr, g_dut->fpr[1],
+                be32(g_dut->vr[1]));
+        abort();
+    }
+    g_dut->env_irq = NULL;
+    *icount = g_dut->icount;
+    *iters = 5u * m + p;
+}
+
+static void test_phase10b_codegen(void) {
+    static const uint32_t vals[] = {0u, 1u, 0xFFFFFFFFu, 0x7FFFFFFFu, 0x80000000u, 0x12345678u, 0xFFFF8000u, 5u};
+    enum { NV = sizeof vals / sizeof vals[0] };
+    uint32_t prog[1024];
+    char lbl[64];
+    g_p10b_so = 0;
+    g_p10b_ctr = 3;
+
+    /* 1. Register-register ALU aliasing: (d,a,b) distinct, d==a, d==b, a==b, all equal (or rS,rS = mr), Rc=0/1;
+     *    each result also feeds an indexed load (catches dirty upper halves) and a store */
+    static const uint8_t pats[5][3] = {{3, 4, 5}, {3, 3, 5}, {3, 4, 3}, {3, 4, 4}, {3, 3, 3}};
+    for (int pi = 0; pi < 5; pi++)
+        for (int rc = 0; rc < 2; rc++)
+            for (int vi = 0; vi < NV; vi++)
+                for (int vj = 0; vj < NV; vj += 1 + (vi & 1)) {
+                    uint32_t d = pats[pi][0], a = pats[pi][1], bb = pats[pi][2];
+                    g_p10b_r3 = vals[(vi + vj) % NV];
+                    g_p10b_r4 = vals[vi];
+                    g_p10b_r5 = vals[vj];
+                    size_t n = 0;
+                    const uint32_t ops[6] = {
+                            insn_xo(d, a, bb, 0, 266, rc), insn_xo(d, a, bb, 0, 40, rc), insn_x(31, a, d, bb, 28, rc),
+                            insn_x(31, a, d, bb, 444, rc), insn_x(31, a, d, bb, 316, rc), insn_xo(d, a, bb, 1, 266, rc),
+                    };
+                    for (int k = 0; k < 6; k++) {
+                        prog[n++] = insn_d(32, 3, 13, 0x40);
+                        prog[n++] = insn_d(32, 4, 13, 0x44);
+                        prog[n++] = insn_d(32, 5, 13, 0x48);
+                        prog[n++] = ops[k];
+                        prog[n++] = insn_rlw(21, d, 24, 0, 22, 29, 0);
+                        prog[n++] = insn_x(31, 25, 1, 24, 23, 0);
+                        prog[n++] = insn_xo(26, 26, 25, 0, 266, 0);
+                        prog[n++] = insn_d(36, d, 13, 0x80 + 4 * k);
+                    }
+                    for (int k = 0; k < 6; k++) /* chained: sources cached dirty from the previous op */
+                        prog[n++] = ops[k];
+                    prog[n++] = insn_x(31, 3, 0, 0, 0, 0); /* cmpw cr0, r3, r0 */
+                    snprintf(lbl, sizeof lbl, "p10b_alu_alias_p%d_rc%d_%d_%d", pi, rc, vi, vj);
+                    run_diff(lbl, prog, n, setup_p10b, 1);
+                }
+
+    /* 2. Immediate forms: addi/addis (d==a, d!=a, a==0; imm 0/+-1/extremes), ori..andis. (rS==rA, rS!=rA, imm 0),
+     *    rlwinm (rS==rA, rS!=rA; identity rotate, partial masks, wrapping mask) */
+    static const int32_t imms[5] = {0, 1, -1, 0x7FFF, -0x8000};
+    static const uint32_t uimms[4] = {0u, 1u, 0x8000u, 0xFFFFu};
+    static const uint8_t rlw[6][3] = {{0, 0, 31}, {0, 0, 30}, {5, 0, 31}, {31, 1, 0}, {0, 16, 15}, {8, 24, 31}};
+    for (int vi = 0; vi < NV; vi++)
+        for (int vj = 0; vj < NV; vj += 2) {
+            g_p10b_r3 = vals[vi];
+            g_p10b_r4 = vals[vj];
+            g_p10b_r5 = vals[(vi + 3) % NV];
+            size_t n = 0;
+#define P10B_IMM(insn)                                                                                                 \
+    do {                                                                                                               \
+        prog[n++] = insn_d(32, 3, 13, 0x40);                                                                           \
+        prog[n++] = insn_d(32, 4, 13, 0x44);                                                                           \
+        prog[n++] = (insn);                                                                                            \
+        prog[n++] = insn_rlw(21, 3, 24, 0, 22, 29, 0);                                                                 \
+        prog[n++] = insn_x(31, 25, 1, 24, 23, 0);                                                                      \
+        prog[n++] = insn_xo(26, 26, 25, 0, 266, 0);                                                                    \
+        prog[n++] = insn_xo(27, 27, 3, 0, 40, 0);                                                                      \
+    } while (0)
+            for (int op = 14; op <= 15; op++)
+                for (int ai = 0; ai < 3; ai++)
+                    for (int ii = 0; ii < 5; ii++)
+                        P10B_IMM(insn_d((uint32_t)op, 3, ai == 0 ? 3u : (ai == 1 ? 4u : 0u), imms[ii]));
+            for (int op = 24; op <= 29; op++)
+                for (int si = 0; si < 2; si++)
+                    for (int ii = 0; ii < 4; ii++)
+                        P10B_IMM(insn_d((uint32_t)op, si ? 4u : 3u, 3, (int32_t)uimms[ii]));
+            for (int si = 0; si < 2; si++)
+                for (int ri = 0; ri < 6; ri++)
+                    P10B_IMM(insn_rlw(21, si ? 4u : 3u, 3, rlw[ri][0], rlw[ri][1], rlw[ri][2], ri & 1));
+#undef P10B_IMM
+            snprintf(lbl, sizeof lbl, "p10b_imm_alias_%d_%d", vi, vj);
+            run_diff(lbl, prog, n, setup_p10b, 1);
+        }
+
+    /* 3. lea EA wraparound: 0xFFFFA000 + 0x7000 -> 0x1000 (D-form, X-form, update form, rA=0, negative disp) */
+    g_p10b_r3 = 0x11u;
+    g_p10b_r4 = 0xA5A55A5Au;
+    g_p10b_r5 = 0xC0DEF00Du;
+    {
+        const uint32_t wrap[] = {
+                insn_d(32, 10, 6, 0x7000),       insn_d(34, 11, 6, 0x7003),       insn_d(40, 12, 6, 0x7002),
+                insn_d(42, 14, 6, 0x7006),       insn_d(50, 12, 6, 0x7008),       insn_d(48, 13, 6, 0x7010),
+                insn_d(36, 5, 6, 0x7020),        insn_d(38, 4, 6, 0x7024),        insn_d(44, 4, 6, 0x7026),
+                insn_d(54, 2, 6, 0x7028),        insn_d(52, 3, 6, 0x7030),        insn_d(32, 15, 7, -0x100),
+                insn_d(36, 10, 7, -0xF0),        insn_x(31, 16, 6, 8, 23, 0),     insn_x(31, 11, 6, 8, 151, 0),
+                insn_x(31, 17, 6, 8, 599, 0),    insn_d(32, 18, 0, 0x1000),       insn_d(36, 18, 0, 0x1080),
+                insn_d(34, 19, 0, 0x1003),       insn_d(33, 20, 6, 0x7040),       insn_d(32, 21, 6, 4),
+                insn_xo(22, 6, 6, 0, 266, 0),    insn_d(14, 23, 7, -0x1100),      insn_d(14, 24, 7, 0x7FFF),
+                insn_d(37, 4, 7, -0x40),         insn_d(32, 25, 7, 0),
+        };
+        run_diff("p10b_ea_wrap", wrap, sizeof wrap / sizeof wrap[0], setup_p10b_wrap, 1);
+    }
+
+    /* 4. CR value still in RAX: every Rc=1 / cmp producer immediately followed by a bc on that field (LT/GT/EQ/SO and
+     *    another field), conditional and CTR-decrementing BO, SO=0/1; each not-taken path sets one bit of r20/r21 */
+    static const uint32_t pairs[10][2] = {
+            {0u, 0u},          {1u, 0u},          {0u, 1u},          {0xFFFFFFFFu, 1u}, {0x7FFFFFFFu, 1u},
+            {0x80000000u, 0xFFFFFFFFu}, {5u, 5u}, {0xFFFFFFFBu, 5u}, {0x80000000u, 0x80000000u}, {0x12345678u, 0x9ABCDEF0u},
+    };
+    static const uint32_t bos[6] = {12u, 4u, 8u, 0u, 10u, 2u};
+    struct {
+        uint32_t insn, f;
+    } prods[] = {
+            {insn_xo(3, 4, 5, 0, 266, 1), 0},  {insn_xo(3, 4, 5, 0, 40, 1), 0},   {insn_x(31, 4, 3, 5, 28, 1), 0},
+            {insn_x(31, 4, 3, 5, 444, 1), 0},  {insn_x(31, 4, 3, 5, 316, 1), 0},  {insn_d(13, 3, 4, -1), 0},
+            {insn_d(28, 4, 3, 0x8001), 0},     {insn_rlw(21, 4, 3, 1, 0, 31, 1), 0}, {insn_d(11, 0, 4, 5), 0},
+            {insn_d(10, 0, 4, 5), 0},          {insn_x(31, 0, 4, 5, 0, 0), 0},    {insn_x(31, 0, 4, 5, 32, 0), 0},
+            {insn_x(31, 3 << 2, 4, 5, 0, 0), 3}, {insn_d(11, 6 << 2, 4, -1), 6}, {insn_xo(3, 4, 5, 1, 266, 1), 0},
+            {insn_xo(3, 4, 0, 0, 104, 1), 0},  {insn_xo(3, 4, 5, 0, 8, 1), 0},    {insn_xo(3, 4, 5, 0, 235, 1), 0},
+            {insn_x(31, 4, 3, 3, 824, 1), 0},  {insn_x(31, 3, 3, 5, 444, 1), 0},
+    };
+    enum { NPROD = sizeof prods / sizeof prods[0] };
+    for (int pi = 0; pi < 10; pi++)
+        for (uint32_t so = 0; so < 2; so++)
+            for (int bi = 0; bi < 6; bi++)
+                for (int sel = 0; sel < 5; sel++)
+                    for (int gap = 0; gap < 2; gap++) {
+                        g_p10b_r3 = 0x5555u;
+                        g_p10b_r4 = pairs[pi][0];
+                        g_p10b_r5 = pairs[pi][1];
+                        g_p10b_so = so;
+                        size_t n = 0;
+                        for (int k = 0; k < NPROD; k++) {
+                            uint32_t f = prods[k].f;
+                            uint32_t bit =
+                                    sel < 4 ? f * 4u + (uint32_t)sel : ((f + 1u) & 7u) * 4u + (uint32_t)(k & 3);
+                            uint32_t acc = 20u + (uint32_t)(k / 12);
+                            prog[n++] = insn_mtspr(9, (k & 1) ? 27 : 28);
+                            prog[n++] = prods[k].insn;
+                            if (gap) /* RAX clobbered between producer and bc: the CR must be re-read */
+                                prog[n++] = insn_xo(9, 5, 4, 0, 75, 0);
+                            prog[n++] = insn_bc(bos[bi], bit, 8, 0, 0);
+                            prog[n++] = insn_d(14, acc, acc, 1 << (k % 12));
+                        }
+                        snprintf(lbl, sizeof lbl, "p10b_cr_rax_%d_so%u_bo%u_s%d_g%d", pi, so, bos[bi], sel, gap);
+                        run_diff(lbl, prog, n, setup_p10b, 1);
+                    }
+    g_p10b_so = 0;
+
+    /* 5. Self-loop shapes: fused cmpw/cmplw (cr0 and cr3) + blt, cmpwi/cmplwi + bne/ble, Rc=1 + bne and bdnzt/bdnzf,
+     *    bdnz over memory, `bdnz .`, unconditional b back-edge, two back-edges, >6 live GPRs, mixed FPR/VR traffic */
+    struct {
+        const char *name;
+        uint32_t r3, r4, r5, ctr;
+        uint32_t n;
+        uint32_t insns[16];
+    } loops[] = {
+            {"cmpw_blt", 0xFFFFFFFBu, 0, 40, 3, 4,
+             {insn_d(14, 3, 3, 1), insn_xo(4, 4, 3, 0, 266, 0), insn_x(31, 0, 3, 5, 0, 0), insn_bc(12, 0, -12, 0, 0)}},
+            {"cmplw_blt_wrap", 0xFFFFFFFBu, 0, 40, 3, 4,
+             {insn_d(14, 3, 3, 1), insn_xo(4, 4, 3, 0, 266, 0), insn_x(31, 0, 3, 5, 32, 0), insn_bc(12, 0, -12, 0, 0)}},
+            {"cmplw_blt", 0, 0, 40, 3, 4,
+             {insn_d(14, 3, 3, 1), insn_xo(4, 4, 3, 0, 266, 0), insn_x(31, 0, 3, 5, 32, 0), insn_bc(12, 0, -12, 0, 0)}},
+            {"cmpw_cr3_blt", 0x7FFFFFF0u, 0, 0x7FFFFFFFu, 3, 4,
+             {insn_d(14, 3, 3, 1), insn_xo(4, 4, 3, 0, 266, 0), insn_x(31, 3 << 2, 3, 5, 0, 0),
+              insn_bc(12, 12, -12, 0, 0)}},
+            {"cmpwi_bne", 0, 0, 0, 3, 3, {insn_d(14, 3, 3, 1), insn_d(11, 0, 3, 1000), insn_bc(4, 2, -8, 0, 0)}},
+            {"cmplwi_ble", 0, 0, 0, 3, 3, {insn_d(14, 3, 3, 3), insn_d(10, 0, 3, 700), insn_bc(4, 1, -8, 0, 0)}},
+            {"addic_dot_bne", 0, 0, 300, 3, 3, {insn_d(14, 4, 4, 1), insn_d(13, 5, 5, -1), insn_bc(4, 2, -8, 0, 0)}},
+            {"bdnzt_gt", 0, 0, 300, 120, 3, {insn_d(14, 4, 4, 1), insn_d(13, 5, 5, -1), insn_bc(8, 1, -8, 0, 0)}},
+            {"bdnzf_eq_ctr", 0, 0, 0, 20, 3, {insn_d(14, 3, 3, 1), insn_d(11, 0, 3, 50), insn_bc(0, 2, -8, 0, 0)}},
+            {"bdnzf_eq_cond", 0, 0, 0, 1000, 3, {insn_d(14, 3, 3, 1), insn_d(11, 0, 3, 50), insn_bc(0, 2, -8, 0, 0)}},
+            {"bdnz_mem", 0, 0, 0, 300, 6,
+             {insn_x(31, 6, 1, 7, 23, 0), insn_xo(4, 4, 6, 0, 266, 0), insn_x(31, 4, 13, 7, 151, 0),
+              insn_d(14, 7, 7, 4), insn_d(28, 7, 7, 0x3FC), insn_bc(16, 0, -20, 0, 0)}},
+            {"bdnz_dot", 0, 0, 0, 5000, 1, {insn_bc(16, 0, 0, 0, 0)}},
+            {"b_backedge", 0, 0, 0, 3, 4,
+             {insn_d(14, 3, 3, 1), insn_d(11, 0, 3, 500), insn_bc(12, 2, 8, 0, 0), insn_b(-12, 0, 0)}},
+            {"two_backedges", 0, 0, 0, 3, 6,
+             {insn_d(14, 3, 3, 1), insn_d(28, 3, 6, 1), insn_bc(4, 2, -8, 0, 0), insn_d(14, 4, 4, 1),
+              insn_d(11, 0, 3, 300), insn_bc(12, 0, -20, 0, 0)}},
+            {"gpr_pressure", 1, 2, 3, 200, 11,
+             {insn_xo(6, 6, 3, 0, 266, 0), insn_xo(7, 7, 6, 0, 266, 0), insn_xo(8, 8, 7, 0, 266, 0),
+              insn_xo(9, 9, 8, 0, 266, 0), insn_xo(10, 10, 9, 0, 266, 0), insn_xo(11, 11, 10, 0, 266, 0),
+              insn_xo(12, 12, 11, 0, 266, 0), insn_x(31, 12, 14, 14, 316, 0), insn_xo(15, 15, 14, 0, 40, 0),
+              insn_d(14, 3, 3, 1), insn_bc(16, 0, -40, 0, 0)}},
+            {"fpr_vr_mixed", 0, 0, 0, 100, 10,
+             {insn_a(63, 1, 1, 2, 0, 21, 0), insn_v(1, 1, 2, 128, 0), insn_a(63, 3, 3, 0, 4, 25, 0),
+              insn_v(3, 3, 4, 10, 0), insn_d(50, 5, 1, 0), insn_d(54, 1, 1, 8), insn_a(63, 6, 5, 2, 6, 29, 0),
+              insn_v(5, 5, 1, 1220, 0), insn_d(14, 3, 3, 1), insn_bc(16, 0, -36, 0, 0)}},
+            {"fp_single_loop", 0, 0, 0, 64, 5,
+             {insn_a(59, 1, 1, 2, 0, 21, 0), insn_a(59, 3, 3, 0, 4, 25, 0), insn_d(52, 1, 1, 0x20),
+              insn_d(48, 7, 1, 0x20), insn_bc(16, 0, -16, 0, 0)}},
+            /* two back-edges in different XMM modes, f1 and v1 sharing a slot index */
+            {"fpr_then_vr_backedges", 0, 0, 0, 3, 7,
+             {insn_a(63, 1, 1, 2, 0, 21, 0), insn_d(28, 3, 6, 1), insn_d(14, 3, 3, 1), insn_bc(4, 2, -12, 0, 0),
+              insn_v(1, 1, 2, 128, 0), insn_d(11, 0, 3, 300), insn_bc(12, 0, -24, 0, 0)}},
+            {"vr_then_fpr_backedges", 0, 0, 0, 3, 7,
+             {insn_v(1, 1, 2, 128, 0), insn_d(28, 3, 6, 1), insn_d(14, 3, 3, 1), insn_bc(4, 2, -12, 0, 0),
+              insn_a(63, 1, 1, 2, 0, 21, 0), insn_d(11, 0, 3, 300), insn_bc(12, 0, -24, 0, 0)}},
+            {"budget_gpr", 0, 0, 0, 70000, 2, {insn_d(14, 3, 3, 1), insn_bc(16, 0, -4, 0, 0)}},
+            {"budget_fpr_vr", 0, 0, 0, 70000, 4,
+             {insn_a(63, 1, 1, 2, 0, 21, 0), insn_v(1, 1, 2, 128, 0), insn_d(14, 3, 3, 1), insn_bc(16, 0, -12, 0, 0)}},
+    };
+    for (size_t li = 0; li < sizeof loops / sizeof loops[0]; li++)
+        for (int fx = 0; fx < 2; fx++) {
+            g_p10b_r3 = loops[li].r3;
+            g_p10b_r4 = loops[li].r4;
+            g_p10b_r5 = loops[li].r5;
+            g_p10b_ctr = loops[li].ctr;
+            snprintf(lbl, sizeof lbl, "p10b_loop_%s", loops[li].name);
+            if (fx) {
+                /* same loop entered from a predecessor block whose cache state differs from the loop top */
+                size_t n = 0;
+                prog[n++] = insn_d(14, 9, 9, 7);
+                prog[n++] = insn_a(63, 2, 2, 2, 0, 21, 0);
+                prog[n++] = insn_b(4, 0, 0);
+                memcpy(prog + n, loops[li].insns, loops[li].n * 4);
+                n += loops[li].n;
+                snprintf(lbl, sizeof lbl, "p10b_loop_%s_entry", loops[li].name);
+                run_diff(lbl, prog, n, setup_p10b, 1);
+            } else {
+                run_diff(lbl, loops[li].insns, loops[li].n, setup_p10b, 1);
+            }
+        }
+
+    /* 6. DSI mid-loop with dirty GPR + FPR + VR caches: store into the read-only page, load from the unmapped page,
+     *    and a CR0 producer (addic.) whose loop-carried CR must be exact at the faulting store */
+    {
+        g_p10b_ctr = 100;
+        g_p10b_r20 = 0x10022F00u;
+        const uint32_t st_loop[] = {
+                insn_d(14, 3, 3, 1),           insn_a(63, 1, 1, 2, 0, 21, 0), insn_v(1, 1, 2, 128, 0),
+                insn_d(36, 3, 20, 0),          insn_d(54, 1, 20, 8),          insn_x(31, 1, 20, 22, 231, 0),
+                insn_d(14, 20, 20, 0x40),      insn_bc(16, 0, -28, 0, 0),
+        };
+        run_diff("p10b_dsi_loop_store_ro", st_loop, sizeof st_loop / sizeof st_loop[0], setup_p10b_dsi, 1);
+        g_p10b_r20 = 0x10023F00u;
+        const uint32_t ld_loop[] = {
+                insn_d(14, 3, 3, 1),           insn_a(63, 1, 1, 2, 0, 21, 0), insn_v(1, 1, 2, 128, 0),
+                insn_d(32, 6, 20, 0),          insn_d(50, 7, 20, 8),          insn_x(31, 7, 20, 22, 103, 0),
+                insn_xo(4, 4, 6, 0, 266, 0),   insn_d(14, 20, 20, 0x40),      insn_bc(16, 0, -32, 0, 0),
+        };
+        run_diff("p10b_dsi_loop_load_unmapped", ld_loop, sizeof ld_loop / sizeof ld_loop[0], setup_p10b_dsi, 1);
+        g_p10b_r20 = 0x10022800u;
+        g_p10b_r5 = 100;
+        const uint32_t cr_loop[] = {
+                insn_d(13, 5, 5, -1), insn_d(36, 3, 20, 0), insn_d(14, 20, 20, 0x100), insn_bc(4, 2, -12, 0, 0),
+        };
+        run_diff("p10b_dsi_loop_cr0", cr_loop, sizeof cr_loop / sizeof cr_loop[0], setup_p10b_dsi, 1);
+    }
+
+    /* 7. Dead CR0 at a fault: the producer's CR (and a later overwriting Rc=1 op) must be exact when the intervening
+     *    load/store DSIs */
+    for (int pi = 0; pi < 10; pi++) {
+        g_p10b_r4 = pairs[pi][0];
+        g_p10b_r5 = pairs[pi][1];
+        g_p10b_r20 = 0x10022000u;
+        const uint32_t p1[] = {insn_xo(3, 4, 5, 0, 266, 1), insn_d(32, 6, 21, 0), insn_bc(12, 2, 8, 0, 0),
+                               insn_d(14, 7, 0, 1)};
+        const uint32_t p2[] = {insn_d(11, 0, 4, 5), insn_d(36, 4, 23, 0), insn_bc(12, 0, 8, 0, 0), insn_d(14, 7, 0, 1)};
+        const uint32_t p3[] = {insn_x(31, 4, 3, 5, 28, 1), insn_d(50, 7, 21, 0), insn_bc(4, 2, 8, 0, 0),
+                               insn_d(14, 7, 0, 1)};
+        const uint32_t p4[] = {insn_xo(3, 4, 5, 0, 40, 1), insn_x(31, 1, 23, 22, 231, 0), insn_bc(12, 1, 8, 0, 0),
+                               insn_d(14, 7, 0, 1)};
+        const uint32_t p5[] = {insn_xo(3, 4, 5, 0, 266, 1), insn_d(32, 6, 21, 0), insn_xo(3, 5, 4, 0, 40, 1),
+                               insn_bc(12, 2, 8, 0, 0), insn_d(14, 7, 0, 1)};
+        const uint32_t p6[] = {insn_x(31, 0, 4, 5, 0, 0), insn_d(32, 6, 20, 0), insn_bc(12, 0, 8, 0, 0),
+                               insn_d(36, 4, 23, 0), insn_d(14, 7, 0, 1)};
+        const struct {
+            const char *nm;
+            const uint32_t *p;
+            size_t n;
+        } ps[] = {{"add_lwz", p1, 4}, {"cmpwi_stw", p2, 4}, {"and_lfd", p3, 4},
+                  {"subf_stvx", p4, 4}, {"dead_cr0", p5, 5}, {"cmpw_ok_then_stw", p6, 5}};
+        for (size_t k = 0; k < sizeof ps / sizeof ps[0]; k++) {
+            snprintf(lbl, sizeof lbl, "p10b_deadcr_%s_%d", ps[k].nm, pi);
+            run_diff(lbl, ps[k].p, ps[k].n, setup_p10b_dsi, 1);
+        }
+    }
+
+    /* 8. Decrementer IRQ taken mid-loop (mtdec inside the resident loop body) */
+    {
+        g_p10b_r3 = 0;
+        g_p10b_r4 = 0;
+        g_p10b_r5 = 20;
+        g_p10b_ctr = 100;
+        const uint32_t dec_loop[] = {
+                insn_d(14, 5, 5, -1), insn_mtspr(22, 5),           insn_d(14, 3, 3, 1),
+                insn_a(63, 1, 1, 2, 0, 21, 0), insn_xo(4, 4, 3, 0, 266, 0), insn_bc(16, 0, -20, 0, 0),
+        };
+        run_diff("p10b_dec_irq_loop", dec_loop, sizeof dec_loop / sizeof dec_loop[0], setup_p10b_dec, 1);
+    }
+
+    /* 9. Random loop bodies: int/rlw/load/store/FP/VMX ops over r4..r29 (GPR eviction), Rc=1 + forward bc skips,
+     *    a bounded mid-body back-edge (r31 counter, cr7) and a closing bdnz */
+    for (int iter = 0; iter < 800; iter++) {
+        size_t n = 0;
+        uint32_t len = 6u + (p10b_r32() % 14u);
+        uint32_t mid = p10b_r32() % len;
+        int have_mid = (p10b_r32() & 3u) != 0;
+        while (n < len) {
+            if (have_mid && n == mid) {
+                prog[n++] = insn_d(14, 31, 31, 1);
+                prog[n++] = insn_d(10, 7 << 2, 31, (int32_t)(4u + (p10b_r32() % 24u)));
+                prog[n] = insn_bc(12, 28, -(int32_t)(4 * n), 0, 0);
+                n++;
+                continue;
+            }
+            uint32_t pick = p10b_r32() % 9u;
+            uint32_t d = 4 + (p10b_r32() % 26u), a = 4 + (p10b_r32() % 26u), bb = 4 + (p10b_r32() % 26u);
+            int rc = (int)(p10b_r32() & 1u);
+            if (pick == 0) {
+                static const uint32_t ops[] = {14, 15, 12, 13, 24, 25, 26, 27, 28, 29, 7};
+                prog[n++] = insn_d(ops[p10b_r32() % (sizeof ops / sizeof ops[0])], d, (p10b_r32() & 3u) ? a : 0,
+                                   (int16_t)(p10b_r32() & 0xFFFFu));
+            } else if (pick == 1) {
+                static const uint32_t xos[] = {266, 40, 10, 8, 138, 136, 104, 235};
+                uint32_t xo = xos[p10b_r32() % (sizeof xos / sizeof xos[0])];
+                prog[n++] = insn_xo(d, (p10b_r32() & 3u) ? a : d, (p10b_r32() & 3u) ? bb : a, (int)(p10b_r32() & 1u),
+                                    xo, rc);
+            } else if (pick == 2) {
+                static const uint32_t xos[] = {28, 60, 444, 412, 316, 476, 124, 24, 536, 792};
+                uint32_t s = (p10b_r32() & 3u) ? a : d;
+                prog[n++] = insn_x(31, s, d, (p10b_r32() & 3u) ? bb : s, xos[p10b_r32() % (sizeof xos / sizeof xos[0])],
+                                   rc);
+            } else if (pick == 3) {
+                prog[n++] = insn_rlw((p10b_r32() & 1u) ? 21u : 20u, (p10b_r32() & 1u) ? a : d, d, p10b_r32() & 31u,
+                                     p10b_r32() & 31u, p10b_r32() & 31u, rc);
+            } else if (pick == 4) {
+                static const uint32_t lsops[] = {32, 34, 40, 42, 36, 38, 44, 50, 54, 48, 52};
+                uint32_t op = lsops[p10b_r32() % (sizeof lsops / sizeof lsops[0])];
+                uint32_t base = 1 + (p10b_r32() % 3u);
+                int16_t off = (int16_t)(((int)(p10b_r32() % 256u) - 128) & ~7);
+                prog[n++] = insn_d(op, op >= 48 ? 1 + (p10b_r32() % 11u) : d, base, off);
+            } else if (pick == 5 && n + 2 < len) {
+                uint32_t crf = p10b_r32() % 7u;
+                uint32_t r = p10b_r32() % 3u;
+                if (r == 0)
+                    prog[n++] = insn_d(11, crf << 2, a, (int16_t)(p10b_r32() & 0xFFFFu));
+                else if (r == 1)
+                    prog[n++] = insn_x(31, crf << 2, a, bb, (p10b_r32() & 1u) ? 32u : 0u, 0);
+                else {
+                    crf = 0;
+                    prog[n++] = insn_xo(d, a, bb, 0, (p10b_r32() & 1u) ? 266u : 40u, 1);
+                }
+                static const uint32_t bo5[] = {12u, 4u, 12u, 4u, 20u}; /* never CTR: the closing bdnz bounds the loop */
+                prog[n++] = insn_bc(bo5[p10b_r32() % 5u], (crf << 2) | (p10b_r32() & 3u), 8, 0, 0);
+                prog[n++] = insn_d(14, d, a, 123);
+            } else if (pick == 6) {
+                uint32_t fd = 1 + (p10b_r32() % 11u), fa = 1 + (p10b_r32() % 11u), fb = 1 + (p10b_r32() % 11u);
+                uint32_t op = (p10b_r32() & 1u) ? 59u : 63u;
+                static const uint32_t xos[] = {18, 20, 21, 25};
+                uint32_t xo = xos[p10b_r32() % 4u];
+                prog[n++] = insn_a(op, fd, fa, xo == 25 ? 0 : fb, xo == 25 ? fb : 0, xo, 0);
+            } else if (pick == 7) {
+                static const uint32_t vxs[] = {128, 1152, 1028, 1156, 1220, 388, 140, 0};
+                uint32_t vd = 1 + (p10b_r32() % 12u), va = 1 + (p10b_r32() % 12u), vb = 1 + (p10b_r32() % 12u);
+                prog[n++] = insn_v(vd, va, vb, vxs[p10b_r32() % (sizeof vxs / sizeof vxs[0])], 0);
+            } else {
+                prog[n++] = insn_x(31, a, d, 0, (p10b_r32() & 1u) ? 954u : 26u, rc);
+            }
+        }
+        prog[n] = insn_bc(16, 0, -(int32_t)(4 * n), 0, 0);
+        n++;
+        snprintf(lbl, sizeof lbl, "p10b_loop_rand_%03d", iter);
+        run_diff(lbl, prog, n, setup_p10b_rand, 1);
+    }
+
+    /* 11. Double fast-path NaN operands: with no operand pre-check, a QNaN/SNaN in frA/frB/frC (XX=1/RN=0 fast path,
+     *     XX=0 and RN!=0 cold paths) must reach the helper through the NaN result, with the cached operand (also when
+     *     frD aliases it) intact; a NaN-consuming op, Rc=1 and mffs follow */
+    static const uint32_t p10b_fxo[] = {18, 20, 21, 25, 28, 29, 30, 31};
+    static const uint32_t p10b_fps[] = {0x02000000u, 0x02000001u, 0u, 0x02000003u};
+    static const uint32_t p10b_oth[] = {2, 0, 16, 13};
+    for (int xi = 0; xi < 8; xi++)
+        for (int pos = 0; pos < 3; pos++)
+            for (int nan = 18; nan <= 19; nan++)
+                for (int oi = 0; oi < 4; oi++) {
+                    uint32_t xo = p10b_fxo[xi];
+                    int fma = xo >= 28;
+                    if ((pos == 1 && xo == 25) || (pos == 2 && !fma && xo != 25))
+                        continue;
+                    uint32_t r[3] = {p10b_oth[oi], 3, 4};
+                    r[pos] = (uint32_t)nan;
+                    uint32_t fb = xo == 25 ? 0 : r[1], fc = (fma || xo == 25) ? r[2] : 0;
+                    int rc = (xi + oi) & 1;
+                    g_p8_fpscr = p10b_fps[(pos + oi + nan) & 3];
+                    g_p8_vscr = 0;
+                    size_t n = 0;
+                    prog[n++] = insn_a(63, 26, r[0], fb, fc, xo, rc);
+                    prog[n++] = insn_a(63, 27, 26, 2, 0, 21, 0);
+                    prog[n++] = insn_x(63, 28, 0, 0, 583, 0);
+                    prog[n++] = insn_a(63, (uint32_t)nan, r[0], fb, fc, xo, rc);
+                    prog[n++] = insn_a(63, 29, (uint32_t)nan, 3, 0, 21, 0);
+                    prog[n++] = insn_x(63, 30, 0, 0, 583, 0);
+                    snprintf(lbl, sizeof lbl, "p10b_fp_nan_x%u_p%d_f%d_o%u", xo, pos, nan, p10b_oth[oi]);
+                    run_diff(lbl, prog, n, setup_fp_p8, 1);
+                }
+    g_p8_fpscr = 0u;
+
+    /* 10. Asynchronous external interrupt during a resident loop (JIT only) */
+    uint64_t ic0 = 0, ic1 = 0;
+    uint32_t n0 = 0, n1 = 0;
+    p10b_async_irq_run(1, &ic0, &n0);
+    p10b_async_irq_run(0, &ic1, &n1);
+    if (ic1 != ic0 + n1) {
+        fprintf(stderr, "FAIL [p10b_async_irq_loop]: icount=%llu expected %llu + %u\n", (unsigned long long)ic1,
+                (unsigned long long)ic0, n1);
+        abort();
+    }
+    g_p10b_ctr = 3;
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -4314,6 +4878,7 @@ int main(int argc, char **argv) {
     test_phase10a_real_panion();
     test_vmx_random_stress();
     test_random_stress();
+    test_phase10b_codegen();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }
