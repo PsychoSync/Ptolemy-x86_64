@@ -4299,6 +4299,187 @@ static void test_phase11a_vex3(void) {
     run_diff("phase11a_vex3_helper_interleave", prog, sizeof prog / sizeof prog[0], setup_phase11a_vex3, 1);
 }
 
+static void setup_phase11b_ras(CPU *c, uint8_t *ram) {
+    seed_int_regs(c, ram);
+    c->gpr[3] = c->gpr[4] = c->gpr[20] = 0;
+}
+
+static void setup_phase11b_ras_sc(CPU *c, uint8_t *ram) {
+    setup_sys2_mmu(c, ram);
+    c->gpr[8] = 0;
+    wbe32(ram + 0xC00u, insn_xl(0, 0, 50, 0));
+}
+
+typedef struct {
+    CPU *cpu;
+    uint8_t *ram;
+    int hit;
+} Phase11bWait;
+
+static void *phase11b_wait_marker(void *arg) {
+    Phase11bWait *wait = arg;
+    for (int i = 0; i < 10000; i++) {
+        if (be32(wait->ram + DATA_BASE) == 1) {
+            wait->hit = 1;
+            break;
+        }
+        usleep(100);
+    }
+    wait->cpu->halted = 1;
+    return NULL;
+}
+
+static void test_phase11b_ras(void) {
+    const uint32_t recursive[] = {
+            insn_d(14, 3, 0, 0),
+            insn_d(14, 4, 0, 0),
+            insn_d(15, 1, 0, DATA_BASE >> 16),
+            insn_b(8, 0, 1),             /* bl recurse */
+            insn_b(76, 0, 0),            /* skip function */
+            insn_d(14, 3, 3, 1),         /* recurse: depth */
+            insn_rlw(21, 3, 12, 2, 0, 29, 0),
+            insn_mfspr(10, 8),
+            insn_x(31, 10, 1, 12, 151, 0), /* stwx lr, r1, depth*4 */
+            insn_d(11, 0, 3, 24),
+            insn_bc(12, 0, 24, 0, 0),    /* blt child */
+            insn_rlw(21, 3, 12, 2, 0, 29, 0),
+            insn_x(31, 10, 1, 12, 23, 0), /* lwzx saved lr */
+            insn_mtspr(8, 10),
+            insn_d(14, 3, 3, -1),
+            insn_xl(20, 0, 16, 0),
+            insn_b(-44, 0, 1),           /* bl recurse */
+            insn_d(14, 4, 4, 1),         /* count returns */
+            insn_rlw(21, 3, 12, 2, 0, 29, 0),
+            insn_x(31, 10, 1, 12, 23, 0),
+            insn_mtspr(8, 10),
+            insn_d(14, 3, 3, -1),
+            insn_xl(20, 0, 16, 0),
+    };
+    run_diff("phase11b_ras_recursive_wrap", recursive, sizeof recursive / sizeof recursive[0], setup_phase11b_ras, 1);
+    assert(g_ref->gpr[3] == 0 && g_ref->gpr[4] == 23);
+
+    const uint32_t mismatch[] = {
+            insn_d(15, 6, 0, (CODE_BASE + 7 * 4) >> 16),
+            insn_d(24, 6, 6, (CODE_BASE + 7 * 4) & 0xFFFFu),
+            insn_b(12, 0, 1),            /* bl mismatch_fn */
+            insn_d(14, 3, 0, 100),       /* original LR path */
+            insn_b(24, 0, 0),
+            insn_mtspr(8, 6),             /* mismatch_fn: mtlr r6 */
+            insn_xl(20, 0, 16, 0),       /* blr misses RAS */
+            insn_d(14, 4, 0, 1),         /* mismatch target */
+            insn_b(8, 0, 0),
+            insn_b(0, 0, 0),
+    };
+    run_diff("phase11b_ras_mtlr_mismatch", mismatch, sizeof mismatch / sizeof mismatch[0], setup_phase11b_ras, 1);
+    assert(g_ref->gpr[3] == 0 && g_ref->gpr[4] == 1);
+
+    const uint32_t icbi_prog[] = {
+            insn_d(15, 5, 0, CODE_BASE >> 16),
+            insn_d(14, 20, 0, 0),
+            insn_b(20, 0, 1),            /* warm return site */
+            insn_d(24, 0, 0, 0),         /* changed from ori to addi */
+            insn_d(14, 20, 0, 1),
+            insn_b(8, 0, 1),             /* second call */
+            insn_b(32, 0, 0),
+            insn_d(11, 0, 20, 0),
+            insn_bc(12, 2, 12, 0, 0),    /* warm path: skip store */
+            insn_d(15, 21, 0, 0x3800),   /* alternate nop: addi r0,r0,0 */
+            insn_d(36, 21, 5, 12),       /* replace instruction at CODE_BASE+12 */
+            insn_x(31, 0, 0, 5, 982, 0), /* icbi return page */
+            insn_xl(20, 0, 16, 0),
+            insn_b(0, 0, 0),
+    };
+    run_diff("phase11b_ras_icbi_return_page", icbi_prog, sizeof icbi_prog / sizeof icbi_prog[0],
+             setup_phase11b_ras, 1);
+    assert(g_ref->gpr[20] == 1 && be32(g_ref_ram + CODE_BASE + 12) == 0x38000000u);
+
+    const uint32_t sc_prog[] = {
+            insn_b(16, 0, 1),            /* bl sc_fn */
+            insn_d(15, 9, 0, DATA_BASE >> 16),
+            insn_d(36, 8, 9, 0),         /* completion marker */
+            insn_b(0, 0, 0),
+            17u << 26 | 2u,               /* sc_fn: sc -> 0xC00 -> rfi */
+            insn_d(14, 8, 8, 1),
+            insn_xl(20, 0, 16, 0),       /* RAS was cleared */
+    };
+    pt_x64_jit_flush();
+    init_cpu_common(g_ref, g_ref_ram, setup_phase11b_ras_sc);
+    init_cpu_common(g_dut, g_dut_ram, setup_phase11b_ras_sc);
+    write_insns(g_ref_ram, CODE_BASE, sc_prog, sizeof sc_prog / sizeof sc_prog[0]);
+    write_insns(g_dut_ram, CODE_BASE, sc_prog, sizeof sc_prog / sizeof sc_prog[0]);
+    for (int steps = 0; steps < 100 && be32(g_ref_ram + DATA_BASE) != 1; steps++)
+        interp_step(g_ref);
+    assert(be32(g_ref_ram + DATA_BASE) == 1);
+    g_ref->halted = 1;
+    Phase11bWait wait = {g_dut, g_dut_ram, 0};
+    pthread_t waiter;
+    assert(pthread_create(&waiter, NULL, phase11b_wait_marker, &wait) == 0);
+    jit_run(g_dut);
+    assert(pthread_join(waiter, NULL) == 0 && wait.hit);
+    assert(g_ref->halted && g_dut->halted && g_ref->pc == g_dut->pc && g_ref->lr == g_dut->lr &&
+           g_ref->msr == g_dut->msr && g_ref->spr[SPR_SRR0] == g_dut->spr[SPR_SRR0] &&
+           g_ref->spr[SPR_SRR1] == g_dut->spr[SPR_SRR1] && g_ref->gpr[8] == 1 && g_dut->gpr[8] == 1 &&
+           be32(g_ref_ram + DATA_BASE) == be32(g_dut_ram + DATA_BASE));
+}
+
+static int g_phase11b_skip_taken;
+
+static void setup_phase11b_super(CPU *c, uint8_t *ram) {
+    setup_fp(c, ram);
+    c->msr |= MSR_VEC;
+    c->gpr[3] = g_phase11b_skip_taken ? 0u : 1u;
+    c->gpr[4] = 5;
+    c->fpr[1] = 1.25;
+    c->fpr[2] = 2.5;
+    for (int lane = 0; lane < 4; lane++) {
+        float a = 1.5f + (float)lane;
+        float b = 0.5f + (float)lane;
+        uint32_t ua, ub;
+        memcpy(&ua, &a, 4);
+        memcpy(&ub, &b, 4);
+        wbe32(c->vr[1] + 4 * lane, ua);
+        wbe32(c->vr[2] + 4 * lane, ub);
+    }
+}
+
+static void setup_phase11b_super_dsi(CPU *c, uint8_t *ram) {
+    setup_p10c_dsi(c, ram);
+    c->gpr[4] = 0x10023000u;
+    c->gpr[5] = 0xA5A5A5A5u;
+    c->gpr[6] = 0;
+    c->gpr[10] = 1;
+}
+
+static void test_phase11b_superblock(void) {
+    const uint32_t dirty[] = {
+            insn_d(11, 0, 3, 0),
+            insn_bc(12, 2, 16, 0, 0),             /* beq target: skip GPR+FPR+VR writes */
+            insn_d(14, 4, 4, 1),
+            insn_a(63, 1, 1, 0, 2, 21, 0),       /* fadd f1,f1,f2 */
+            insn_v(1, 1, 2, 0x00A, 0),           /* vaddfp v1,v1,v2 */
+            insn_d(14, 5, 4, 10),
+            insn_a(63, 3, 1, 0, 2, 21, 0),
+            insn_v(3, 1, 2, 0x00A, 0),
+    };
+    for (g_phase11b_skip_taken = 0; g_phase11b_skip_taken < 2; g_phase11b_skip_taken++) {
+        run_diff(g_phase11b_skip_taken ? "phase11b_super_dirty_taken" : "phase11b_super_dirty_fall",
+                 dirty, sizeof dirty / sizeof dirty[0], setup_phase11b_super, 1);
+    }
+
+    const uint32_t dsi[] = {
+            insn_x(31, 20, 0, 0, 83, 0),         /* mfmsr */
+            insn_d(24, 20, 20, MSR_IR | MSR_DR),
+            insn_x(31, 20, 0, 0, 146, 0),
+            insn_xl(0, 0, 150, 0),
+            insn_d(11, 0, 10, 0),
+            insn_bc(12, 2, 8, 0, 0),             /* beq target, false */
+            insn_d(36, 5, 4, 0),                 /* protected store: DSI inside skipped arm */
+            insn_d(14, 6, 6, 1),
+    };
+    run_diff("phase11b_super_mid_skip_dsi", dsi, sizeof dsi / sizeof dsi[0], setup_phase11b_super_dsi, 1);
+    assert(g_ref->gpr[24] == 1 && g_ref->gpr[6] == 1);
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -5181,6 +5362,8 @@ int main(int argc, char **argv) {
     test_phase10c_hvf_tlb();
     test_shadow_pool();
     test_phase11a_vex3();
+    test_phase11b_ras();
+    test_phase11b_superblock();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }

@@ -195,6 +195,9 @@ typedef struct {
     uint64_t tramp_rip;
     uint64_t tramp_r11;
     uint32_t tramp_pending;
+    uint32_t ras_pc[16];
+    uint64_t ras_host[16];
+    uint32_t ras_idx;
 } X64SharedArea;
 
 typedef struct {
