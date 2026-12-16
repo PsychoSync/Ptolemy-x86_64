@@ -16,6 +16,34 @@ static const int kVrPool[X64_VR_CACHE_SLOTS] = {
     X64_XMM11, X64_XMM12, X64_XMM13, X64_XMM14, X64_XMM15
 };
 
+static inline void xmm_store_slot(X64Buf *b, int is_fpr, int guest, int xmm) {
+    if (is_fpr)
+        x64_movsd_mx(b, X64_RBP, CPU_OFF(fpr) + 8 * guest, xmm);
+    else
+        x64_movdqa_mx(b, X64_RBP, VR_OFF(guest), xmm);
+}
+
+static inline void xmm_load_slot(X64Buf *b, int is_fpr, int xmm, int guest) {
+    if (is_fpr)
+        x64_movsd_xm(b, xmm, X64_RBP, CPU_OFF(fpr) + 8 * guest);
+    else
+        x64_movdqa_xm(b, xmm, X64_RBP, VR_OFF(guest));
+}
+
+static inline void xmm_switch_mode(X64Ctx *ctx, uint8_t to_fpr) {
+    if (ctx->xmm_is_fpr == to_fpr)
+        return;
+    for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
+        if (ctx->vr_slot_guest[s] >= 0) {
+            if (ctx->vr_slot_dirty[s])
+                xmm_store_slot(&ctx->b, ctx->xmm_is_fpr, ctx->vr_slot_guest[s], kVrPool[s]);
+            ctx->vr_slot_guest[s] = -1;
+            ctx->vr_slot_dirty[s] = 0;
+        }
+    }
+    ctx->xmm_is_fpr = to_fpr;
+}
+
 static inline int vr_find(const X64Ctx *ctx, int v) {
     for (int i = 0; i < X64_VR_CACHE_SLOTS; i++)
         if (ctx->vr_slot_guest[i] == v)
@@ -32,13 +60,14 @@ static inline int vr_alloc_slot(X64Ctx *ctx) {
         if (ctx->vr_slot_age[i] < ctx->vr_slot_age[best])
             best = i;
     if (ctx->vr_slot_dirty[best])
-        x64_movdqa_mx(&ctx->b, X64_RBP, VR_OFF(ctx->vr_slot_guest[best]), kVrPool[best]);
+        xmm_store_slot(&ctx->b, ctx->xmm_is_fpr, ctx->vr_slot_guest[best], kVrPool[best]);
     ctx->vr_slot_guest[best] = -1;
     ctx->vr_slot_dirty[best] = 0;
     return best;
 }
 
 static inline int vr_read(X64Ctx *ctx, int v) {
+    xmm_switch_mode(ctx, 0);
     int s = vr_find(ctx, v);
     if (s >= 0) {
         ctx->vr_slot_age[s] = ++ctx->vr_tick;
@@ -53,6 +82,7 @@ static inline int vr_read(X64Ctx *ctx, int v) {
 }
 
 static inline int vr_write_nodirty(X64Ctx *ctx, int v, int *out_slot) {
+    xmm_switch_mode(ctx, 0);
     int s = vr_find(ctx, v);
     if (s < 0)
         s = vr_alloc_slot(ctx);
@@ -67,6 +97,7 @@ static inline int vr_write_nodirty(X64Ctx *ctx, int v, int *out_slot) {
 }
 
 static inline int vr_write(X64Ctx *ctx, int v) {
+    xmm_switch_mode(ctx, 0);
     int s = vr_find(ctx, v);
     if (s < 0)
         s = vr_alloc_slot(ctx);
@@ -77,6 +108,7 @@ static inline int vr_write(X64Ctx *ctx, int v) {
 }
 
 static inline void vr_evict(X64Ctx *ctx, int v) {
+    xmm_switch_mode(ctx, 0);
     int s = vr_find(ctx, v);
     if (s < 0)
         return;
@@ -86,10 +118,51 @@ static inline void vr_evict(X64Ctx *ctx, int v) {
     ctx->vr_slot_dirty[s] = 0;
 }
 
+static inline int fpr_read(X64Ctx *ctx, int f) {
+    xmm_switch_mode(ctx, 1);
+    int s = vr_find(ctx, f);
+    if (s >= 0) {
+        ctx->vr_slot_age[s] = ++ctx->vr_tick;
+        return kVrPool[s];
+    }
+    s = vr_alloc_slot(ctx);
+    x64_movsd_xm(&ctx->b, kVrPool[s], X64_RBP, CPU_OFF(fpr) + 8 * f);
+    ctx->vr_slot_guest[s] = (int8_t)f;
+    ctx->vr_slot_dirty[s] = 0;
+    ctx->vr_slot_age[s] = ++ctx->vr_tick;
+    return kVrPool[s];
+}
+
+static inline int fpr_write_nodirty(X64Ctx *ctx, int f, int *out_slot) {
+    xmm_switch_mode(ctx, 1);
+    int s = vr_find(ctx, f);
+    if (s < 0)
+        s = vr_alloc_slot(ctx);
+    else if (ctx->vr_slot_dirty[s])
+        x64_movsd_mx(&ctx->b, X64_RBP, CPU_OFF(fpr) + 8 * f, kVrPool[s]);
+    ctx->vr_slot_guest[s] = (int8_t)f;
+    ctx->vr_slot_dirty[s] = 0;
+    ctx->vr_slot_age[s] = ++ctx->vr_tick;
+    if (out_slot)
+        *out_slot = s;
+    return kVrPool[s];
+}
+
+static inline int fpr_write(X64Ctx *ctx, int f) {
+    xmm_switch_mode(ctx, 1);
+    int s = vr_find(ctx, f);
+    if (s < 0)
+        s = vr_alloc_slot(ctx);
+    ctx->vr_slot_guest[s] = (int8_t)f;
+    ctx->vr_slot_dirty[s] = 1;
+    ctx->vr_slot_age[s] = ++ctx->vr_tick;
+    return kVrPool[s];
+}
+
 static inline void vr_flush_all(X64Ctx *ctx) {
     for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
         if (ctx->vr_slot_guest[s] >= 0 && ctx->vr_slot_dirty[s]) {
-            x64_movdqa_mx(&ctx->b, X64_RBP, VR_OFF(ctx->vr_slot_guest[s]), kVrPool[s]);
+            xmm_store_slot(&ctx->b, ctx->xmm_is_fpr, ctx->vr_slot_guest[s], kVrPool[s]);
             ctx->vr_slot_dirty[s] = 0;
         }
     }
@@ -104,16 +177,16 @@ static inline void vr_snapshot_take(const X64Ctx *ctx, int8_t guest[X64_VR_CACHE
 }
 
 static inline void emit_vr_flush_snapshot(X64Buf *b, const int8_t guest[X64_VR_CACHE_SLOTS],
-                                          const uint8_t dirty[X64_VR_CACHE_SLOTS]) {
+                                          const uint8_t dirty[X64_VR_CACHE_SLOTS], int is_fpr) {
     for (int s = 0; s < X64_VR_CACHE_SLOTS; s++)
         if (guest[s] >= 0 && dirty[s])
-            x64_movdqa_mx(b, X64_RBP, VR_OFF(guest[s]), kVrPool[s]);
+            xmm_store_slot(b, is_fpr, guest[s], kVrPool[s]);
 }
 
-static inline void emit_vr_reload_snapshot(X64Buf *b, const int8_t guest[X64_VR_CACHE_SLOTS]) {
+static inline void emit_vr_reload_snapshot(X64Buf *b, const int8_t guest[X64_VR_CACHE_SLOTS], int is_fpr) {
     for (int s = 0; s < X64_VR_CACHE_SLOTS; s++)
         if (guest[s] >= 0)
-            x64_movdqa_xm(b, kVrPool[s], X64_RBP, VR_OFF(guest[s]));
+            xmm_load_slot(b, is_fpr, kVrPool[s], guest[s]);
 }
 
 /* Emit CR6 update from XMM byte comparison mask in `mask_xmm` (each lane all 0xFF or all 0x00).
@@ -1060,6 +1133,95 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         return 0;
     }
 
+    /* 8-bit Shifts & Rotates (vrlb/vslb/vsrb/vsrab): uniform shift count fast path, helper fallback if heterogeneous */
+    if ((xo & 63u) == 4u && lane == 0 &&
+        (family == 4u || family == 0x104u || family == 0x204u || family == 0x304u)) {
+        if (ctx->nstubs >= X64_MAX_STUBS)
+            return -1;
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        int d_slot = -1;
+        int xd = vr_write_nodirty(ctx, (int)d, &d_slot);
+        X64Stub *st = add_stub(ctx, STUB_VMX_HELPER);
+        st->insn = in;
+        x64_movdqa_xx(b, X64_XMM1, xb);
+        x64_pand_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(mask7));
+        x64_movd_rx(b, X64_RCX, X64_XMM1);
+        x64_and_ri32(b, X64_RCX, 7);
+        x64_imul_rri32(b, X64_RAX, X64_RCX, 0x01010101);
+        x64_movd_xr(b, X64_XMM2, X64_RAX);
+        x64_pshufd_xx(b, X64_XMM2, X64_XMM2, 0);
+        x64_pcmpeqb_xx(b, X64_XMM2, X64_XMM1);
+        x64_pmovmskb_rx(b, X64_RAX, X64_XMM2);
+        x64_cmp_ri32(b, X64_RAX, 0xFFFF);
+        st->jcc1 = x64_jcc_rel32(b, X64_CC_NE);
+
+        /* Uniform byte shift count in ECX (0..7) */
+        x64_movd_xr(b, X64_XMM1, X64_RCX);
+        if (family == 0x104u) { /* vslb */
+            x64_movdqa_xx(b, X64_XMM0, xa);
+            x64_psllw_xx(b, X64_XMM0, X64_XMM1);
+            x64_mov_ri32(b, X64_RDX, 0xFF);
+            x64_shl_cl32(b, X64_RDX);
+            x64_and_ri32(b, X64_RDX, 0xFF);
+            x64_imul_rri32(b, X64_RDX, X64_RDX, 0x01010101);
+            x64_movd_xr(b, X64_XMM2, X64_RDX);
+            x64_pshufd_xx(b, X64_XMM2, X64_XMM2, 0);
+            x64_pand_xx(b, X64_XMM0, X64_XMM2);
+            x64_movdqa_xx(b, xd, X64_XMM0);
+        } else if (family == 0x204u) { /* vsrb */
+            x64_movdqa_xx(b, X64_XMM0, xa);
+            x64_psrlw_xx(b, X64_XMM0, X64_XMM1);
+            x64_mov_ri32(b, X64_RDX, 0xFF);
+            x64_shr_cl32(b, X64_RDX);
+            x64_imul_rri32(b, X64_RDX, X64_RDX, 0x01010101);
+            x64_movd_xr(b, X64_XMM2, X64_RDX);
+            x64_pshufd_xx(b, X64_XMM2, X64_XMM2, 0);
+            x64_pand_xx(b, X64_XMM0, X64_XMM2);
+            x64_movdqa_xx(b, xd, X64_XMM0);
+        } else if (family == 0x304u) { /* vsrab */
+            x64_movdqa_xx(b, X64_XMM0, xa);
+            x64_movdqa_xx(b, X64_XMM3, xa);
+            x64_psraw_xx(b, X64_XMM0, X64_XMM1);
+            x64_psllw_imm(b, X64_XMM3, 8);
+            x64_psraw_xx(b, X64_XMM3, X64_XMM1);
+            x64_psrlw_imm(b, X64_XMM3, 8);
+            x64_movdqa_xm(b, X64_XMM2, X64_R12, VMX_CONST_OFF(mask8_lo));
+            x64_pandn_xx(b, X64_XMM2, X64_XMM0);
+            x64_por_xx(b, X64_XMM2, X64_XMM3);
+            x64_movdqa_xx(b, xd, X64_XMM2);
+        } else { /* vrlb */
+            x64_movdqa_xx(b, X64_XMM0, xa);
+            x64_movdqa_xx(b, X64_XMM3, xa);
+            x64_psllw_xx(b, X64_XMM0, X64_XMM1);
+            x64_mov_ri32(b, X64_RDX, 0xFF);
+            x64_shl_cl32(b, X64_RDX);
+            x64_and_ri32(b, X64_RDX, 0xFF);
+            x64_imul_rri32(b, X64_RDX, X64_RDX, 0x01010101);
+            x64_movd_xr(b, X64_XMM2, X64_RDX);
+            x64_pshufd_xx(b, X64_XMM2, X64_XMM2, 0);
+            x64_pand_xx(b, X64_XMM0, X64_XMM2);
+            x64_mov_ri32(b, X64_RAX, 8);
+            x64_sub_rr32(b, X64_RAX, X64_RCX);
+            x64_and_ri32(b, X64_RAX, 7);
+            x64_mov_rr32(b, X64_RCX, X64_RAX);
+            x64_movd_xr(b, X64_XMM1, X64_RCX);
+            x64_psrlw_xx(b, X64_XMM3, X64_XMM1);
+            x64_mov_ri32(b, X64_RDX, 0xFF);
+            x64_shr_cl32(b, X64_RDX);
+            x64_imul_rri32(b, X64_RDX, X64_RDX, 0x01010101);
+            x64_movd_xr(b, X64_XMM2, X64_RDX);
+            x64_pshufd_xx(b, X64_XMM2, X64_XMM2, 0);
+            x64_pand_xx(b, X64_XMM3, X64_XMM2);
+            x64_por_xx(b, X64_XMM0, X64_XMM3);
+            x64_movdqa_xx(b, xd, X64_XMM0);
+        }
+        st->resume = b->p;
+        ctx->vr_slot_dirty[d_slot] = 1;
+        ctx->insns++;
+        return 0;
+    }
+
     /* 16-bit and 32-bit Shifts & Rotates: uniform shift count fast path, helper fallback if heterogeneous */
     if ((xo & 63u) == 4u && (lane == 1 || lane == 2) &&
         (family == 4u || family == 0x104u || family == 0x204u || family == 0x304u) && b->has_ssse3) {
@@ -1498,6 +1660,45 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         x64_pshufb_xm(b, X64_XMM3, X64_R12, VMX_CONST_OFF(rev32));
         x64_movdqa_xx(b, xd, X64_XMM3);
         st->resume = b->p;
+        ctx->insns++;
+        return 0;
+    }
+
+    /* vsumsws (0x788): signed 32-bit sum across all 4 words of vA + word 3 of vB, saturate to s32 in word 3 */
+    if (xo == 0x788u && b->has_ssse3) {
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, X64_XMM0, xa);
+        x64_pshufb_xm(b, X64_XMM0, X64_R12, VMX_CONST_OFF(rev32));
+        x64_pshufd_xx(b, X64_XMM1, xb, 0xFF);
+        x64_movd_rx(b, X64_RAX, X64_XMM1);
+        x64_bswap32(b, X64_RAX);
+        x64_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+        x64_movq_rx(b, X64_RDX, X64_XMM0);
+        x64_movsxd_r64_r32(b, X64_RCX, X64_RDX);
+        x64_add_rr64(b, X64_RAX, X64_RCX);
+        x64_sar_ri64(b, X64_RDX, 32);
+        x64_add_rr64(b, X64_RAX, X64_RDX);
+        x64_pshufd_xx(b, X64_XMM0, X64_XMM0, 0xEE);
+        x64_movq_rx(b, X64_RDX, X64_XMM0);
+        x64_movsxd_r64_r32(b, X64_RCX, X64_RDX);
+        x64_add_rr64(b, X64_RAX, X64_RCX);
+        x64_sar_ri64(b, X64_RDX, 32);
+        x64_add_rr64(b, X64_RAX, X64_RDX);
+        x64_movsxd_r64_r32(b, X64_RCX, X64_RAX);
+        x64_cmp_rr64(b, X64_RAX, X64_RCX);
+        size_t j_nosat = x64_jcc_rel32(b, X64_CC_E);
+        x64_or_mi32(b, X64_RBP, CPU_OFF(vscr), 1);
+        x64_mov_ri32(b, X64_RCX, 0x7FFFFFFF);
+        x64_mov_ri32(b, X64_RDX, (int32_t)0x80000000u);
+        x64_test_rr64(b, X64_RAX, X64_RAX);
+        x64_cmovcc_rr32(b, X64_CC_S, X64_RCX, X64_RDX);
+        x64_mov_rr32(b, X64_RAX, X64_RCX);
+        x64_patch_rel32(b, j_nosat, b->p);
+        x64_bswap32(b, X64_RAX);
+        x64_movd_xr(b, xd, X64_RAX);
+        x64_pslldq_imm(b, xd, 12);
         ctx->insns++;
         return 0;
     }

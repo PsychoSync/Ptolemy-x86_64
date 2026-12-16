@@ -1367,8 +1367,12 @@ static void flush_vcpu_dirty_slots(CPU *c, X64VcpuState *vs, const X64MemSite *m
         memset(fpbuf, 0, sizeof fpbuf);
         if (hv_vcpu_read_fpstate(vs->vcpu, fpbuf, sizeof fpbuf) == HV_SUCCESS) {
             for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
-                if (ms->vr_slot_guest[s] >= 0 && ms->vr_slot_dirty[s])
-                    memcpy(c->vr[ms->vr_slot_guest[s]], fpbuf + 160 + 16 * (6 + s), 16);
+                if (ms->vr_slot_guest[s] >= 0 && ms->vr_slot_dirty[s]) {
+                    if (ms->xmm_is_fpr)
+                        memcpy(&c->fpr[ms->vr_slot_guest[s]], fpbuf + 160 + 16 * (6 + s), 8);
+                    else
+                        memcpy(c->vr[ms->vr_slot_guest[s]], fpbuf + 160 + 16 * (6 + s), 16);
+                }
             }
         }
     }

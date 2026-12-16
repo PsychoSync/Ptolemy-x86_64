@@ -200,6 +200,7 @@ typedef struct {
     int8_t vr_slot_guest[X64_VR_CACHE_SLOTS];
     uint8_t vr_slot_dirty[X64_VR_CACHE_SLOTS];
     uint8_t vr_has_dirty;
+    uint8_t xmm_is_fpr;
 } X64MemSite;
 
 void pt_hv_set_disabled(int disabled);

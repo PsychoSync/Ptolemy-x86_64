@@ -2854,6 +2854,285 @@ static void test_phase8c_libm_vmx(void) {
     }
 }
 
+static void setup_phase9_fp_vmx(CPU *c, uint8_t *ram) {
+    setup_fp_p8c_vmx(c, ram);
+    /* Add exact-square and tiny-underflow operands in f20..f25 for FMA cancellation & underflow tests */
+    c->fpr[20] = 3.0;              /* sqrt = 3.0 -> 3.0*3.0 - 9.0 == 0.0 */
+    c->fpr[21] = 9.0;
+    c->fpr[22] = 0.000000000000000000000000000001; /* 1e-30 (single normal -> sq underflows to 0!) */
+    uint64_t f32_tiny = 0x39B4484C00000000ULL;     /* ~1e-30 exact float as double */
+    memcpy(&c->fpr[22], &f32_tiny, 8);
+    c->fpr[23] = 1e-200;                           /* double normal -> sq underflows to 0! */
+    uint64_t ninf = 0xFFF0000000000000ULL;
+    memcpy(&c->fpr[24], &ninf, 8);                 /* -Inf */
+    c->fpr[25] = 1e20;                             /* > INT32_MAX for fctiwz j_inv */
+    /* Byte shift test vectors: v10 = edge bytes, v11 = uniform shift (3 | 0xA8), v12 = heterogeneous shifts */
+    static const uint8_t edge_b[16] = {
+            0x00, 0x01, 0x02, 0x7E, 0x7F, 0x80, 0x81, 0xFE,
+            0xFF, 0x55, 0xAA, 0x33, 0xCC, 0x0F, 0xF0, 0x96
+    };
+    memcpy(c->vr[10], edge_b, 16);
+    memset(c->vr[11], 0xAB, 16);                   /* 0xAB & 7 == 3 uniform */
+    for (int i = 0; i < 16; i++)
+        c->vr[12][i] = (uint8_t)(i * 3u + 1u);     /* heterogeneous 0..7 */
+    /* vsumsws test vectors */
+    wbe32(c->vr[13] + 0, 1000); wbe32(c->vr[13] + 4, -200);
+    wbe32(c->vr[13] + 8, 300);  wbe32(c->vr[13] + 12, -50);
+    wbe32(c->vr[14] + 0, 0x11111111u); wbe32(c->vr[14] + 4, 0x22222222u);
+    wbe32(c->vr[14] + 8, 0x33333333u); wbe32(c->vr[14] + 12, 42u);
+    /* Positive overflow (> INT32_MAX) */
+    wbe32(c->vr[15] + 0, 0x40000000u); wbe32(c->vr[15] + 4, 0x40000000u);
+    wbe32(c->vr[15] + 8, 0x40000000u); wbe32(c->vr[15] + 12, 0x40000000u);
+    /* Negative underflow (< INT32_MIN) */
+    wbe32(c->vr[16] + 0, 0xC0000000u); wbe32(c->vr[16] + 4, 0xC0000000u);
+    wbe32(c->vr[16] + 8, 0xC0000000u); wbe32(c->vr[16] + 12, 0xC0000000u);
+    /* Exact INT32_MAX without saturation */
+    wbe32(c->vr[17] + 0, 0x7FFFFFF0u); wbe32(c->vr[17] + 4, 5u);
+    wbe32(c->vr[17] + 8, 5u);          wbe32(c->vr[17] + 12, 5u);
+    wbe32(c->vr[18] + 0, 0xDEADBEEFu); wbe32(c->vr[18] + 4, 0xCAFEBABEu);
+    wbe32(c->vr[18] + 8, 0x12345678u); wbe32(c->vr[18] + 12, 0u);
+    c->gpr[20] = DATA_BASE;
+    c->gpr[21] = DATA_BASE + 0x100u;
+    wbe32(ram + DATA_BASE, 0x3FC00000u); /* 1.5f */
+    wbe32(ram + DATA_BASE + 8, 0x400921FBu);
+    wbe32(ram + DATA_BASE + 12, 0x54442D18u);
+}
+
+static void setup_phase9_fpr_dsi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    c->msr |= MSR_FP | MSR_VEC;
+    c->fpr[2] = 1.5;
+    c->fpr[3] = 2.25;
+    c->fpr[5] = 99.0;
+    c->gpr[20] = 0x10022000u; /* valid HTAB page */
+    c->gpr[21] = 0x10099000u; /* unmapped -> DSI! */
+    wbe32(ram + DATA_BASE + 0x2000u, 0x40400000u); /* 3.0f */
+}
+
+static void test_phase9_agent_fp_vmx(void) {
+    g_p8_vscr = 0u;
+
+    /* 1. FPSCR.NI = 1 (0x04) across all FP fast paths, RN=0..3, XX=0/1 */
+    for (int rn = 0; rn < 4; rn++) {
+        for (int xx = 0; xx <= 1; xx++) {
+            g_p8_fpscr = (uint32_t)rn | 0x04u | (xx ? 0x82000000u : 0u);
+            const uint32_t ni_prog[] = {
+                    insn_a(59, 26, 2, 3, 4, 29, 0),  /* fmadds */
+                    insn_a(59, 27, 20, 21, 20, 30, 0),/* fnmsubs exact zero! */
+                    insn_a(63, 28, 2, 4, 0, 18, 0),  /* fdiv 1/3 */
+                    insn_x(63, 29, 0, 28, 12, 0),    /* frsp */
+                    insn_x(63, 30, 0, 26, 15, 0),    /* fctiwz */
+                    insn_a(59, 31, 0, 4, 0, 24, 0),  /* fres */
+                    insn_a(63, 26, 0, 5, 0, 26, 0),  /* frsqrte */
+                    insn_x(63, 27, 0, 0, 583, 0),    /* mffs */
+            };
+            char lbl[48];
+            snprintf(lbl, sizeof lbl, "p9_ni1_rn%d_xx%d", rn, xx);
+            run_diff(lbl, ni_prog, sizeof ni_prog / sizeof ni_prog[0], setup_phase9_fp_vmx, 1);
+        }
+    }
+
+    /* 2. FMA exact-zero cancellation (single & double) + tiny underflow to zero across RN=0..3 */
+    for (int rn = 0; rn < 4; rn++) {
+        g_p8_fpscr = (uint32_t)rn;
+        const uint32_t fma_z_prog[] = {
+                insn_a(59, 26, 20, 21, 20, 30, 0), /* fnmsubs -(3*3 - 9) = +-0.0 */
+                insn_a(59, 27, 20, 21, 20, 28, 0), /* fmsubs   (3*3 - 9) = +-0.0 */
+                insn_a(63, 28, 20, 21, 20, 30, 0), /* fnmsub  -(3*3 - 9) = +-0.0 */
+                insn_a(63, 29, 20, 21, 20, 28, 0), /* fmsub    (3*3 - 9) = +-0.0 */
+                insn_x(63, 30, 0, 21, 40, 0),      /* fneg f30 = -9.0 */
+                insn_a(59, 31, 20, 30, 20, 29, 0), /* fmadds   (3*3 + -9) = +-0.0 */
+                insn_a(63, 26, 20, 30, 20, 31, 0), /* fnmadd  -(3*3 + -9) = +-0.0 */
+                insn_x(63, 27, 0, 0, 583, 0),      /* mffs: must have UX=0, XX=0! */
+                insn_a(59, 28, 22, 0, 22, 29, 0),  /* fmadds (1e-30f*1e-30f + 0.0f) -> underflow UX|XX! */
+                insn_a(63, 29, 23, 0, 23, 30, 0),  /* fnmsub -(1e-200*1e-200 - 0.0) -> underflow UX|XX! */
+                insn_x(63, 30, 0, 0, 583, 0),      /* mffs */
+        };
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p9_fma_zero_underflow_rn%d", rn);
+        run_diff(lbl, fma_z_prog, sizeof fma_z_prog / sizeof fma_z_prog[0], setup_phase9_fp_vmx, 1);
+    }
+
+    /* 3. Rc=1 (CR1) across ALL fast-path FP instructions */
+    g_p8_fpscr = 0u;
+    const uint32_t rc1_prog[] = {
+            insn_x(63, 26, 0, 2, 72, 1),                             /* fmr. */
+            insn_x(63, 27, 0, 2, 40, 1),                             /* fneg. */
+            insn_x(63, 28, 0, 27, 264, 1),                           /* fabs. */
+            insn_x(63, 29, 0, 2, 136, 1),                            /* fnabs. */
+            insn_a(63, 30, 27, 3, 2, 23, 1),                         /* fsel. */
+            insn_a(59, 26, 2, 4, 0, 18, 1),                          /* fdivs. 1/3 -> raises FX|XX -> CR1 updates! */
+            insn_a(59, 27, 2, 3, 4, 29, 1),                          /* fmadds. */
+            insn_a(63, 28, 20, 21, 20, 30, 1),                       /* fnmsub. */
+            insn_x(63, 29, 0, 26, 12, 1),                            /* frsp. */
+            insn_x(63, 30, 0, 27, 15, 1),                            /* fctiwz. */
+            insn_x(63, 31, 0, 27, 14, 1),                            /* fctiw. */
+            insn_a(59, 26, 0, 4, 0, 24, 1),                          /* fres. */
+            insn_a(63, 27, 0, 5, 0, 26, 1),                          /* frsqrte. */
+            insn_x(63, 28, 0, 0, 583, 1),                            /* mffs. */
+            insn_x(63, 1, 0, 0, 38, 1),                              /* mtfsb1. 1 (ignored bit, CR1 still set!) */
+            insn_x(63, 2, 0, 0, 70, 1),                              /* mtfsb0. 2 */
+            insn_x(63, 0, 0, 0, 70, 1),                              /* mtfsb0. 0 (clear FX -> CR1 updates!) */
+            (63u << 26) | (0u << 21) | (0x9u << 12) | (134u << 1) | 1u, /* mtfsfi. 0, 9 */
+            (63u << 26) | (0xFFu << 17) | (28u << 11) | (711u << 1) | 1u, /* mtfsf. 0xFF, f28 */
+    };
+    run_diff("p9_fp_rc1_all", rc1_prog, sizeof rc1_prog / sizeof rc1_prog[0], setup_phase9_fp_vmx, 1);
+
+    /* 4. frsqrte/fres +-0.0 and +-Inf inline fast paths (ZX=0 -> ZX=1 + Rc=1) */
+    for (int z = 0; z <= 1; z++) {
+        g_p8_fpscr = z ? 0x04000000u : 0u;
+        const uint32_t est_edge_prog[] = {
+                insn_a(63, 26, 0, 0, 0, 26, 1),  /* frsqrte. +0.0 -> +Inf, ZX */
+                insn_a(63, 27, 0, 1, 0, 26, 1),  /* frsqrte. -0.0 -> -Inf, ZX */
+                insn_a(63, 28, 0, 16, 0, 26, 1), /* frsqrte. +Inf -> +0.0 */
+                insn_a(59, 29, 0, 0, 0, 24, 1),  /* fres. +0.0 -> +Inf, ZX */
+                insn_a(59, 30, 0, 1, 0, 24, 1),  /* fres. -0.0 -> -Inf, ZX */
+                insn_a(59, 31, 0, 16, 0, 24, 1), /* fres. +Inf -> +0.0 */
+                insn_a(59, 26, 0, 24, 0, 24, 1), /* fres. -Inf -> -0.0 */
+                insn_x(63, 25, 0, 0, 583, 0),    /* mffs */
+        };
+        char lbl[32];
+        snprintf(lbl, sizeof lbl, "p9_est_zero_inf_z%d", z);
+        run_diff(lbl, est_edge_prog, sizeof est_edge_prog / sizeof est_edge_prog[0], setup_phase9_fp_vmx, 1);
+    }
+
+    /* 5. fctiw/fctiwz FPRF settling: next_mode==2, fp_settle_fprf_fn, fcmpu C-bit, j_inv, and next_mode==1 chain */
+    g_p8_fpscr = 0x82000000u;
+    const uint32_t fctiw_prog[] = {
+            insn_a(59, 26, 2, 3, 4, 29, 0),  /* fmadds -> next_mode==1 (skips fs_x/fs_kind) */
+            insn_a(59, 27, 26, 2, 3, 25, 0), /* fmuls -> next_mode==2 (inline FPRF before fctiwz) */
+            insn_x(63, 28, 0, 27, 15, 0),    /* fctiwz (sees fs_kind==0) */
+            insn_x(63, 29, 0, 0, 583, 0),    /* mffs: verify FPRF matches fmuls! */
+            insn_a(59, 30, 20, 21, 20, 30, 0),/* fnmsubs -> -0.0 (sets fs_kind!=0) */
+            insn_x(63, 31, 0, 30, 72, 0),    /* fmr (does not touch fs_kind) */
+            insn_x(63, 26, 0, 27, 15, 0),    /* fctiwz -> calls fp_settle_fprf_fn (-0.0 -> FPRF=0x12000) */
+            insn_x(63, 29, 0, 0, 583, 0),    /* mffs: verify FPRF==0x12000! */
+            insn_a(59, 30, 20, 21, 20, 30, 0),/* fnmsubs -> -0.0 (C=1 in FPRF!) */
+            insn_x(63, 8, 2, 3, 0, 0),       /* fcmpu cr2, 1.0, 2.0 (writes FPCC=8, sets fs_kind|=0x100) */
+            insn_x(63, 26, 0, 27, 15, 0),    /* fctiwz -> fp_settle_fprf_fn must set ONLY C=1 (FPRF=0x18000)! */
+            insn_x(63, 29, 0, 0, 583, 0),    /* mffs */
+            insn_a(59, 26, 2, 3, 0, 21, 0),  /* fadds -> next_mode==2 before j_inv fctiwz */
+            insn_x(63, 27, 0, 25, 15, 0),    /* fctiwz(1e20) -> j_inv slow path, FPRF must still match fadds! */
+            insn_x(63, 29, 0, 0, 583, 0),    /* mffs */
+    };
+    run_diff("p9_fctiw_fprf_settle", fctiw_prog, sizeof fctiw_prog / sizeof fctiw_prog[0], setup_phase9_fp_vmx, 1);
+
+    /* 6. Dirty cached FPR preserved across faulting lfd/lfs DSI + FP<->VMX interleave + bcl 20,31,$+4 + aliasing */
+    const uint32_t fpr_dsi_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),
+            insn_d(24, 16, 16, MSR_DR),
+            insn_x(31, 16, 0, 0, 146, 0),    /* DR=1 */
+            insn_a(63, 5, 2, 3, 0, 21, 0),   /* fadd f5, f2, f3 (f5 dirty in XMM cache = 3.75!) */
+            insn_d(48, 6, 20, 0),            /* lfs f6, 0(r20) (valid -> 3.0) */
+            insn_d(50, 5, 21, 0),            /* lfd f5, 0(r21) -> DSI! f5 MUST keep 3.75! */
+    };
+    run_diff("p9_fpr_cache_lfd_dsi", fpr_dsi_prog, sizeof fpr_dsi_prog / sizeof fpr_dsi_prog[0],
+             setup_phase9_fpr_dsi, 1);
+
+    g_p8_fpscr = 0x82000000u;
+    const uint32_t interleave_prog[] = {
+            insn_bc(20, 31, 4, 0, 1),        /* bcl 20, 31, $+4 (stays in block!) */
+            insn_mfspr(31, 8),               /* mflr r31 */
+            insn_d(48, 26, 20, 0),           /* lfs f26, 0(r20) */
+            insn_d(50, 27, 20, 8),           /* lfd f27, 8(r20) */
+            insn_a(59, 26, 26, 2, 3, 29, 0), /* fmadds f26, f26, f3, f2 (d==a!) */
+            insn_a(63, 18, 18, 2, 0, 21, 0), /* fadd f18, f18(QNaN), f2 (d==a slow path!) */
+            insn_v(20, 10, 11, 0x104, 0),    /* vslb (switches XMM mode 1 -> 0, flushes dirty FPRs!) */
+            insn_v(21, 10, 11, 0x304, 0),    /* vsrab (dirty VR!) */
+            insn_a(63, 28, 26, 27, 0, 21, 0),/* fadd (switches XMM mode 0 -> 1, flushes dirty VRs!) */
+            insn_d(52, 28, 21, 0),           /* stfs f28, 0(r21) */
+            insn_d(54, 28, 21, 8),           /* stfd f28, 8(r21) */
+            insn_v(22, 20, 21, 0x788, 0),    /* vsumsws (switches back 1 -> 0!) */
+            insn_x(31, 22, 0, 21, 231, 0),   /* stvx v22, 0, r21 */
+    };
+    run_diff("p9_interleave_bcl_alias", interleave_prog, sizeof interleave_prog / sizeof interleave_prog[0],
+             setup_phase9_fp_vmx, 1);
+
+    /* 7. VMX vslb/vsrb/vsrab/vrlb (uniform 0..7 + heterogeneous + aliasing) and vsumsws (normal + pos/neg sat + exact max) */
+    for (int sh = 0; sh < 8; sh++) {
+        g_p8_vscr = 0u;
+        const uint32_t bsh_prog[] = {
+                insn_v(19, (uint32_t)sh, 0, 0x30C, 0), /* vspltisb v19, sh (uniform sh) */
+                insn_v(20, 10, 19, 0x104, 0),          /* vslb */
+                insn_v(21, 10, 19, 0x204, 0),          /* vsrb */
+                insn_v(22, 10, 19, 0x304, 0),          /* vsrab */
+                insn_v(23, 10, 19, 0x004, 0),          /* vrlb */
+                insn_v(24, 10, 11, 0x104, 0),          /* vslb with high bits 0xA8 ignored */
+                insn_v(25, 10, 12, 0x104, 0),          /* vslb heterogeneous fallback */
+                insn_v(26, 10, 12, 0x204, 0),          /* vsrb heterogeneous fallback */
+                insn_v(27, 10, 12, 0x304, 0),          /* vsrab heterogeneous fallback */
+                insn_v(28, 10, 12, 0x004, 0),          /* vrlb heterogeneous fallback */
+                insn_v(10, 10, 19, 0x304, 0),          /* vsrab d==a alias! */
+                insn_v(19, 10, 19, 0x004, 0),          /* vrlb d==b alias! */
+        };
+        char lbl[32];
+        snprintf(lbl, sizeof lbl, "p9_vmx_byte_shifts_%d", sh);
+        run_diff(lbl, bsh_prog, sizeof bsh_prog / sizeof bsh_prog[0], setup_phase9_fp_vmx, 1);
+    }
+    {
+        g_p8_vscr = 0u;
+        const uint32_t sum_nosat_prog[] = {
+                insn_v(20, 13, 14, 0x788, 0), /* normal sum (no sat) */
+                insn_v(21, 17, 18, 0x788, 0), /* exact INT32_MAX (no sat!) */
+                insn_v(22, 0, 0, 0x604, 0),   /* mfvscr -> SAT must be 0! */
+        };
+        run_diff("p9_vsumsws_nosat", sum_nosat_prog, sizeof sum_nosat_prog / sizeof sum_nosat_prog[0],
+                 setup_phase9_fp_vmx, 1);
+
+        const uint32_t sum_psat_prog[] = {
+                insn_v(20, 15, 14, 0x788, 0), /* positive overflow -> 0x7FFFFFFF, SAT=1 */
+                insn_v(22, 0, 0, 0x604, 0),
+        };
+        run_diff("p9_vsumsws_pos_sat", sum_psat_prog, sizeof sum_psat_prog / sizeof sum_psat_prog[0],
+                 setup_phase9_fp_vmx, 1);
+
+        const uint32_t sum_nsat_prog[] = {
+                insn_v(20, 16, 18, 0x788, 0), /* negative underflow -> 0x80000000, SAT=1 */
+                insn_v(22, 0, 0, 0x604, 0),
+        };
+        run_diff("p9_vsumsws_neg_sat", sum_nsat_prog, sizeof sum_nsat_prog / sizeof sum_nsat_prog[0],
+                 setup_phase9_fp_vmx, 1);
+    }
+
+    /* 8. Randomized stress mixing FP (Rc=0/1, NI=0/1, RN=0..3, fctiwz, fres, frsqrte, FMA) & VMX byte shifts/vsumsws */
+    for (int iter = 0; iter < 200; iter++) {
+        g_p8_fpscr = (uint32_t)(iter & 3) | ((iter & 4) ? 0x04u : 0u) | ((iter & 8) ? 0x82000000u : 0u);
+        g_p8_vscr = (iter & 16) ? 0x10000u : 0u;
+        uint32_t prog[24];
+        size_t n = 0;
+        while (n < 18) {
+            uint32_t pick = xr32() % 8u;
+            uint32_t d = xr32() & 31u, a = xr32() & 31u, b = xr32() & 31u, c = xr32() & 31u, rc = xr32() & 1u;
+            if (pick == 0) {
+                static const uint32_t fxo5[] = {18, 20, 21, 25, 28, 29, 30, 31};
+                uint32_t op = (xr32() & 1u) ? 59u : 63u;
+                prog[n++] = insn_a(op, d, a, b, c, fxo5[xr32() & 7u], rc);
+            } else if (pick == 1) {
+                prog[n++] = insn_x(63, d, 0, b, (xr32() & 1u) ? 14u : 15u, rc);
+            } else if (pick == 2) {
+                prog[n++] = (xr32() & 1u) ? insn_a(59, d, 0, b, 0, 24, rc) : insn_a(63, d, 0, b, 0, 26, rc);
+            } else if (pick == 3) {
+                static const uint32_t mxo[] = {12, 40, 72, 136, 264, 583};
+                prog[n++] = insn_x(63, d, 0, b, mxo[xr32() % 6u], rc);
+            } else if (pick == 4) {
+                prog[n++] = insn_x(63, (d & 7u) << 2, a, b, (xr32() & 1u) ? 0u : 32u, 0);
+            } else if (pick == 5) {
+                static const uint32_t bsh[] = {0x004, 0x104, 0x204, 0x304};
+                uint32_t vb = (xr32() & 1u) ? 11u : b;
+                prog[n++] = insn_v(d, a, vb, bsh[xr32() & 3u], 0);
+            } else if (pick == 6) {
+                prog[n++] = insn_v(d, a, b, 0x788, 0);
+            } else {
+                prog[n++] = insn_bc(20, 31, 4, 0, 1);
+            }
+        }
+        prog[n++] = insn_x(63, 31, 0, 0, 583, 0);
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p9_rand_%03d", iter);
+        run_diff(lbl, prog, n, setup_fp_p8c_rand, 1);
+    }
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -3156,6 +3435,267 @@ static void run_bench_mode(int mode) {
             (unsigned long long)f16b, (unsigned)(c->vr[15][0] << 24 | c->vr[15][1] << 16 | c->vr[15][2] << 8 | c->vr[15][3]));
     if (mode != 0)
         pt_hv_stats();
+
+    /* 7. Antiochus gpu-phalanx agent-sim: mirrors guest/antiochus/src/panion.c triangle() + sqrtf() + force()
+     *    62,464 triangles (512 soldiers * 122 tris/soldier) with PIC bcl $+4, dyld bctr stub, frsqrte+NR sqrtf,
+     *    cross product + lighting (fsubs/fmuls/fadds/fdivs/fabs/fcmpu), 3x vertex emit + 9x color convert
+     *    (xoris/stw/lfd/fsub/frsp/fmuls/fctiwz/stfd/lwz/stb), plus 120,000 64-bit force() neighbor checks. */
+    {
+        uint32_t main_pc = 0x10000u, tri_pc = 0x10400u, stub_pc = 0x10800u, sqrt_pc = 0x10900u, force_pc = 0x10A00u;
+        uint32_t stack_ea = 0x00200000u, vtx_in_ea = 0x00210000u, vtx_out_ea = 0x00300000u, const_ea = 0x00220000u;
+        uint32_t agent_ea = 0x00230000u;
+        memset(ram, 0, 0x400000u);
+        memset(c, 0, sizeof *c);
+        c->mem = ram;
+        c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+        c->npreg = 1;
+        c->sys = 1;
+        c->spr[287] = 0x80030102u;
+        c->msr = MSR_FP | MSR_VEC;
+        c->fpscr = 0u; /* starts clean like fresh frame */
+        /* Populate 3 input triangle vertices (a, b, c) and RGBA color */
+        static const float tri_pts[9] = {0.1f, 0.2f, 0.3f, 0.6f, 0.9f, 0.4f, 0.2f, 0.5f, 1.1f};
+        for (int i = 0; i < 9; i++) {
+            uint32_t bits;
+            memcpy(&bits, &tri_pts[i], 4);
+            wbe32(ram + vtx_in_ea + 4 * i, bits);
+        }
+        ram[vtx_in_ea + 36] = 188; ram[vtx_in_ea + 37] = 137; ram[vtx_in_ea + 38] = 65; ram[vtx_in_ea + 39] = 255;
+        /* Constants at const_ea: [0]=0.4f, [4]=0.82f, [8]=0.0f, [12]=1.0f, [16]=0.46f, [20]=0.54f, [24]=0.12f,
+         * [32]=double 4503601774854144.0 (0x4330000080000000), [40]=double 0.5, [48]=double 1.5, [56]=sqrt_pc */
+        static const float fconsts[7] = {0.4f, 0.82f, 0.0f, 1.0f, 0.46f, 0.54f, 0.12f};
+        for (int i = 0; i < 7; i++) {
+            uint32_t bits;
+            memcpy(&bits, &fconsts[i], 4);
+            wbe32(ram + const_ea + 4 * i, bits);
+        }
+        wbe32(ram + const_ea + 32, 0x43300000u); wbe32(ram + const_ea + 36, 0x80000000u);
+        {
+            uint64_t b05, b15;
+            double d05 = 0.5, d15 = 1.5;
+            memcpy(&b05, &d05, 8); memcpy(&b15, &d15, 8);
+            wbe32(ram + const_ea + 40, (uint32_t)(b05 >> 32)); wbe32(ram + const_ea + 44, (uint32_t)b05);
+            wbe32(ram + const_ea + 48, (uint32_t)(b15 >> 32)); wbe32(ram + const_ea + 52, (uint32_t)b15);
+        }
+        wbe32(ram + const_ea + 56, sqrt_pc);
+        /* Populate 64 synthetic agents for force() */
+        for (int i = 0; i < 64; i++) {
+            int32_t ax = (i % 8) * 70000 - 240000;
+            int32_t az = (i / 8) * 65000 - 200000;
+            wbe32(ram + agent_ea + 32 * i + 0, (uint32_t)ax);
+            wbe32(ram + agent_ea + 32 * i + 4, (uint32_t)az);
+        }
+
+        /* dyld-style stub at stub_pc: mflr r0; bcl 20,31,$+4; mflr r11; mtlr r0; lwz r12, 56(r22); mtctr r12; bctr */
+        const uint32_t stub_code[] = {
+                insn_mfspr(0, 8),
+                insn_bc(20, 31, 4, 0, 1),
+                insn_mfspr(11, 8),
+                insn_mtspr(8, 0),
+                insn_d(32, 12, 22, 56), /* lwz r12, 56(r22) */
+                insn_mtspr(9, 12),      /* mtctr r12 */
+                insn_xl(20, 0, 528, 0), /* bctr */
+        };
+        write_insns(ram, stub_pc, stub_code, sizeof stub_code / sizeof stub_code[0]);
+
+        /* sqrtf(f1) at sqrt_pc: frsqrte + 2x double Newton-Raphson + fmul + frsp + blr (matching Libm PPC) */
+        const uint32_t sqrt_code[] = {
+                insn_d(50, 2, 22, 40),          /* lfd f2, 40(r22) (0.5) */
+                insn_d(50, 3, 22, 48),          /* lfd f3, 48(r22) (1.5) */
+                insn_a(63, 4, 0, 1, 0, 26, 0),  /* frsqrte f4, f1 */
+                insn_a(63, 5, 1, 0, 2, 25, 0),  /* fmul f5, f1, f2 (0.5*x) */
+                insn_a(63, 6, 4, 0, 4, 25, 0),  /* fmul f6, f4, f4 */
+                insn_a(63, 6, 5, 3, 6, 30, 0),  /* fnmsub f6, f5, f6, f3 (1.5 - 0.5*x*y^2) */
+                insn_a(63, 4, 4, 0, 6, 25, 0),  /* fmul f4, f4, f6 */
+                insn_a(63, 6, 4, 0, 4, 25, 0),  /* fmul f6, f4, f4 */
+                insn_a(63, 6, 5, 3, 6, 30, 0),  /* fnmsub f6, f5, f6, f3 */
+                insn_a(63, 4, 4, 0, 6, 25, 0),  /* fmul f4, f4, f6 */
+                insn_a(63, 1, 1, 0, 4, 25, 0),  /* fmul f1, f1, f4 */
+                insn_x(63, 1, 0, 1, 12, 0),     /* frsp f1, f1 */
+                insn_xl(20, 0, 16, 0),          /* blr */
+        };
+        write_insns(ram, sqrt_pc, sqrt_code, sizeof sqrt_code / sizeof sqrt_code[0]);
+
+        /* triangle() at tri_pc: mirrors _triangle (0x2aa0..0x2d4c) in antiochus-worker */
+        uint32_t tri_code[140];
+        size_t tn = 0;
+        tri_code[tn++] = insn_mfspr(0, 8);               /* mflr r0 */
+        tri_code[tn++] = insn_bc(20, 31, 4, 0, 1);       /* bcl 20,31,$+4 (PIC get-pc!) */
+        tri_code[tn++] = insn_mfspr(31, 8);              /* mflr r31 */
+        tri_code[tn++] = insn_d(36, 0, 1, 8);            /* stw r0, 8(r1) */
+        tri_code[tn++] = insn_d(37, 1, 1, -160);         /* stwu r1, -160(r1) */
+        tri_code[tn++] = insn_d(48, 10, 5, 0);           /* lfs f10, 0(r5) */
+        tri_code[tn++] = insn_d(48, 7, 5, 4);            /* lfs f7, 4(r5) */
+        tri_code[tn++] = insn_d(48, 6, 5, 8);            /* lfs f6, 8(r5) */
+        tri_code[tn++] = insn_d(48, 9, 6, 0);            /* lfs f9, 0(r6) */
+        tri_code[tn++] = insn_d(48, 11, 6, 4);           /* lfs f11, 4(r6) */
+        tri_code[tn++] = insn_d(48, 13, 6, 8);           /* lfs f13, 8(r6) */
+        tri_code[tn++] = insn_a(59, 9, 9, 10, 0, 20, 0); /* fsubs f9, f9, f10 */
+        tri_code[tn++] = insn_d(48, 8, 7, 0);            /* lfs f8, 0(r7) */
+        tri_code[tn++] = insn_a(59, 11, 11, 7, 0, 20, 0);/* fsubs f11, f11, f7 */
+        tri_code[tn++] = insn_d(48, 12, 7, 4);           /* lfs f12, 4(r7) */
+        tri_code[tn++] = insn_a(59, 13, 13, 6, 0, 20, 0);/* fsubs f13, f13, f6 */
+        tri_code[tn++] = insn_d(48, 0, 7, 8);            /* lfs f0, 8(r7) */
+        tri_code[tn++] = insn_a(59, 8, 8, 10, 0, 20, 0); /* fsubs f8, f8, f10 */
+        tri_code[tn++] = insn_a(59, 12, 12, 7, 0, 20, 0);/* fsubs f12, f12, f7 */
+        tri_code[tn++] = insn_a(59, 0, 0, 6, 0, 20, 0);  /* fsubs f0, f0, f6 */
+        tri_code[tn++] = insn_a(59, 10, 13, 0, 8, 25, 0);/* fmuls f10, f13, f8 */
+        tri_code[tn++] = insn_a(59, 13, 13, 0, 12, 25, 0);/* fmuls f13, f13, f12 */
+        tri_code[tn++] = insn_a(59, 7, 9, 0, 0, 25, 0);  /* fmuls f7, f9, f0 */
+        tri_code[tn++] = insn_a(59, 0, 11, 0, 0, 25, 0); /* fmuls f0, f11, f0 */
+        tri_code[tn++] = insn_a(59, 9, 9, 0, 12, 25, 0); /* fmuls f9, f9, f12 */
+        tri_code[tn++] = insn_a(59, 29, 10, 7, 0, 20, 0);/* fsubs f29, f10, f7 */
+        tri_code[tn++] = insn_a(59, 31, 0, 13, 0, 20, 0);/* fsubs f31, f0, f13 */
+        tri_code[tn++] = insn_a(59, 11, 11, 0, 8, 25, 0);/* fmuls f11, f11, f8 */
+        tri_code[tn++] = insn_a(59, 13, 29, 0, 29, 25, 0);/* fmuls f13, f29, f29 */
+        tri_code[tn++] = insn_a(59, 1, 31, 0, 31, 25, 0);/* fmuls f1, f31, f31 */
+        tri_code[tn++] = insn_a(59, 30, 9, 11, 0, 20, 0);/* fsubs f30, f9, f11 */
+        tri_code[tn++] = insn_a(59, 1, 1, 13, 0, 21, 0); /* fadds f1, f1, f13 */
+        tri_code[tn++] = insn_a(59, 0, 30, 0, 30, 25, 0);/* fmuls f0, f30, f30 */
+        tri_code[tn++] = insn_a(59, 1, 1, 0, 0, 21, 0);  /* fadds f1, f1, f0 */
+        {
+            int32_t bl_disp = (int32_t)(stub_pc - (tri_pc + 4 * (uint32_t)tn));
+            tri_code[tn++] = insn_b(bl_disp, 0, 1);      /* bl stub_pc (_sqrtf) */
+        }
+        /* Lighting computation */
+        tri_code[tn++] = insn_d(48, 12, 22, 0);          /* lfs f12, 0(r22) (0.4f) */
+        tri_code[tn++] = insn_d(48, 0, 22, 4);           /* lfs f0, 4(r22) (0.82f) */
+        tri_code[tn++] = insn_a(59, 11, 31, 0, 12, 25, 0);/* fmuls f11, f31, f12 */
+        tri_code[tn++] = insn_d(48, 13, 22, 8);          /* lfs f13, 8(r22) (0.0f) */
+        tri_code[tn++] = insn_a(59, 0, 29, 0, 0, 25, 0); /* fmuls f0, f29, f0 */
+        tri_code[tn++] = insn_x(63, 28, 1, 13, 0, 0);    /* fcmpu cr7, f1, f13 */
+        tri_code[tn++] = insn_a(59, 12, 30, 0, 12, 25, 0);/* fmuls f12, f30, f12 */
+        tri_code[tn++] = insn_a(59, 11, 11, 0, 0, 21, 0);/* fadds f11, f11, f0 */
+        tri_code[tn++] = insn_a(59, 0, 11, 12, 0, 21, 0);/* fadds f0, f11, f12 */
+        tri_code[tn++] = insn_bc(12, 29, 8, 0, 0);       /* bgt cr7, +8 */
+        tri_code[tn++] = insn_d(48, 1, 22, 12);          /* lfs f1, 12(r22) (1.0f) */
+        tri_code[tn++] = insn_a(59, 13, 0, 1, 0, 18, 0); /* fdivs f13, f0, f1 */
+        tri_code[tn++] = insn_d(48, 0, 22, 16);          /* lfs f0, 16(r22) (0.46f) */
+        tri_code[tn++] = insn_x(63, 13, 0, 13, 264, 0);  /* fabs f13, f13 */
+        tri_code[tn++] = insn_a(59, 13, 13, 0, 0, 25, 0);/* fmuls f13, f13, f0 */
+        tri_code[tn++] = insn_d(48, 0, 22, 20);          /* lfs f0, 20(r22) (0.54f) */
+        tri_code[tn++] = insn_a(59, 31, 13, 0, 0, 21, 0);/* fadds f31, f13, f0 (light) */
+        /* Emit 3 vertices (loop r26 = 0..2), each with 3 color channels (inner loop r2 = 0..2) */
+        tri_code[tn++] = insn_d(14, 26, 0, 3);           /* li r26, 3 */
+        tri_code[tn++] = insn_d(14, 9, 5, 0);            /* mr r9, r5 (vertex ptr) */
+        tri_code[tn++] = insn_d(14, 11, 23, 0);          /* mr r11, r23 (out mesh ptr) */
+        tri_code[tn++] = insn_d(15, 24, 0, 0x4330);      /* lis r24, 0x4330 */
+        tri_code[tn++] = insn_d(48, 11, 22, 24);         /* lfs f11, 24(r22) (0.12f) */
+        tri_code[tn++] = insn_d(50, 10, 22, 32);         /* lfd f10, 32(r22) (2^52 + 2^31) */
+        size_t vloop_top = tn;
+        tri_code[tn++] = insn_d(48, 13, 9, 0);           /* lfs f13, 0(r9) */
+        tri_code[tn++] = insn_d(52, 13, 11, 0);          /* stfs f13, 0(r11) */
+        tri_code[tn++] = insn_d(48, 0, 9, 4);            /* lfs f0, 4(r9) */
+        tri_code[tn++] = insn_d(52, 0, 11, 4);           /* stfs f0, 4(r11) */
+        tri_code[tn++] = insn_d(48, 12, 9, 8);           /* lfs f12, 8(r9) */
+        tri_code[tn++] = insn_d(52, 12, 11, 8);          /* stfs f12, 8(r11) */
+        tri_code[tn++] = insn_a(59, 13, 13, 0, 11, 25, 0);/* fmuls f13, f13, f11 */
+        tri_code[tn++] = insn_d(52, 13, 11, 12);         /* stfs f13, 12(r11) */
+        tri_code[tn++] = insn_a(59, 12, 12, 0, 11, 25, 0);/* fmuls f12, f12, f11 */
+        tri_code[tn++] = insn_d(52, 12, 11, 16);         /* stfs f12, 16(r11) */
+        tri_code[tn++] = insn_d(14, 10, 11, 20);         /* addi r10, r11, 20 */
+        tri_code[tn++] = insn_d(14, 2, 0, 0);            /* li r2, 0 */
+        size_t cloop_top = tn;
+        tri_code[tn++] = insn_x(31, 0, 2, 8, 87, 0);     /* lbzx r0, r2, r8 */
+        tri_code[tn++] = insn_d(14, 2, 2, 1);            /* addi r2, r2, 1 */
+        tri_code[tn++] = insn_d(36, 24, 1, 72);          /* stw r24, 72(r1) */
+        tri_code[tn++] = insn_d(11, 28, 2, 3);           /* cmpwi cr7, r2, 3 */
+        tri_code[tn++] = insn_d(27, 0, 0, 0x8000);       /* xoris r0, r0, 0x8000 */
+        tri_code[tn++] = insn_d(36, 0, 1, 76);           /* stw r0, 76(r1) */
+        tri_code[tn++] = insn_d(50, 0, 1, 72);           /* lfd f0, 72(r1) */
+        tri_code[tn++] = insn_a(63, 0, 0, 10, 0, 20, 0); /* fsub f0, f0, f10 */
+        tri_code[tn++] = insn_x(63, 0, 0, 0, 12, 0);     /* frsp f0, f0 */
+        tri_code[tn++] = insn_a(59, 0, 31, 0, 0, 25, 0); /* fmuls f0, f31, f0 */
+        tri_code[tn++] = insn_x(63, 12, 0, 0, 15, 0);    /* fctiwz f12, f0 */
+        tri_code[tn++] = insn_d(54, 12, 1, 80);          /* stfd f12, 80(r1) */
+        tri_code[tn++] = insn_d(32, 0, 1, 84);           /* lwz r0, 84(r1) */
+        tri_code[tn++] = insn_d(38, 0, 10, 0);           /* stb r0, 0(r10) */
+        tri_code[tn++] = insn_d(14, 10, 10, 1);          /* addi r10, r10, 1 */
+        tri_code[tn] = insn_bc(4, 30, -4 * (int32_t)(tn - cloop_top), 0, 0); tn++; /* bne cr7, cloop_top */
+        tri_code[tn++] = insn_d(34, 0, 8, 3);            /* lbz r0, 3(r8) */
+        tri_code[tn++] = insn_d(38, 0, 11, 23);          /* stb r0, 23(r11) */
+        tri_code[tn++] = insn_d(14, 9, 9, 12);           /* addi r9, r9, 12 */
+        tri_code[tn++] = insn_d(14, 11, 11, 24);         /* addi r11, r11, 24 */
+        tri_code[tn++] = insn_d(14, 26, 26, -1);         /* addi r26, r26, -1 */
+        tri_code[tn++] = insn_d(11, 0, 26, 0);           /* cmpwi cr0, r26, 0 */
+        tri_code[tn] = insn_bc(4, 2, -4 * (int32_t)(tn - vloop_top), 0, 0); tn++; /* bne cr0, vloop_top */
+        tri_code[tn++] = insn_d(14, 1, 1, 160);          /* addi r1, r1, 160 */
+        tri_code[tn++] = insn_d(32, 0, 1, 8);            /* lwz r0, 8(r1) */
+        tri_code[tn++] = insn_mtspr(8, 0);               /* mtlr r0 */
+        tri_code[tn++] = insn_xl(20, 0, 16, 0);          /* blr */
+        write_insns(ram, tri_pc, tri_code, tn);
+
+        /* force() neighbor loop at force_pc: 120,000 64-bit dx/dz distance checks */
+        uint32_t force_code[40];
+        size_t fn = 0;
+        force_code[fn++] = insn_d(14, 14, 0, 0);          /* li r14, 0 (fx lo) */
+        force_code[fn++] = insn_d(14, 13, 0, 0);          /* li r13, 0 (fx hi) */
+        force_code[fn++] = insn_d(14, 26, 0, 0);          /* li r26, 0 */
+        force_code[fn++] = insn_d(24, 26, 26, 0xEA5F);    /* ori r26, r26, 59999 */
+        force_code[fn++] = insn_d(14, 18, 0, 0);          /* li r18, 0 (idx) */
+        size_t floop = fn;
+        force_code[fn++] = insn_rlw(21, 18, 11, 5, 21, 26, 0); /* (idx & 63) << 5 */
+        force_code[fn++] = insn_x(31, 3, 21, 11, 23, 0);  /* lwzx r3, r21, r11 */
+        force_code[fn++] = insn_x(31, 3, 2, 31, 824, 0);  /* srawi r2, r3, 31 */
+        force_code[fn++] = insn_xo(30, 3, 20, 0, 8, 0);   /* subfc r30, r3, r20 */
+        force_code[fn++] = insn_xo(29, 2, 19, 0, 136, 0); /* subfe r29, r2, r19 */
+        force_code[fn++] = insn_xo(9, 30, 30, 0, 11, 0);  /* mulhwu r9, r30, r30 */
+        force_code[fn++] = insn_xo(8, 30, 29, 0, 235, 0); /* mullw r8, r30, r29 */
+        force_code[fn++] = insn_xo(0, 8, 9, 0, 266, 0);   /* add r0, r8, r9 */
+        force_code[fn++] = insn_xo(9, 0, 8, 0, 266, 0);   /* add r9, r0, r8 */
+        force_code[fn++] = insn_xo(14, 14, 30, 0, 10, 0); /* addc r14, r14, r30 */
+        force_code[fn++] = insn_xo(13, 13, 29, 0, 138, 0);/* adde r13, r13, r29 */
+        force_code[fn++] = insn_d(14, 18, 18, 1);         /* addi r18, r18, 1 */
+        force_code[fn] = insn_bc(16, 0, -4 * (int32_t)(fn - floop), 0, 0); fn++; /* bdnz floop */
+        force_code[fn++] = insn_xl(20, 0, 16, 0);         /* blr */
+        write_insns(ram, force_pc, force_code, fn);
+
+        /* Main harness at main_pc: call tri_pc N_TRI times, then force_pc */
+        uint32_t n_tri = (mode == 0) ? 2000u : 62464u;
+        uint32_t n_force = (mode == 0) ? 4000u : 120000u;
+        uint32_t main_code[16];
+        size_t mn = 0;
+        size_t mloop = mn;
+        main_code[mn] = insn_b((int32_t)(tri_pc - (main_pc + 4 * (uint32_t)mn)), 0, 1); mn++; /* bl tri_pc */
+        main_code[mn++] = insn_d(14, 17, 17, -1);                                         /* addi r17, r17, -1 */
+        main_code[mn++] = insn_d(11, 0, 17, 0);                                           /* cmpwi cr0, r17, 0 */
+        main_code[mn] = insn_bc(4, 2, -4 * (int32_t)(mn - mloop), 0, 0); mn++;            /* bne mloop */
+        main_code[mn++] = insn_mtspr(9, 16);                                              /* mtctr r16 */
+        main_code[mn] = insn_b((int32_t)(force_pc - (main_pc + 4 * (uint32_t)mn)), 0, 1); mn++; /* bl force_pc */
+        write_insns_halt(ram, main_pc, main_code, mn);
+
+        c->gpr[1] = stack_ea;
+        c->gpr[5] = vtx_in_ea;
+        c->gpr[6] = vtx_in_ea + 12;
+        c->gpr[7] = vtx_in_ea + 24;
+        c->gpr[8] = vtx_in_ea + 36;
+        c->gpr[16] = n_force;
+        c->gpr[17] = n_tri;
+        c->gpr[19] = 0;
+        c->gpr[20] = 10000;
+        c->gpr[21] = agent_ea;
+        c->gpr[22] = const_ea;
+        c->gpr[23] = vtx_out_ea;
+        c->pc = main_pc;
+        if (mode != 0)
+            pt_x64_jit_flush();
+        t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == 0) {
+            while (!c->halted)
+                interp_step(c);
+        } else {
+            jit_run(c);
+        }
+        t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dt = (double)(t_end - t_start) / 1e9;
+        uint32_t out_c = (uint32_t)ram[vtx_out_ea + 20] << 24 | (uint32_t)ram[vtx_out_ea + 21] << 16 |
+                         (uint32_t)ram[vtx_out_ea + 22] << 8 | (uint32_t)ram[vtx_out_ea + 23];
+        fprintf(stderr, "BENCH agent-sim [%s]: insns=%llu time=%.4fs mips=%.1f tris=%u out_rgba=%08x fx=%08x\n",
+                mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"),
+                (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), n_tri, out_c, c->gpr[14]);
+        if (mode != 0)
+            pt_hv_stats();
+    }
     munmap(ram, BENCH_RAM);
 }
 
@@ -3224,6 +3764,7 @@ int main(int argc, char **argv) {
     test_phase7d_suites();
     test_phase8a_fp_fma();
     test_phase8c_libm_vmx();
+    test_phase9_agent_fp_vmx();
     test_vmx_random_stress();
     test_random_stress();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
