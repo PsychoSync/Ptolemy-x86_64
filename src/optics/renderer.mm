@@ -125,6 +125,7 @@ static NSString *const scaleSource =
          "    }\n"
          "    return float4((sum + area / 2u) / area) / 255.0f;\n"
          "}\n";
+enum class BufferUse : uint8_t { None, Upload, DepthImport, Readback };
 struct Runtime {
     std::mutex mutex;
     std::condition_variable changed;
@@ -142,6 +143,35 @@ struct Runtime {
      * fresh zero-filled pages each time: about 1400 per second in Xbench OpenGL). */
     std::vector<id<MTLBuffer>> spare, spareReadback;
     uint64_t spareBytes = 0, spareReadbackBytes = 0;
+#if defined(__x86_64__)
+    uint64_t uploadLimit = 32ULL << 20;
+    bool discrete = false;
+#else
+    static constexpr uint64_t uploadLimit = 32ULL << 20;
+    static constexpr bool discrete = false;
+#endif
+
+    /* Called under mutex. Only idle storage is cached; live leases stay charged. */
+    void recycle(id<MTLBuffer> buffer, bool readback) {
+        if (closed)
+            return;
+        auto &pool = readback ? spareReadback : spare;
+        uint64_t &bytes = readback ? spareReadbackBytes : spareBytes;
+        uint64_t limit = readback ? 32ULL << 20 : uploadLimit;
+        size_t len = buffer.length;
+        if (len > limit)
+            return;
+        if (discrete && !readback) {
+            /* Do not let small slabs from a previous scene permanently crowd out a stream. */
+            while (pool.size() >= 64 || bytes + len > limit) {
+                bytes -= pool.front().length;
+                pool.erase(pool.begin());
+            }
+        } else if (pool.size() >= 16 || bytes + len > limit)
+            return;
+        pool.push_back(buffer);
+        bytes += len;
+    }
 };
 /* The caller reserves under the same lock as retirement. close waits for both GPU and callback users. */
 static dispatch_block_t reserveWake(Runtime &s) {
@@ -660,7 +690,7 @@ OpticsGPUCaps pt_r2_gpu_caps(id<MTLDevice> device) {
     R2Lease *parent; /* Texture views retain the charged storage lease. */
     id<MTLBuffer> buffer;
     id<MTLTexture> texture;
-    uint8_t recycleKind; /* 0: none, 1: upload pool (Runtime.spare), 2: readback pool (Runtime.spareReadback) */
+    BufferUse recycleKind;
 }
 @end
 @implementation R2Lease
@@ -671,17 +701,8 @@ OpticsGPUCaps pt_r2_gpu_caps(id<MTLDevice> device) {
             std::lock_guard<std::mutex> lock(runtime->mutex);
             runtime->resident -= charged;
             wake = reserveWake(*runtime);
-            if (buffer && !runtime->closed) {
-                uint64_t len = buffer.length;
-                if (recycleKind == 1 && runtime->spare.size() < 16 && runtime->spareBytes + len <= (32ULL << 20)) {
-                    runtime->spare.push_back(buffer);
-                    runtime->spareBytes += len;
-                } else if (recycleKind == 2 && runtime->spareReadback.size() < 16 &&
-                           runtime->spareReadbackBytes + len <= (32ULL << 20)) {
-                    runtime->spareReadback.push_back(buffer);
-                    runtime->spareReadbackBytes += len;
-                }
-            }
+            if (buffer && recycleKind != BufferUse::None && (!runtime->discrete || epoch == runtime->epoch))
+                runtime->recycle(buffer, recycleKind == BufferUse::Readback);
         }
         runWake(runtime, wake); /* A UI frame lease can free capacity after the last GPU batch. */
     }
@@ -885,6 +906,12 @@ struct R2Slice {
     _runtime = std::make_shared<Runtime>();
     _device = device;
     _caps = optics_gpu_caps(device);
+#if defined(__x86_64__)
+    if (!_caps.hasUnifiedMemory && !_caps.supportsFramebufferFetch) {
+        _runtime->discrete = true;
+        _runtime->uploadLimit = std::clamp<uint64_t>(limits.residentBytes / 2, 32ULL << 20, 192ULL << 20);
+    }
+#endif
     const char *cache = getenv("OPTICS_BIND_CACHE");
     _cacheBindings = !cache || atoi(cache) != 0;
     const char *split = getenv("OPTICS_RENDER_OWNER");
@@ -1076,14 +1103,21 @@ struct R2Slice {
     _bufferAllocations++;
     return lease;
 }
-- (R2Lease *)pooledBuffer:(size_t)bytes readback:(BOOL)isReadback error:(NSError **)error {
+- (R2Lease *)pooledBuffer:(size_t)bytes use:(BufferUse)use error:(NSError **)error {
+    bool isReadback = use == BufferUse::Readback;
     id<MTLBuffer> reuse = nil;
     {
         std::lock_guard<std::mutex> lock(_runtime->mutex);
         auto &pool = isReadback ? _runtime->spareReadback : _runtime->spare;
         uint64_t &poolBytes = isReadback ? _runtime->spareReadbackBytes : _runtime->spareBytes;
-        size_t maxLen = std::max<size_t>(bytes * 2, 256u << 10);
         uint64_t avail = _runtime->resident <= _limits.residentBytes ? _limits.residentBytes - _runtime->resident : 0;
+        /* Pack successive draws together once streaming. With less than a
+         * batch left in the resident budget, don't spend it on extra slack. */
+        bool tight = _runtime->discrete && !isReadback && avail < _limits.batchBytes;
+        if (_runtime->discrete && use == BufferUse::Upload && !tight && _upload && _batchBytes >= (1u << 20) &&
+            _limits.batchBytes - _batchBytes >= (8u << 20))
+            bytes = std::max<size_t>(bytes, 8u << 20);
+        size_t maxLen = tight ? bytes : std::max<size_t>(bytes * 2, 256u << 10);
         size_t bestIdx = SIZE_MAX, bestLen = SIZE_MAX;
         for (size_t i = 0; i < pool.size(); i++) {
             size_t len = pool[i].length;
@@ -1102,7 +1136,7 @@ struct R2Slice {
         R2Lease *lease = [self charge:reuse.length error:error];
         if (lease) {
             lease->buffer = reuse;
-            lease->recycleKind = isReadback ? 2 : 1;
+            lease->recycleKind = use;
             if (isReadback)
                 _readbackPoolHits++;
             else
@@ -1110,20 +1144,14 @@ struct R2Slice {
             return lease;
         }
         std::lock_guard<std::mutex> lock(_runtime->mutex);
-        auto &pool = isReadback ? _runtime->spareReadback : _runtime->spare;
-        uint64_t &poolBytes = isReadback ? _runtime->spareReadbackBytes : _runtime->spareBytes;
-        uint64_t limit = 32ULL << 20;
-        if (!_runtime->closed && pool.size() < 16 && poolBytes + reuse.length <= limit) {
-            pool.push_back(reuse);
-            poolBytes += reuse.length;
-        }
+        _runtime->recycle(reuse, isReadback);
         return nil;
     }
     R2Lease *lease = [self buffer:NULL bytes:bytes error:error];
     if (!lease)
         return nil;
-    if (bytes <= (8u << 20))
-        lease->recycleKind = isReadback ? 2 : 1;
+    if (bytes <= (8u << 20) || (_runtime->discrete && !isReadback && bytes <= (64u << 20)))
+        lease->recycleKind = use;
     if (isReadback)
         _readbackPoolMisses++;
     else
@@ -1141,7 +1169,7 @@ struct R2Slice {
             if (capLimit >= n)
                 capacity = std::min(rounded, capLimit);
         }
-        _upload = [self pooledBuffer:capacity readback:NO error:error];
+        _upload = [self pooledBuffer:capacity use:BufferUse::Upload error:error];
         _uploadUsed = 0;
         aligned = 0;
         if (!_upload) {
@@ -2282,7 +2310,8 @@ void store_start(id<MTLDevice> device) {
     size_t row = (tw * 4u + 255u) & ~size_t(255), srow = (tw + 255u) & ~size_t(255), n = (row + srow) * th;
     if (![self admit:n error:error])
         return NO;
-    R2Lease *b = [self buffer:NULL bytes:n error:error];
+    R2Lease *b = _runtime->discrete ? [self pooledBuffer:n use:BufferUse::DepthImport error:error]
+                                    : [self buffer:NULL bytes:n error:error];
     if (!b)
         return NO;
     uint8_t *dst = (uint8_t *)b->buffer.contents;
@@ -2346,7 +2375,7 @@ void store_start(id<MTLDevice> device) {
     size_t row = (tw * 4u + 255u) & ~size_t(255), srow = (tw + 255u) & ~size_t(255), n = (row + srow) * th;
     if (![self admit:n error:error])
         return nil;
-    R2Lease *b = [self pooledBuffer:n readback:YES error:error];
+    R2Lease *b = [self pooledBuffer:n use:BufferUse::Readback error:error];
     if (!b)
         return nil;
     [self endRender:5];
@@ -3142,7 +3171,7 @@ void store_start(id<MTLDevice> device) {
     size_t row = ((size_t)t.width * 4 + 255) & ~size_t(255), bytes = row * h;
     if (![self admit:bytes error:error])
         return nil;
-    R2Lease *lease = [self pooledBuffer:bytes readback:YES error:error];
+    R2Lease *lease = [self pooledBuffer:bytes use:BufferUse::Readback error:error];
     if (!lease)
         return nil;
     if (![self resolve:t control:c error:error])
@@ -3385,6 +3414,8 @@ void store_start(id<MTLDevice> device) {
         @"libraryAsyncMaxNS" : @([self asyncStat:2]),
         @"gpuFailed" : @(_runtime->failed),
         @"bufferAllocations" : @(_bufferAllocations),
+        @"uploadPoolHits" : @(_uploadPoolHits),
+        @"uploadPoolMisses" : @(_uploadPoolMisses),
         @"snapshotBytes" : @(_snapshotBytes),
         @"epochCompletedBatches" : @(_runtime->completed),
         @"epochGPUSeconds" : @(_runtime->gpuSeconds),

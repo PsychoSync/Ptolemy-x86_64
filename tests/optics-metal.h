@@ -35,7 +35,7 @@ static inline void triangle(unsigned n, const uint32_t *fs, uint32_t us_id) {
     dr.vertex = vert;
     dr.indices = 3;
     dr.index = idx;
-    const float pos[3][2] = {{0, 0}, {2 * n, 0}, {0, 2 * n}};
+    const float pos[3][2] = {{0, 0}, {2.0f * n, 0}, {0, 2.0f * n}};
     for (int v = 0; v < 3; v++) {
         vert[v][0][0] = pos[v][0];
         vert[v][0][1] = pos[v][1];

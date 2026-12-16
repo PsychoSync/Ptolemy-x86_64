@@ -110,6 +110,14 @@ int main(void) {
         assert(before.cpu_writes == after.cpu_writes);
         /* A later CPU byte write drops the view only after exporting untouched bytes. */
         draw(x, d, C0, Z0, 0.25f, 0, 1, 0);
+        pt_r2_io_stats(optics_frontend_io(d), &after);
+        printf("depth-io: redraw guards=%llu invalidations=%llu pages=%u\n",
+               (unsigned long long)(after.guard_calls - before.guard_calls),
+               (unsigned long long)(after.invalidations - before.invalidations), after.pages);
+        assert(after.pages == before.pages && after.transfers == before.transfers);
+        assert(after.invalidations - before.invalidations == before.pages);
+        assert(pt_r2_io_before_physical(optics_frontend_io(d), 0, C0, 1, 0) == PT_R2_IO_BUSY);
+        assert(pt_r2_io_before_physical(optics_frontend_io(d), 0, Z0, 1, 1) == PT_R2_IO_BUSY);
         assert(!m->materialize(x, d, Z0 + (8 * N + 8) * bpp, Z0 + (8 * N + 8) * bpp + 1, 1));
         assert(optics_frontend_gpu_write(d, Z0 + (8 * N + 8) * bpp, (uint8_t[]){0x42}, 1));
         draw(x, d, C0, Z0, 0.6f, 0, 0, 1);
@@ -133,8 +141,20 @@ int main(void) {
         uint32_t seen = r2 ? clear >> 8 | clear << 24 : clear; /* the card's word for ZB_DEPTHCLEARVALUE */
         for (unsigned i = 0; i < bpp; i++)
             assert(q[i] == (uint8_t)(seen >> (8 * i)));
-        /* Reset must export dirty depth before retiring its private Metal storage. */
+        /* With the transfer table full a writer must still be able to replace its own watch. */
+        PtR2IoToken watches[4096];
+        unsigned held = 0;
+        if (r2) {
+            PtR2IoResult result;
+            while (held < 4096 &&
+                   (result = pt_r2_io_watch(optics_frontend_io(d), 0x500000, 1, &watches[held])) == PT_R2_IO_OK)
+                held++;
+            assert(held && held < 4096 && result == PT_R2_IO_CAPACITY);
+        }
         draw(x, d, C0, Z0, 0.0f, 1, 0, 0);
+        while (held)
+            assert(pt_r2_io_release(optics_frontend_io(d), watches[--held]) == PT_R2_IO_OK);
+        /* Reset must export dirty depth before retiring its private Metal storage. */
         assert(!m->reset(x, d));
         assert(optics_frontend_gpu_read(d, Z0 + (8 * N + 8) * bpp, q, bpp));
         assert(optics_depth_pack(format, 0.0f, (uint8_t)clear, want) && card(r2, want));

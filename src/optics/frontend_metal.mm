@@ -19,6 +19,7 @@
  *   (pool them if allocation shows up in a profile). */
 #import <Metal/Metal.h>
 #include "renderer.h"
+#include "raw_vertex.h"
 #include "foundation/internal_scale.h"
 #include "render_owner.h"
 #import "diagnostics_metal.h"
@@ -379,6 +380,11 @@ struct Exec {
     OpticsRenderOwner owner;
     PtRadeon *dev = nullptr;
     PtR2Renderer *renderer = nil;
+#if defined(__x86_64__)
+    bool discrete = false;
+#else
+    static constexpr bool discrete = false;
+#endif
     dispatch_semaphore_t completed = nil;
     std::vector<Surface> owned;
     uint64_t committed = 0, finished = 0, next_version = 1,
@@ -455,6 +461,10 @@ struct Exec {
                 *e = local;
             return false;
         }
+#if defined(__x86_64__)
+        OpticsGPUCaps caps = renderer.gpuCaps;
+        discrete = !caps.hasUnifiedMemory && !caps.supportsFramebufferFetch;
+#endif
         if (unsigned k = pt_r2_scale_parse(getenv("OPTICS_INTERNAL")); k != PT_R2_SCALE_ONE)
             NSLog(@"optics-frontend: internal resolution x%g for targets with depth", k * 0.5);
         adopted = pthread_self();
@@ -499,10 +509,18 @@ struct Exec {
     }
     /* [start,end) becomes GPU-owned (o) instead of watched (w). false: no ownership (fail). */
     bool own(PtR2IoToken &w, PtR2IoToken &o, uint64_t start, uint64_t end, uint64_t gpu, const char *what) {
-        unwatch(w);
+        /* Keep the old VRAM references until the writer has captured its spans:
+         * WATCH_WRITES -> GPU_OWNED, without opening and rehashing every page. */
+        if (!discrete)
+            unwatch(w);
         PtR2IoResult r = optics_frontend_cpu_sync(dev, start, end - start)
                                  ? PT_R2_IO_COHERENCE
                                  : pt_r2_io_write_begin(io(), start, (size_t)(end - start), &o);
+        if (discrete && w.id) {
+            unwatch(w);
+            if (r == PT_R2_IO_CAPACITY) /* The last transfer slot was the watch itself. */
+                r = pt_r2_io_write_begin(io(), start, (size_t)(end - start), &o);
+        }
         if (r != PT_R2_IO_OK) {
             NSLog(@"optics-frontend: VRAM ownership of %s%#llx: %s", what, (unsigned long long)gpu, pt_r2_io_result(r));
             o = PtR2IoToken{};
@@ -2828,6 +2846,13 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
                     r.attribute[j] = raw ? (PtR2Attribute){d->raw_attribute[j].offset, d->raw_attribute[j].components,
                                                            d->raw_attribute[j].format}
                                          : (PtR2Attribute){(uint16_t)(16 * j), 4, 0};
+                /* Window-space PVS bypass declares all 16 inputs. Simple interleaved snapshots leave
+                 * absent slots empty; use the same (0,0,0,1) as optics_draw_input and general streams. */
+                if (discrete && raw && !d->raw_general && d->pvs_id == 1 && (d->vte & 0x13f) == 0x100 &&
+                    !d->depth_enable && !d->fog && !d->clip_planes)
+                    for (unsigned j = 0; j < ni; j++)
+                        if (!r.attribute[j].components && !r.attribute[j].offset && !r.attribute[j].format)
+                            r.attribute[j] = (PtR2Attribute){0, 4, OPTICS_RAW_DEFAULT};
                 for (unsigned j = 0; j < ni; j++)
                     r.vapSelect[j] = raw && d->raw_general ? d->raw_select[j] : 0;
                 float w2 = 2.0f / W, h2 = 2.0f / surface->height;

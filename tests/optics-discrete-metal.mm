@@ -5,7 +5,8 @@
  *  3. R200 fixed-function translation -> Metal PVS+US pipeline compile and GPU draw readback.
  *  4. 16-bit texture decode (OPTICS_PIXEL_RGB565_LE via optics_unpack compute shader) and textured draw.
  *  5. MetalFX spatial scaler initialization (when caps.supportsMetalFXSpatial is true).
- *  6. GPU-to-CPU color and depth growth + readback accuracy (copyDepth:to: + copyDepthReadback:). */
+ *  6. GPU-to-CPU color and depth growth + readback accuracy (copyDepth:to: + copyDepthReadback:).
+ *  7. Discrete upload reuse and exact readback across large dynamic vertex/index streams. */
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #include "renderer.h"
@@ -14,6 +15,7 @@ extern "C" {
 #include "pixel.h"
 #include "r200.h"
 }
+#include <algorithm>
 #include <assert.h>
 #include <dlfcn.h>
 #include <math.h>
@@ -23,6 +25,11 @@ extern "C" {
 #include <string.h>
 #include <unistd.h>
 #include <vector>
+#if defined(__x86_64__)
+extern "C" {
+#include "optics-metal.h"
+}
+#endif
 
 static void finish_batch(PtR2Renderer *r) {
     NSError *e = nil;
@@ -666,13 +673,8 @@ static void test_msaa_resolve_and_rop(PtR2Renderer *r, id<MTLDevice> dev) {
     assert(outP[0] == 0 && outP[1] == 255 && outP[2] == 255 && outP[3] == 0);
 }
 
-static void test_buffer_pool_and_profile(id<MTLDevice> dev) {
-    setenv("OPTICS_INTERNAL", "1", 1);
-    setenv("OPTICS_PROFILE", "1", 1);
+static PtR2Program *pool_program(PtR2Renderer *r) {
     NSError *e = nil;
-    PtR2Renderer *r = [[PtR2Renderer alloc] initWithDevice:dev limits:pt_r2_default_limits(dev) error:&e];
-    assert(r);
-
     static PtR2ShaderIR pvs, us;
     PtR2ShaderError er = {};
     const uint32_t fs[12] = {0, 0, 0, 0, 0, 0, 0x400000, 0, (7u << 26) | 32u, (1u << 24) | 32u,
@@ -696,7 +698,144 @@ static void test_buffer_pool_and_profile(id<MTLDevice> dev) {
     route.attribute[1] = (PtR2Attribute){16, 4, 0};
     PtR2Program *prog = [r preparePVS:&pvs vertexInterface:&vi fragment:&us interface:&fi route:route error:&e];
     assert(prog);
+    return prog;
+}
 
+#if defined(__x86_64__)
+/* The simple raw decoder supplies position and colour, but PVS bypass reads all 16 vectors.
+ * Compare both a supplied and an absent varying against the CPU vertex stage. */
+static void test_window_bypass() {
+    setenv("OPTICS_GPU_VTE", "1", 1);
+    const uint32_t fs[] = {0, 0, 0, 0, 0, 0, 0x400000, 0, 7u << 26, 1u << 24,
+                           (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14)};
+    constexpr unsigned n = 32;
+    triangle(n, fs, 0x5010);
+    assert(optics_draw_passthrough(16, &pvs));
+    dr.vi.output_count = 16;
+    dr.cb_offset = 0x100000;
+    dr.color_mask = 15;
+    uint8_t raw[3][20] = {};
+    for (unsigned i = 0; i < 3; i++) {
+        memcpy(raw[i], vert[i][0], 16);
+        raw[i][16] = raw[i][19] = 255;
+        raw[i][17] = i * 100;
+        raw[i][18] = 255 - i * 100;
+    }
+    dr.vertex = nullptr;
+    dr.raw_vertex = &raw[0][0];
+    dr.raw_stride = sizeof raw[0];
+    dr.raw_attribute[0] = {0, 4, 0};
+    dr.raw_attribute[1] = {16, 4, 2};
+    static uint8_t ram[4096];
+    PtRadeonConfig cfg = {};
+    cfg.ram.bytes = ram;
+    cfg.ram.size = sizeof ram;
+    PtRadeon *d;
+    assert(!pt_radeon_create(&d, &cfg));
+    void *x = m->create(d);
+    assert(x);
+    const char *why = nullptr;
+    for (unsigned slot : {1u, 15u}) {
+        dr.pvs_output[0] = slot;
+        uint8_t expected[n * n * 4], actual[sizeof expected];
+        dr.pvs_inputs = 17; /* force CPU */
+        assert(m->draw(x, d, &dr, &why) == OPTICS_EXEC_DONE);
+        finish(x, d, dr.cb_offset, expected, sizeof expected);
+        dr.pvs_output[0] = slot == 1 ? 15 : 1; /* Do not let stale target bytes pass the comparison. */
+        assert(m->draw(x, d, &dr, &why) == OPTICS_EXEC_DONE);
+        finish(x, d, dr.cb_offset, actual, sizeof actual);
+        assert(memcmp(expected, actual, sizeof actual));
+        dr.pvs_output[0] = slot;
+        OpticsStatus a = {}, b = {};
+        PtR2IoStats before, after;
+        m->status(x, d, &a);
+        pt_r2_io_stats(optics_frontend_io(d), &before);
+        dr.pvs_inputs = 16;
+        assert(m->draw(x, d, &dr, &why) == OPTICS_EXEC_DONE);
+        pt_r2_io_stats(optics_frontend_io(d), &after);
+        finish(x, d, dr.cb_offset, actual, sizeof actual);
+        m->status(x, d, &b);
+        assert(!memcmp(expected, actual, sizeof actual));
+        assert(actual[2] == (slot == 1 ? 255 : 0) && actual[3] == 255);
+        assert(b.metric[OPTICS_INPUT_BYTES] - a.metric[OPTICS_INPUT_BYTES] == sizeof raw + sizeof idx + 32);
+        assert(before.pages && after.guard_calls - before.guard_calls == before.pages);
+    }
+    m->destroy(x, d);
+    pt_radeon_close(d);
+}
+
+/* Two triangles per pixel. Guest-sized packets and single oversized renderer
+ * uploads use the same geometry and consume every vertex and index. */
+static void test_stream(id<MTLDevice> dev, unsigned w, unsigned chunk, unsigned frames) {
+    const unsigned h = 500, count = w * h * 6;
+    std::vector<float> stream(count * 8);
+    std::vector<uint32_t> indices(chunk);
+    for (unsigned i = 0; i < count; i++) {
+        unsigned x = i / 6 % w, y = i / 6 / w, k = i % 6;
+        stream[i * 8] = 2.0f * (x + (k == 1 || k == 3 || k == 4)) / w - 1.0f;
+        stream[i * 8 + 1] = 2.0f * (y + (k == 2 || k == 4 || k == 5)) / h - 1.0f;
+        stream[i * 8 + 3] = 1.0f;
+    }
+    NSError *e = nil;
+    PtR2Limits limits = pt_r2_default_limits(dev);
+    limits.batchBytes = 64ULL << 20;
+    limits.residentBytes = 256ULL << 20;
+    PtR2Renderer *gpu = [[PtR2Renderer alloc] initWithDevice:dev limits:limits error:&e];
+    assert(gpu);
+    PtR2Program *solid = pool_program(gpu);
+    PtR2Target *dst = [gpu targetWidth:w height:h samples:(PtR2MsaaInput){} error:&e];
+    assert(dst);
+    PtR2Raster grid = default_raster(w, h);
+    NSDictionary *warm = nil;
+    for (unsigned f = 0; f < frames; f++) {
+        @autoreleasepool {
+            assert([gpu clear:dst color:MTLClearColorMake(0, 0, 0, 1) depth:1 error:&e]);
+            const float color[4] = {1, (float)(f & 1), 0, 1};
+            for (unsigned base = 0; base < count; base += chunk) {
+                unsigned n = std::min(chunk, count - base);
+                for (unsigned j = 0; j < n; j++)
+                    indices[j] = f & 1 ? n - 1 - j : j;
+                assert([gpu draw:solid target:dst vertices:stream.data() + base * 8 count:n
+                         indices:indices.data() count:n vertexConstants:nullptr fragmentConstants:color
+                         textures:@[] linear:NO raster:grid error:&e]);
+            }
+            memset(indices.data(), 0, indices.size() * sizeof(uint32_t));
+            if (count * 36 + w * h * 4 > limits.batchBytes) /* Readback needs its own batch at 612k. */
+                finish_batch(gpu);
+            auto pixels = read_target(gpu, dst);
+            for (size_t i = 0; i < pixels.size(); i += 4)
+                assert(pixels[i] == 255 && pixels[i + 1] == (f & 1) * 255 && pixels[i + 2] == 0 && pixels[i + 3] == 255);
+            if (f == 1)
+                warm = [gpu diagnostics];
+        }
+    }
+    NSDictionary *diag = [gpu diagnostics];
+    uint64_t initial = [warm[@"bufferAllocations"] unsignedLongLongValue];
+    uint64_t total = [diag[@"bufferAllocations"] unsignedLongLongValue];
+    uint64_t hits = [diag[@"uploadPoolHits"] unsignedLongLongValue];
+    uint64_t misses = [diag[@"uploadPoolMisses"] unsignedLongLongValue];
+    printf("discrete-metal: stream triangles=%u frames=%u chunk=%u draws=%llu warm=%llu "
+           "bufferAllocations=%llu steady=%llu snapshotBytes=%llu peakBytes=%llu\n",
+           count / 3, frames, chunk, [diag[@"draws"] unsignedLongLongValue], initial, total, total - initial,
+           [diag[@"snapshotBytes"] unsignedLongLongValue], [diag[@"peakBytes"] unsignedLongLongValue]);
+    assert(initial && total == initial && misses == [warm[@"uploadPoolMisses"] unsignedLongLongValue]);
+    assert(hits >= [warm[@"uploadPoolHits"] unsignedLongLongValue] + frames - 2);
+    if (frames >= 100)
+        assert(hits >= 99 * misses);
+    [gpu close];
+}
+#endif
+
+static void test_buffer_pool_and_profile(id<MTLDevice> dev) {
+    setenv("OPTICS_INTERNAL", "1", 1);
+#if defined(__x86_64__)
+    unsigned frames = getenv("OPTICS_PROFILE") && atoi(getenv("OPTICS_PROFILE")) ? 120 : 4;
+#endif
+    setenv("OPTICS_PROFILE", "1", 1);
+    NSError *e = nil;
+    PtR2Renderer *r = [[PtR2Renderer alloc] initWithDevice:dev limits:pt_r2_default_limits(dev) error:&e];
+    assert(r);
+    PtR2Program *prog = pool_program(r);
     const uint32_t W = 512, H = 256;
     PtR2Target *t = [r targetWidth:W height:H samples:(PtR2MsaaInput){} error:&e];
     assert(t);
@@ -727,6 +866,14 @@ static void test_buffer_pool_and_profile(id<MTLDevice> dev) {
            allocs.unsignedLongLongValue);
     assert(allocs.unsignedLongLongValue <= 6);
     [r close];
+#if defined(__x86_64__)
+    if (!dev.hasUnifiedMemory && ![dev supportsFamily:MTLGPUFamilyApple1]) {
+        test_window_bypass();
+        test_stream(dev, 250, 60000, frames);
+        test_stream(dev, 250, 750000, frames);
+        test_stream(dev, 612, 60000, frames);
+    }
+#endif
     unsetenv("OPTICS_PROFILE");
 }
 
