@@ -1177,7 +1177,14 @@ static inline void x64_cvtsd2ss_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0xF2
 static inline void x64_cvtss2sd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0xF3, 0x5A, d, s); }
 
 static inline void x64_cvttsd2si32(X64Buf *b, int r32, int xmm) { x64_sse_xx(b, 0xF2, 0x2C, r32, xmm); }
+static inline void x64_cvtsd2si32(X64Buf *b, int r32, int xmm) { x64_sse_xx(b, 0xF2, 0x2D, r32, xmm); }
 static inline void x64_cvtsi2sd32(X64Buf *b, int xmm, int r32) { x64_sse_xx(b, 0xF2, 0x2A, xmm, r32); }
+static inline void x64_ldmxcsr_sib(X64Buf *b, int base, int idx, int scale, int32_t disp) {
+    x64_rex(b, 0, 0, idx, base);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xAE);
+    x64_modrm_sib(b, 2, base, idx, scale, disp);
+}
 
 static inline void x64_andpd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x54, d, s); }
 static inline void x64_orpd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x56, d, s); }
@@ -1307,6 +1314,10 @@ static inline void x64_punpckhqdq_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x
 
 static inline void x64_pmullw_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0xD5, d, s); }
 static inline void x64_pmulhw_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0xE5, d, s); }
+static inline void x64_pmulhuw_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0xE4, d, s); }
+static inline void x64_pmaddwd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0xF5, d, s); }
+static inline void x64_phaddd_xx(X64Buf *b, int d, int s) { x64_sse38_xx(b, 0x02, d, s); }
+static inline void x64_pmulld_xx(X64Buf *b, int d, int s) { x64_sse38_xx(b, 0x40, d, s); }
 static inline void x64_packsswb_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x63, d, s); }
 static inline void x64_packuswb_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x67, d, s); }
 static inline void x64_packssdw_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x6B, d, s); }
@@ -1386,8 +1397,21 @@ static inline void x64_pmovsxwd_xx(X64Buf *b, int d, int s) { x64_sse38_xx(b, 0x
 static inline void x64_addps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x58, d, s); }
 static inline void x64_subps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x5C, d, s); }
 static inline void x64_mulps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x59, d, s); }
+static inline void x64_divps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x5E, d, s); }
+static inline void x64_sqrtps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x51, d, s); }
 static inline void x64_minps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x5D, d, s); }
 static inline void x64_maxps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x5F, d, s); }
+static inline void x64_cvtdq2ps_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0, 0x5B, d, s); }
+static inline void x64_cvttps2dq_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0xF3, 0x5B, d, s); }
+static inline void x64_roundps_xx(X64Buf *b, int d, int s, uint8_t imm8) {
+    x64_emit8(b, 0x66);
+    x64_rex(b, 0, d, 0, s);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0x3A);
+    x64_emit8(b, 0x08);
+    x64_modrm_rr(b, d, s);
+    x64_emit8(b, imm8);
+}
 static inline void x64_cmpps_xx(X64Buf *b, int d, int s, uint8_t imm) {
     x64_sse_xx(b, 0, 0xC2, d, s);
     x64_emit8(b, imm);

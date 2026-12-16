@@ -96,6 +96,12 @@ typedef struct {
     _Alignas(16) uint8_t pack_b_hi[16];
     _Alignas(16) uint8_t pack_h_lo[16];
     _Alignas(16) uint8_t pack_h_hi[16];
+    _Alignas(16) uint8_t mask8_lo[16];
+    _Alignas(16) uint8_t mask16_lo[16];
+    _Alignas(16) uint8_t two16_f32[16];
+    _Alignas(16) uint8_t two31_f32[16];
+    _Alignas(16) uint8_t two32_f32[16];
+    _Alignas(16) uint8_t one_f32[16];
 } X64VmxConsts;
 
 static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
@@ -125,11 +131,21 @@ static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
     for (int i = 0; i < 4; i++) {
         uint32_t s32 = 0x80000000u, a32 = 0x7FFFFFFFu, e32 = 0x7F800000u;
         uint32_t mn32 = 0x00800000u, mf32 = 0x7F7FFFFFu;
+        uint32_t m16 = 0x0000FFFFu, t16 = 0x47800000u, t31 = 0x4F000000u, t32 = 0x4F800000u, f1 = 0x3F800000u;
         memcpy(v->sign32 + 4 * i, &s32, 4);
         memcpy(v->abs32_le + 4 * i, &a32, 4);
         memcpy(v->exp32_le + 4 * i, &e32, 4);
         memcpy(v->min_norm32_le + 4 * i, &mn32, 4);
         memcpy(v->max_fin32_le + 4 * i, &mf32, 4);
+        memcpy(v->mask16_lo + 4 * i, &m16, 4);
+        memcpy(v->two16_f32 + 4 * i, &t16, 4);
+        memcpy(v->two31_f32 + 4 * i, &t31, 4);
+        memcpy(v->two32_f32 + 4 * i, &t32, 4);
+        memcpy(v->one_f32 + 4 * i, &f1, 4);
+    }
+    for (int i = 0; i < 8; i++) {
+        v->mask8_lo[2 * i] = 0xFF;
+        v->mask8_lo[2 * i + 1] = 0x00;
     }
     for (int i = 0; i < 2; i++) {
         uint64_t tm = 0x1FFFFFFFull, tv = 0x10000000ull;
@@ -161,6 +177,7 @@ typedef struct {
     uint64_t tsc_base;
     uint64_t mat_base;
     uint64_t tsc_to_mat_mul;
+    uint32_t mxcsr_rm[4];
     uint64_t vs_cr3[X64_HV_DR1_SLOTS];
     uint32_t vs_pr[X64_HV_DR1_SLOTS];
     _Alignas(16) uint32_t vs_sr[X64_HV_DR1_SLOTS][16];

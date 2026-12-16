@@ -416,6 +416,10 @@ static void init_gdt_and_pd(void) {
         memset(sh, 0, sizeof *sh);
         pt_x64_init_vmx_consts(&sh->vmx);
         sh->mxcsr_default = 0x1F80u;
+        sh->mxcsr_rm[0] = 0x1F80u;
+        sh->mxcsr_rm[1] = 0x7F80u;
+        sh->mxcsr_rm[2] = 0x5F80u;
+        sh->mxcsr_rm[3] = 0x3F80u;
         sh->l2_base = X64_HV_ENG_GPA + ENG_L2_OFF + (uint64_t)i * ENG_L2_STRIDE;
     }
     sync_tsc_cal();
