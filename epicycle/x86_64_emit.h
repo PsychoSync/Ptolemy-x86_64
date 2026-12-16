@@ -239,6 +239,22 @@ static inline void x64_vmcall(X64Buf *b) {
     x64_emit8(b, 0xC1);
 }
 
+/* invpcid r64(type), m128 [base + disp] (66 0F 38 82 /r; operand size is fixed at 64 bits) */
+static inline void x64_invpcid(X64Buf *b, int type_reg, int base, int32_t disp) {
+    x64_emit8(b, 0x66);
+    x64_rex(b, 0, type_reg, 0, base);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0x38);
+    x64_emit8(b, 0x82);
+    x64_modrm_mem(b, type_reg, base, disp);
+}
+
+/* test al, imm8 */
+static inline void x64_test_al_i8(X64Buf *b, uint8_t imm) {
+    x64_emit8(b, 0xA8);
+    x64_emit8(b, imm);
+}
+
 static inline void x64_push_r64(X64Buf *b, int r) {
     if (r >= 8)
         x64_emit8(b, 0x41);

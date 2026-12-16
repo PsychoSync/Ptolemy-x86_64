@@ -58,6 +58,10 @@ enum {
     X64_VMCALL_MTDBAT = 13
 };
 
+/* X64_VMCALL_TLBIE result in RAX: bit 0 = leave the block (code invalidated); bit 1 = run in-guest
+ * INVPCID with X64SharedArea.invpcid_type/invpcid_desc (only when pt_x64_hvf_has_invpcid()). */
+enum { X64_TLBIE_RET_EXIT = 1, X64_TLBIE_RET_INVPCID = 2 };
+
 enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 16384, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 64 };
 
 typedef struct {
@@ -181,6 +185,15 @@ typedef struct {
     uint64_t vs_cr3[X64_HV_DR1_SLOTS];
     uint32_t vs_pr[X64_HV_DR1_SLOTS];
     _Alignas(16) uint32_t vs_sr[X64_HV_DR1_SLOTS][16];
+    _Alignas(16) uint64_t invpcid_desc[2];
+    uint64_t invpcid_type;
+    /* Deferred in-guest TLB flush: the host points RIP at the JIT's flush trampoline, which INVPCIDs with
+     * tramp_desc/tramp_type, clears tramp_pending, then resumes at tramp_rip with R11 and RFLAGS intact. */
+    _Alignas(16) uint64_t tramp_desc[2];
+    uint64_t tramp_type;
+    uint64_t tramp_rip;
+    uint64_t tramp_r11;
+    uint32_t tramp_pending;
 } X64SharedArea;
 
 typedef struct {
@@ -206,6 +219,10 @@ typedef struct {
 void pt_hv_set_disabled(int disabled);
 int pt_x64_hvf_active(void);
 int pt_x64_hvf_has_fma3(void);
+int pt_x64_hvf_has_invpcid(void);
+void pt_x64_hvf_set_flush_tramp(uint64_t gva, uint32_t len);
+/* Lifetime TLB flush counts: kernel hv_vcpu_invalidate_tlb, in-guest INVPCID after TLBIE/MTDBAT, trampolines. */
+void pt_x64_hvf_flush_counts(uint64_t *kernel, uint64_t *inline_invpcid, uint64_t *tramp);
 void *pt_x64_hvf_code_buf(size_t *out_size, int64_t *out_delta);
 void *pt_x64_hvf_l2_buf(const CPU *c, uint64_t *out_gva);
 void pt_x64_hvf_get_tsc_cal(uint64_t *tsc_base, uint64_t *mat_base, uint64_t *mul);

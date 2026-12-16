@@ -433,6 +433,159 @@ static void test_smp_tlbie_tlbsync(void) {
     assert(fails == 0);
 }
 
+/* CPU1 holds live translations for one EA under two VSIDs (two shadow CR3 slots / PCIDs); CPU0 remaps both
+ * PTEs and issues a single tlbie + tlbsync. CPU1 must observe the new pages in BOTH address spaces, including
+ * the one it is not currently running in (lazy per-PCID INVPCID / guest-flush trampoline on the peer). */
+static void test_smp_tlbie_multi_asid(void) {
+    enum { ITERS = 300, HTAB_PA = 0x40000u, PAGE_A = 0x60000u, PAGE_B = 0x61000u, PAGE_C = 0x62000u,
+           PAGE_D = 0x63000u, DATA_SYNC = 0x20000u };
+    memset(g_ram, 0, SMP_RAM_BYTES);
+
+    const uint32_t vsid_a = 0x000ABC00u, vsid_b = 0x000DEF00u;
+    uint32_t ea = 0x10040000u;
+    uint32_t api = (ea >> 22) & 0x3Fu;
+    uint32_t pte_a = HTAB_PA + ((vsid_a ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu) * 64u;
+    uint32_t pte_b = HTAB_PA + ((vsid_b ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu) * 64u;
+    assert(pte_a != pte_b);
+    wbe32(g_ram + pte_a + 0, 0x80000000u | (vsid_a << 7) | api);
+    wbe32(g_ram + pte_a + 4, PAGE_A | 2u);
+    wbe32(g_ram + pte_b + 0, 0x80000000u | (vsid_b << 7) | api);
+    wbe32(g_ram + pte_b + 4, PAGE_B | 2u);
+    const uint32_t isync = (19u << 26) | (150u << 1);
+#define MTSR1(rs) ((31u << 26) | ((uint32_t)(rs) << 21) | (1u << 16) | (210u << 1))
+
+    uint32_t prog0[64];
+    size_t k = 0;
+    prog0[k++] = insn_d(15, 3, 0, DATA_SYNC >> 16);
+    prog0[k++] = insn_d(14, 10, 0, 1);
+    prog0[k++] = insn_d(15, 20, 0, (pte_a + 4u) >> 16);
+    prog0[k++] = insn_d(24, 20, 20, (pte_a + 4u) & 0xFFFFu);
+    prog0[k++] = insn_d(15, 21, 0, (pte_b + 4u) >> 16);
+    prog0[k++] = insn_d(24, 21, 21, (pte_b + 4u) & 0xFFFFu);
+    prog0[k++] = insn_d(15, 22, 0, PAGE_A >> 16);   /* r22 = PAGE_A; B/C/D at +0x1000/+0x2000/+0x3000 */
+    prog0[k++] = insn_d(14, 26, 22, 2);             /* PAGE_A | 2 */
+    prog0[k++] = insn_d(14, 27, 26, 0x1000);        /* PAGE_B | 2 */
+    prog0[k++] = insn_d(14, 28, 26, 0x2000);        /* PAGE_C | 2 */
+    prog0[k++] = insn_d(14, 29, 26, 0x3000);        /* PAGE_D | 2 */
+    prog0[k++] = insn_d(15, 25, 0, ea >> 16);
+    size_t loop0 = k;
+    prog0[k++] = insn_rlw(21, 10, 11, 2, 0, 29, 0); /* r11 = r10 * 4 */
+    prog0[k++] = insn_d(36, 11, 22, 0x0000);        /* *PAGE_A = 4n */
+    prog0[k++] = insn_d(14, 12, 11, 1);
+    prog0[k++] = insn_d(36, 12, 22, 0x1000);        /* *PAGE_B = 4n+1 */
+    prog0[k++] = insn_d(14, 12, 11, 2);
+    prog0[k++] = insn_d(36, 12, 22, 0x2000);        /* *PAGE_C = 4n+2 */
+    prog0[k++] = insn_d(14, 12, 11, 3);
+    prog0[k++] = insn_d(36, 12, 22, 0x3000);        /* *PAGE_D = 4n+3 */
+    prog0[k++] = insn_d(36, 26, 20, 0);             /* PTE_A -> PAGE_A */
+    prog0[k++] = insn_d(36, 27, 21, 0);             /* PTE_B -> PAGE_B */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog0[k++] = insn_x(31, 0, 0, 25, 306, 0);      /* tlbie 0, r25 */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog0[k++] = insn_x(31, 0, 0, 0, 566, 0);       /* tlbsync */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog0[k++] = insn_d(36, 10, 3, 0x00);           /* go_warm = n */
+    size_t w0_a = k;
+    prog0[k++] = insn_d(32, 5, 3, 0x40);
+    prog0[k++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog0[k] = insn_bc(4, 2, (int32_t)(w0_a - k) * 4, 0, 0); k++;
+    prog0[k++] = insn_d(36, 28, 20, 0);             /* PTE_A -> PAGE_C */
+    prog0[k++] = insn_d(36, 29, 21, 0);             /* PTE_B -> PAGE_D */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog0[k++] = insn_x(31, 0, 0, 25, 306, 0);      /* ONE tlbie covers both ASIDs */
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog0[k++] = insn_x(31, 0, 0, 0, 566, 0);
+    prog0[k++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog0[k++] = insn_d(36, 10, 3, 0x80);           /* shot = n */
+    size_t w0_b = k;
+    prog0[k++] = insn_d(32, 5, 3, 0xC0);
+    prog0[k++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog0[k] = insn_bc(4, 2, (int32_t)(w0_b - k) * 4, 0, 0); k++;
+    prog0[k++] = insn_d(14, 10, 10, 1);
+    prog0[k] = insn_bc(16, 0, (int32_t)(loop0 - k) * 4, 0, 0); k++;
+    assert(k <= 64);
+
+    uint32_t prog1[64];
+    size_t m = 0;
+    prog1[m++] = insn_d(15, 3, 0, DATA_SYNC >> 16);
+    prog1[m++] = insn_d(14, 10, 0, 1);
+    prog1[m++] = insn_d(15, 25, 0, ea >> 16);
+    prog1[m++] = insn_d(15, 26, 0, (int32_t)(vsid_a >> 16));
+    prog1[m++] = insn_d(24, 26, 26, vsid_a & 0xFFFFu);
+    prog1[m++] = insn_d(15, 27, 0, (int32_t)(vsid_b >> 16));
+    prog1[m++] = insn_d(24, 27, 27, vsid_b & 0xFFFFu);
+    size_t loop1 = m;
+    size_t w1_a = m;
+    prog1[m++] = insn_d(32, 5, 3, 0x00);
+    prog1[m++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog1[m] = insn_bc(4, 2, (int32_t)(w1_a - m) * 4, 0, 0); m++;
+    prog1[m++] = insn_rlw(21, 10, 11, 2, 0, 29, 0); /* r11 = 4n */
+    /* Each check: r6 = *EA in the current ASID; if r6 != r11 + delta, ++fails. Uses r12 as expected. */
+#define CHECK1(delta)                                                    \
+    do {                                                                 \
+        prog1[m++] = insn_d(32, 6, 25, 0);                               \
+        prog1[m++] = insn_d(14, 12, 11, (delta));                        \
+        prog1[m++] = insn_x(31, 0, 6, 12, 0, 0);                         \
+        prog1[m++] = insn_bc(12, 2, 16, 0, 0);                           \
+        prog1[m++] = insn_d(32, 8, 3, 0x100);                            \
+        prog1[m++] = insn_d(14, 8, 8, 1);                                \
+        prog1[m++] = insn_d(36, 8, 3, 0x100);                            \
+    } while (0)
+    prog1[m++] = MTSR1(26);
+    prog1[m++] = isync;
+    CHECK1(0);                                      /* warm ASID A -> PAGE_A */
+    prog1[m++] = MTSR1(27);
+    prog1[m++] = isync;
+    CHECK1(1);                                      /* warm ASID B -> PAGE_B */
+    prog1[m++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog1[m++] = insn_d(36, 10, 3, 0x40);           /* warmed = n */
+    size_t w1_b = m;
+    prog1[m++] = insn_d(32, 5, 3, 0x80);
+    prog1[m++] = insn_x(31, 0, 5, 10, 0, 0);
+    prog1[m] = insn_bc(4, 2, (int32_t)(w1_b - m) * 4, 0, 0); m++;
+    CHECK1(3);                                      /* still in ASID B -> MUST be PAGE_D */
+    prog1[m++] = MTSR1(26);
+    prog1[m++] = isync;
+    CHECK1(2);                                      /* back to ASID A (CR3 NOFLUSH) -> MUST be PAGE_C */
+    prog1[m++] = insn_x(31, 0, 0, 0, 598, 0);
+    prog1[m++] = insn_d(36, 10, 3, 0xC0);           /* done = n */
+    prog1[m++] = insn_d(14, 10, 10, 1);
+    prog1[m] = insn_bc(16, 0, (int32_t)(loop1 - m) * 4, 0, 0); m++;
+    assert(m <= 64);
+#undef CHECK1
+#undef MTSR1
+
+    for (int i = 0; i < 2; i++) {
+        init_cpu_slot(g_cpus[i], i, i == 0 ? CODE0_BASE : CODE1_BASE);
+        g_cpus[i]->msr = MSR_FP | MSR_VEC | MSR_DR;
+        g_cpus[i]->spr[SPR_SDR1] = HTAB_PA;
+        g_cpus[i]->spr[536] = 0x0000000Fu; /* DBAT0: 0..512 KiB 1:1 */
+        g_cpus[i]->spr[537] = 0x00000002u;
+        g_cpus[i]->sr[1] = vsid_a;
+        g_cpus[i]->bgen++;
+        g_cpus[i]->srgen++;
+        g_cpus[i]->ctr = ITERS;
+    }
+    write_halt(CODE0_BASE, prog0, k);
+    write_halt(CODE1_BASE, prog1, m);
+    pt_x64_jit_flush();
+
+    uint64_t kern0 = 0, inl0 = 0, tr0 = 0, kern1 = 0, inl1 = 0, tr1 = 0;
+    if (g_use_hvf)
+        pt_x64_hvf_flush_counts(&kern0, &inl0, &tr0);
+    run_both();
+    if (g_use_hvf)
+        pt_x64_hvf_flush_counts(&kern1, &inl1, &tr1);
+
+    uint32_t fails = be32(g_ram + DATA_SYNC + 0x100);
+    printf("  smp-tlbie-multi-asid (%s): rounds=%u stale_tlb_fails=%u kernel_tlbi=%llu invpcid=%llu tramp=%llu\n",
+           g_use_hvf ? "hvf" : "no-hvf", ITERS, fails, (unsigned long long)(kern1 - kern0),
+           (unsigned long long)(inl1 - inl0), (unsigned long long)(tr1 - tr0));
+    assert(fails == 0);
+    if (g_use_hvf && pt_x64_hvf_has_invpcid())
+        assert(tr1 - tr0 > 0); /* peer shootdowns ride the in-guest flush trampoline */
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-hvf"))
@@ -456,6 +609,7 @@ int main(int argc, char **argv) {
     test_dekker_store_buffering();
     test_kick_and_timebase();
     test_smp_tlbie_tlbsync();
+    test_smp_tlbie_multi_asid();
 
     pt_smp_sleep_begin();
     pthread_mutex_lock(&g_run_mtx);

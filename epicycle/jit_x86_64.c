@@ -216,11 +216,30 @@ static uint8_t *fp_settle_fn;
 static uint8_t *fp_settle_fprf_fn;
 static uint8_t *code_reset_ptr;
 static int hvf_mode;
+static int hvf_invpcid;
 static int64_t jit_hv_delta;
 
-enum { X64_MAX_MEM_SITES = 1048576 };
-static X64MemSite g_mem_sites[X64_MAX_MEM_SITES];
+/* Fault-site table: host-only metadata, lazily committed. Sized from the code cache (one site per
+ * 32 code bytes) so code_full always triggers before sites_full on real workloads. */
+enum { X64_MIN_MEM_SITES = 1048576, X64_CODE_BYTES_PER_SITE = 32 };
+static X64MemSite *g_mem_sites;
+static size_t g_max_mem_sites;
 static _Atomic size_t g_n_mem_sites;
+
+/* After an HVF TLBIE/MTDBAT vmcall (or the userspace helper call): run the host-requested in-guest INVPCID,
+ * then leave ZF clear iff the block must exit (X64_TLBIE_RET_EXIT). */
+static void emit_hvf_tlb_result_test(X64Buf *b) {
+    if (!hvf_mode || !hvf_invpcid) {
+        x64_test_rr32(b, X64_RAX, X64_RAX);
+        return;
+    }
+    x64_test_al_i8(b, X64_TLBIE_RET_INVPCID);
+    size_t j_noinv = x64_jcc_rel8(b, X64_CC_E, 0);
+    x64_mov_rm32(b, X64_R11, X64_R12, SHARED_OFF(invpcid_type));
+    x64_invpcid(b, X64_R11, X64_R12, SHARED_OFF(invpcid_desc));
+    x64_patch_rel8(b, j_noinv, b->p);
+    x64_test_al_i8(b, X64_TLBIE_RET_EXIT);
+}
 
 typedef struct {
     uint8_t *code;
@@ -1035,9 +1054,22 @@ static void init_jit(void) {
         code_start = (uint8_t *)mem;
         x64_buf_init(&code_buf, mem, sz);
         code_buf.has_fma3 = pt_x64_hvf_has_fma3();
+        hvf_invpcid = pt_x64_hvf_has_invpcid();
         exit_common_fn = code_buf.p;
         x64_xor_rr32(&code_buf, X64_R11, X64_R11); /* X64_VMCALL_EXIT = 0 */
         x64_vmcall(&code_buf);
+        if (hvf_invpcid) {
+            /* Flush trampoline (see X64SharedArea.tramp_*): touches no stack, no flags, no GPR but R11. */
+            uint8_t *tp = code_buf.p;
+            x64_mov_mr64(&code_buf, X64_R12, SHARED_OFF(tramp_r11), X64_R11);
+            x64_mov_rm64(&code_buf, X64_R11, X64_R12, SHARED_OFF(tramp_type));
+            x64_invpcid(&code_buf, X64_R11, X64_R12, SHARED_OFF(tramp_desc));
+            x64_mov_mi32(&code_buf, X64_R12, SHARED_OFF(tramp_pending), 0);
+            x64_mov_rm64(&code_buf, X64_R11, X64_R12, SHARED_OFF(tramp_r11));
+            x64_jmp_m64(&code_buf, X64_R12, SHARED_OFF(tramp_rip));
+            pt_x64_hvf_set_flush_tramp((uint64_t)((int64_t)(uintptr_t)tp + jit_hv_delta),
+                                       (uint32_t)(code_buf.p - tp));
+        }
         emit_runtime_helpers(&code_buf);
     } else {
         jit_hv_delta = 0;
@@ -1057,6 +1089,23 @@ static void init_jit(void) {
         emit_runtime_helpers(&code_buf);
         pt_hv_set_protect_cb(invalidate_all_tlbs);
     }
+    size_t code_bytes = (size_t)(code_buf.end - code_start);
+    g_max_mem_sites = code_bytes / X64_CODE_BYTES_PER_SITE;
+    if (g_max_mem_sites < X64_MIN_MEM_SITES)
+        g_max_mem_sites = X64_MIN_MEM_SITES;
+    const char *ms_env = getenv("PT_X64_MAX_MEM_SITES");
+    if (ms_env && *ms_env) {
+        long long v = atoll(ms_env);
+        if (v >= 4096)
+            g_max_mem_sites = (size_t)v;
+    }
+    void *sites = mmap(NULL, g_max_mem_sites * sizeof(X64MemSite), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                       -1, 0);
+    if (sites == MAP_FAILED) {
+        perror("mmap x86_64 JIT mem-site table");
+        exit(1);
+    }
+    g_mem_sites = (X64MemSite *)sites;
 }
 
 static void bump_l2_gen_locked(void) {
@@ -5241,7 +5290,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 st->icount_done = ctx->insns + 1;
                 st->tgt_pc = pc + 4;
                 st->exit_why = X64_EXIT_BUDGET;
-                x64_test_rr32(b, X64_RAX, X64_RAX);
+                emit_hvf_tlb_result_test(b);
                 st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
                 ctx->insns++;
                 return 0;
@@ -5431,7 +5480,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             st->icount_done = ctx->insns + 1;
             st->tgt_pc = pc + 4;
             st->exit_why = X64_EXIT_BUDGET;
-            x64_test_rr32(b, X64_RAX, X64_RAX);
+            emit_hvf_tlb_result_test(b);
             st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
             ctx->insns++;
             return 0;
@@ -6493,7 +6542,7 @@ static uint8_t *compile_block(CPU *c, uint32_t pc, uint32_t phys_page, uint32_t 
     }
 
     size_t prev_sites = atomic_load_explicit(&g_n_mem_sites, memory_order_relaxed);
-    if (prev_sites + (size_t)ctx.n_mem_sites > X64_MAX_MEM_SITES)
+    if (prev_sites + (size_t)ctx.n_mem_sites > g_max_mem_sites)
         return NULL;
 
     if (ctx.n_mem_sites > 0) {
@@ -6541,7 +6590,7 @@ static uint8_t *lookup_or_compile(CPU *c, uint32_t pc, int *faulted) {
         }
         size_t cur_sites = atomic_load_explicit(&g_n_mem_sites, memory_order_relaxed);
         int code_full = (size_t)(code_buf.end - code_buf.p) < (128u << 10);
-        int sites_full = cur_sites + 256u > X64_MAX_MEM_SITES;
+        int sites_full = cur_sites + 256u > g_max_mem_sites;
         int meta_full = nblk >= X64_MAX_BLOCKS;
         if (code_full || sites_full || meta_full) {
             if (sites_full)
@@ -6558,7 +6607,7 @@ static uint8_t *lookup_or_compile(CPU *c, uint32_t pc, int *faulted) {
         uint8_t *entry = compile_block(c, pc, phys_page, mode, &dead_exit, &ppc_bytes, &code_sum);
         cur_sites = atomic_load_explicit(&g_n_mem_sites, memory_order_relaxed);
         code_full = (size_t)(code_buf.end - code_buf.p) < (256u << 10);
-        sites_full = cur_sites + 256u > X64_MAX_MEM_SITES;
+        sites_full = cur_sites + 256u > g_max_mem_sites;
         if (!entry && (code_full || sites_full)) {
             if (sites_full)
                 atomic_fetch_add(&st_flush_sites_full, 1);

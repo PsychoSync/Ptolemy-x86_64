@@ -4000,6 +4000,170 @@ static void test_phase10b_codegen(void) {
     g_p10b_ctr = 3;
 }
 
+/* --- Phase 10C: HVF per-set tlbie lists, lazy per-PCID INVPCID and the deferred guest-flush trampoline --- */
+static void setup_p10c_overflow(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    const uint32_t vsid = 0x0005A500u;
+    c->sr[3] = vsid;
+    uint32_t pte19 = 0, pte2 = 0;
+    /* 20 pages that all share tlbie congruence class 0x22 in ONE address space: overflows the 15-entry list */
+    for (uint32_t k = 0; k < 20u; k++) {
+        uint32_t ea = 0x30022000u + k * 0x40000u;
+        uint32_t api = (ea >> 22) & 0x3Fu;
+        uint32_t hash = (vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+        uint32_t pte = HTAB_BASE + hash * 64u + 8u * (4u + (k >> 4));
+        uint32_t pa = DATA_BASE + 0x8000u + (k & 7u) * 0x1000u;
+        wbe32(ram + pte, 0x80000000u | (vsid << 7) | api);
+        wbe32(ram + pte + 4, pa | 2u);
+        wbe32(ram + pa + 4u * k, 0x7A000000u + k);
+        if (k == 19)
+            pte19 = pte;
+        if (k == 2)
+            pte2 = pte;
+    }
+    wbe32(ram + DATA_BASE + 0x6000u + 4u * 19u, 0x6B000013u);
+    wbe32(ram + DATA_BASE + 0x7000u + 4u * 2u, 0x6C000002u);
+    c->gpr[28] = 0x80000000u + pte19 + 4u;
+    c->gpr[29] = (DATA_BASE + 0x6000u) | 2u;
+    c->gpr[30] = 0x80000000u + pte2 + 4u;
+    c->gpr[31] = (DATA_BASE + 0x7000u) | 2u;
+    c->gpr[25] = 0;
+    c->gpr[26] = 0;
+    c->srgen++;
+}
+
+static void setup_p10c_multi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint32_t ea = 0x10022000u;
+    uint32_t h_a = (0x000ABC00u ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    uint32_t h_b = (0x000DEF00u ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
+    wbe32(ram + DATA_BASE + 0x3000u, 0x2222BBBBu);
+    wbe32(ram + DATA_BASE + 0x4000u, 0x3333CCCCu);
+    wbe32(ram + DATA_BASE + 0x5000u, 0x4444DDDDu);
+    c->gpr[28] = 0x80000000u + HTAB_BASE + h_a * 64u + 4u;
+    c->gpr[29] = (DATA_BASE + 0x4000u) | 2u;
+    c->gpr[30] = 0x80000000u + HTAB_BASE + h_b * 64u + 4u;
+    c->gpr[31] = (DATA_BASE + 0x5000u) | 2u;
+}
+
+static void setup_p10c_dsi(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    /* DSI handler: record DAR/DSISR, count, skip the faulting instruction and rfi */
+    const uint32_t handler[] = {
+            insn_mfspr(22, 19), insn_mfspr(23, 18), insn_d(14, 24, 24, 1),
+            insn_mfspr(3, 26),  insn_d(14, 3, 3, 4), insn_mtspr(26, 3),
+            insn_xl(0, 0, 50, 0), /* rfi */
+    };
+    write_insns(ram, 0x300, handler, sizeof handler / sizeof handler[0]);
+    c->gpr[24] = 0;
+}
+
+static void p10c_counts(uint64_t *inl, uint64_t *tramp) {
+    *inl = *tramp = 0;
+    if (g_use_hvf)
+        pt_x64_hvf_flush_counts(NULL, inl, tramp);
+}
+
+static void test_phase10c_hvf_tlb(void) {
+    const int check_flush = g_use_hvf && pt_x64_hvf_has_invpcid();
+    const uint32_t mtsr1_r5 = (31u << 26) | (5u << 21) | (1u << 16) | (210u << 1);
+    const uint32_t mtsr1_r6 = (31u << 26) | (6u << 21) | (1u << 16) | (210u << 1);
+    const uint32_t isync = insn_xl(0, 0, 150, 0);
+    uint64_t inl0, tr0, inl1, tr1;
+
+    /* 1. tlbie congruence-class list overflow: 20 live pages in one set/slot, remap two, tlbie both EAs */
+    const uint32_t ovf_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),     insn_d(24, 16, 16, MSR_DR),  insn_x(31, 16, 0, 0, 146, 0),
+            insn_d(15, 4, 0, 0x3002),        insn_d(24, 4, 4, 0x2000),    /* r4 = 0x30022000 */
+            insn_d(14, 7, 0, 20),            insn_mtspr(9, 7),            insn_d(14, 9, 0, 0),
+            insn_d(15, 11, 0, 4),            insn_d(24, 11, 11, 4),       /* r11 = 0x40004 */
+            insn_x(31, 10, 4, 9, 23, 0),                                  /* lwzx r10, r4, r9 */
+            insn_x(31, 25, 25, 10, 316, 0),                               /* xor r25, r25, r10 */
+            insn_xo(26, 26, 10, 0, 266, 0),                               /* add r26, r26, r10 */
+            insn_xo(9, 9, 11, 0, 266, 0),
+            insn_bc(16, 0, -16, 0, 0),                                    /* bdnz */
+            insn_d(36, 29, 28, 0),           insn_d(36, 31, 30, 0),       /* remap k=19 and k=2 */
+            insn_x(31, 0, 0, 0, 598, 0),
+            insn_d(15, 5, 0, 0x304E),        insn_d(24, 5, 5, 0x2000),    /* EA k=19 */
+            insn_d(15, 6, 0, 0x300A),        insn_d(24, 6, 6, 0x2000),    /* EA k=2 */
+            insn_x(31, 0, 0, 5, 306, 0),     insn_x(31, 0, 0, 0, 598, 0), /* tlbie k=19 (overflowed set scan) */
+            insn_x(31, 0, 0, 6, 306, 0),     insn_x(31, 0, 0, 0, 598, 0), /* tlbie k=2 (set already empty) */
+            insn_x(31, 0, 0, 0, 566, 0),     insn_x(31, 0, 0, 0, 598, 0),
+            insn_d(32, 20, 5, 76),           insn_d(32, 21, 6, 8),
+            insn_d(15, 8, 0, 0x301E),        insn_d(24, 8, 8, 0x2000),    /* EA k=7 (untouched) */
+            insn_d(32, 22, 8, 28),
+    };
+    p10c_counts(&inl0, &tr0);
+    run_diff("p10c_tlbie_set_list_overflow", ovf_prog, sizeof ovf_prog / sizeof ovf_prog[0], setup_p10c_overflow, 1);
+    uint32_t sum = 0;
+    for (uint32_t k = 0; k < 20u; k++)
+        sum += 0x7A000000u + k;
+    assert(g_dut->gpr[26] == sum && g_dut->gpr[20] == 0x6B000013u && g_dut->gpr[21] == 0x6C000002u &&
+           g_dut->gpr[22] == 0x7A000007u);
+
+    /* 2. One tlbie hitting two live address spaces (multi-PCID INVPCID), then a tlbie of an empty set (no-op) */
+    const uint32_t multi_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),     insn_d(24, 16, 16, MSR_DR),  insn_x(31, 16, 0, 0, 146, 0),
+            insn_d(15, 4, 0, 0x1002),        insn_d(24, 4, 4, 0x2000),
+            insn_d(15, 5, 0, 0x000A),        insn_d(24, 5, 5, 0xBC00),    /* VSID A */
+            insn_d(15, 6, 0, 0x000D),        insn_d(24, 6, 6, 0xEF00),    /* VSID B */
+            insn_d(32, 18, 4, 0),                                         /* A: CAFEBABE (new slot) */
+            mtsr1_r6,                        isync,
+            insn_d(32, 19, 4, 0),                                         /* B: new slot (flushes all) */
+            mtsr1_r5,                        isync,
+            insn_d(32, 18, 4, 0),                                         /* A again: live PCID-A TLB entry */
+            mtsr1_r6,                        isync,
+            insn_d(32, 19, 4, 0),                                         /* B: 2222BBBB, live PCID-B entry */
+            insn_d(36, 29, 28, 0),           insn_d(36, 31, 30, 0),       /* remap A -> 0x24000, B -> 0x25000 */
+            insn_x(31, 0, 0, 0, 598, 0),     insn_x(31, 0, 0, 4, 306, 0), insn_x(31, 0, 0, 0, 598, 0),
+            insn_x(31, 0, 0, 0, 566, 0),     insn_x(31, 0, 0, 0, 598, 0),
+            insn_d(32, 20, 4, 0),                                         /* B: 4444DDDD */
+            mtsr1_r5,                        isync,
+            insn_d(32, 21, 4, 0),                                         /* A: 3333CCCC */
+            insn_d(15, 7, 0, 0x1003),        insn_d(24, 7, 7, 0x5000),
+            insn_x(31, 0, 0, 7, 306, 0),     insn_x(31, 0, 0, 0, 598, 0), /* tlbie of an unmapped set */
+            insn_d(32, 22, 4, 0),
+            mtsr1_r6,                        isync,
+            insn_d(32, 23, 4, 0),
+    };
+    run_diff("p10c_invpcid_multi_slot_tlbie", multi_prog, sizeof multi_prog / sizeof multi_prog[0],
+             setup_p10c_multi, 1);
+    assert(g_dut->gpr[18] == 0xCAFEBABEu && g_dut->gpr[19] == 0x2222BBBBu && g_dut->gpr[20] == 0x4444DDDDu &&
+           g_dut->gpr[21] == 0x3333CCCCu && g_dut->gpr[22] == 0x3333CCCCu && g_dut->gpr[23] == 0x4444DDDDu);
+    p10c_counts(&inl1, &tr1);
+    if (check_flush)
+        assert(inl1 > inl0);
+
+    /* 3. Protection DSI on a warm read-only page: the shadow PTE is dropped and its PCID flush is deferred to the
+     *    guest-flush trampoline on the next entry; the handler rfi's past the store and the page refaults clean */
+    const uint32_t dsi_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0),     insn_d(24, 16, 16, MSR_DR),  insn_x(31, 16, 0, 0, 146, 0),
+            insn_d(15, 4, 0, 0x1002),        insn_d(24, 4, 4, 0x3000),    /* RO page */
+            insn_d(32, 18, 4, 0),                                         /* warm: 11223344 */
+            insn_d(14, 21, 18, 1),
+            insn_d(36, 21, 4, 0),                                         /* protection DSI #1 */
+            insn_d(32, 20, 4, 0),                                         /* refault after the flush */
+            insn_d(15, 5, 0, 0x1002),        insn_d(24, 5, 5, 0x2000),
+            insn_d(32, 17, 5, 0),            insn_d(36, 17, 5, 8),        /* RW page still fine */
+            insn_d(36, 21, 4, 4),                                         /* protection DSI #2 */
+            insn_d(32, 19, 4, 4),
+    };
+    p10c_counts(&inl0, &tr0);
+    run_diff("p10c_dsi_deferred_guest_flush", dsi_prog, sizeof dsi_prog / sizeof dsi_prog[0], setup_p10c_dsi, 1);
+    assert(g_dut->gpr[24] == 2 && g_dut->gpr[18] == 0x11223344u && g_dut->gpr[20] == 0x11223344u &&
+           g_dut->gpr[19] == 0 && g_dut->gpr[22] == 0x10023004u && g_dut->gpr[23] == 0x0A000000u &&
+           g_dut->gpr[17] == 0xCAFEBABEu);
+    p10c_counts(&inl1, &tr1);
+    if (check_flush)
+        assert(tr1 > tr0);
+    if (g_use_hvf) {
+        uint64_t kern = 0, inl = 0, tr = 0;
+        pt_x64_hvf_flush_counts(&kern, &inl, &tr);
+        printf("  p10c hvf flushes: kernel_tlbi=%llu inline_invpcid=%llu guest_tramp=%llu (invpcid=%d)\n",
+               (unsigned long long)kern, (unsigned long long)inl, (unsigned long long)tr, pt_x64_hvf_has_invpcid());
+    }
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -4879,6 +5043,7 @@ int main(int argc, char **argv) {
     test_vmx_random_stress();
     test_random_stress();
     test_phase10b_codegen();
+    test_phase10c_hvf_tlb();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }
