@@ -3213,23 +3213,41 @@ static void emit_fp_arith_op(X64Buf *b, int sgl, int xo5, int xa, int xb, int xc
         else
             x64_vfmsub213ss_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
     } else {
-        x64_movsd_xx(b, X64_XMM0, xa);
-        if (use_b)
-            x64_movsd_xx(b, X64_XMM1, xb);
-        if (use_c)
-            x64_movsd_xx(b, X64_XMM2, xc);
-        if (xo5 == 21)
-            x64_addsd_xx(b, X64_XMM0, X64_XMM1);
-        else if (xo5 == 20)
-            x64_subsd_xx(b, X64_XMM0, X64_XMM1);
-        else if (xo5 == 25)
-            x64_mulsd_xx(b, X64_XMM0, X64_XMM2);
-        else if (xo5 == 18)
-            x64_divsd_xx(b, X64_XMM0, X64_XMM1);
-        else if (xo5 == 29 || xo5 == 31)
-            x64_vfmadd213sd_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
-        else
-            x64_vfmsub213sd_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
+        if (b->has_fma3) {
+            if (xo5 == 21)
+                x64_vaddsd_xxx(b, X64_XMM0, xa, xb);
+            else if (xo5 == 20)
+                x64_vsubsd_xxx(b, X64_XMM0, xa, xb);
+            else if (xo5 == 25)
+                x64_vmulsd_xxx(b, X64_XMM0, xa, xc);
+            else if (xo5 == 18)
+                x64_vdivsd_xxx(b, X64_XMM0, xa, xb);
+            else {
+                x64_vmovsd_xxx(b, X64_XMM0, xa, xa);
+                if (xo5 == 29 || xo5 == 31)
+                    x64_vfmadd213sd_xxx(b, X64_XMM0, xc, xb);
+                else
+                    x64_vfmsub213sd_xxx(b, X64_XMM0, xc, xb);
+            }
+        } else {
+            x64_movsd_xx(b, X64_XMM0, xa);
+            if (use_b)
+                x64_movsd_xx(b, X64_XMM1, xb);
+            if (use_c)
+                x64_movsd_xx(b, X64_XMM2, xc);
+            if (xo5 == 21)
+                x64_addsd_xx(b, X64_XMM0, X64_XMM1);
+            else if (xo5 == 20)
+                x64_subsd_xx(b, X64_XMM0, X64_XMM1);
+            else if (xo5 == 25)
+                x64_mulsd_xx(b, X64_XMM0, X64_XMM2);
+            else if (xo5 == 18)
+                x64_divsd_xx(b, X64_XMM0, X64_XMM1);
+            else if (xo5 == 29 || xo5 == 31)
+                x64_vfmadd213sd_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
+            else
+                x64_vfmsub213sd_xxx(b, X64_XMM0, X64_XMM2, X64_XMM1);
+        }
     }
 }
 

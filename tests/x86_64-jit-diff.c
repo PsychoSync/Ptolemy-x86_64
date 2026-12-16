@@ -4270,6 +4270,35 @@ static void test_phase10c_hvf_tlb(void) {
     }
 }
 
+static void setup_phase11a_vex3(CPU *c, uint8_t *ram) {
+    setup_fp(c, ram);
+    c->msr |= MSR_VEC;
+    static const uint32_t lanes[2][4] = {
+            {0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u},
+            {0xC0000000u, 0x40A00000u, 0x80000000u, 0x7F800000u},
+    };
+    for (int r = 0; r < 2; r++)
+        for (int lane = 0; lane < 4; lane++)
+            wbe32(c->vr[r + 1] + 4 * lane, lanes[r][lane]);
+    memset(c->vr[3], 0, sizeof c->vr[3]);
+}
+
+static void test_phase11a_vex3(void) {
+    const uint32_t prog[] = {
+            insn_a(63, 10, 2, 0, 5, 21, 0), /* fadd VEX-3 */
+            insn_x(63, 8, 8, 2, 0, 0),      /* fcmpu NaN -> helper */
+            insn_a(63, 11, 2, 3, 0, 25, 0), /* fmul VEX-3 */
+            insn_v(10, 1, 2, 0x404, 0),     /* vand VEX-3 */
+            insn_v(11, 1, 2, 0x484, 0),     /* vor VEX-3 */
+            insn_v(12, 1, 2, 0x4C4, 0),     /* vxor VEX-3 */
+            insn_v(13, 0, 3, 0x10A, 0),     /* vrefp zero -> helper */
+            insn_v(14, 10, 11, 0x4C4, 0),   /* vxor VEX-3 after helper */
+            insn_a(63, 12, 2, 0, 3, 20, 0), /* fsub VEX-3 */
+            insn_a(63, 13, 2, 3, 5, 29, 0), /* fmadd after helpers */
+    };
+    run_diff("phase11a_vex3_helper_interleave", prog, sizeof prog / sizeof prog[0], setup_phase11a_vex3, 1);
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -5151,6 +5180,7 @@ int main(int argc, char **argv) {
     test_phase10b_codegen();
     test_phase10c_hvf_tlb();
     test_shadow_pool();
+    test_phase11a_vex3();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }

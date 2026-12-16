@@ -327,7 +327,11 @@ static inline void x64_jmp_sib64(X64Buf *b, int base, int idx, int scale, int32_
     x64_modrm_sib(b, 4, base, idx, scale, disp);
 }
 
+static inline void x64_vzeroupper(X64Buf *b);
+
 static inline void x64_call_r64(X64Buf *b, int r) {
+    if (b->has_fma3)
+        x64_vzeroupper(b);
     x64_rex(b, 0, 0, 0, r);
     x64_emit8(b, 0xFF);
     x64_modrm_rr(b, 2, r);
@@ -1452,13 +1456,58 @@ static inline void x64_shufps_xx(X64Buf *b, int d, int s, uint8_t imm) {
     x64_emit8(b, imm);
 }
 
-/* 3-byte VEX-128 FMA3 (`dst = dst * src1 +- rm`): VEX.128.66.0F38 */
-static inline void x64_vex_fma3(X64Buf *b, int w, uint8_t op, int dst, int src1, int rm) {
+static inline void x64_vex3(X64Buf *b, uint8_t map, uint8_t pp, int w, uint8_t op, int dst, int src1, int rm) {
     x64_emit8(b, 0xC4);
-    x64_emit8(b, (uint8_t)((((~(dst >> 3)) & 1) << 7) | (1 << 6) | (((~(rm >> 3)) & 1) << 5) | 0x02));
-    x64_emit8(b, (uint8_t)(((w & 1) << 7) | (((~src1) & 0xF) << 3) | 0x01));
+    x64_emit8(b, (uint8_t)((((~(dst >> 3)) & 1) << 7) | (1 << 6) | (((~(rm >> 3)) & 1) << 5) | map));
+    x64_emit8(b, (uint8_t)(((w & 1) << 7) | (((~src1) & 0xF) << 3) | pp));
     x64_emit8(b, op);
     x64_modrm_rr(b, dst, rm);
+}
+
+static inline void x64_vzeroupper(X64Buf *b) {
+    x64_emit8(b, 0xC5);
+    x64_emit8(b, 0xF8);
+    x64_emit8(b, 0x77);
+}
+
+static inline void x64_vmovsd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x03, 0, 0x10, dst, src1, rm);
+}
+static inline void x64_vaddsd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x03, 0, 0x58, dst, src1, rm);
+}
+static inline void x64_vsubsd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x03, 0, 0x5C, dst, src1, rm);
+}
+static inline void x64_vmulsd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x03, 0, 0x59, dst, src1, rm);
+}
+static inline void x64_vdivsd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x03, 0, 0x5E, dst, src1, rm);
+}
+
+static inline void x64_vmovdqa_xx(X64Buf *b, int dst, int rm) {
+    x64_vex3(b, 0x01, 0x01, 0, 0x6F, dst, 0, rm);
+}
+static inline void x64_vpaddd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x01, 0, 0xFE, dst, src1, rm);
+}
+static inline void x64_vpsubd_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x01, 0, 0xFA, dst, src1, rm);
+}
+static inline void x64_vpor_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x01, 0, 0xEB, dst, src1, rm);
+}
+static inline void x64_vpxor_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x01, 0, 0xEF, dst, src1, rm);
+}
+static inline void x64_vpand_xxx(X64Buf *b, int dst, int src1, int rm) {
+    x64_vex3(b, 0x01, 0x01, 0, 0xDB, dst, src1, rm);
+}
+
+/* 3-byte VEX-128 FMA3 (`dst = dst * src1 +- rm`): VEX.128.66.0F38 */
+static inline void x64_vex_fma3(X64Buf *b, int w, uint8_t op, int dst, int src1, int rm) {
+    x64_vex3(b, 0x02, 0x01, w, op, dst, src1, rm);
 }
 
 static inline void x64_vfmadd213sd_xxx(X64Buf *b, int dst, int src1, int rm) {

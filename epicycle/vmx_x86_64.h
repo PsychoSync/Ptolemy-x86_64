@@ -588,6 +588,18 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         if (xo == 0x444) { /* vandc: a & ~b -> pandn(dst=~dst & src) */
             x64_movdqa_xx(b, X64_XMM0, xb);
             x64_pandn_xx(b, X64_XMM0, xa);
+        } else if (b->has_fma3) {
+            if (xo == 0x404)
+                x64_vpand_xxx(b, X64_XMM0, xa, xb);
+            else if (xo == 0x484)
+                x64_vpor_xxx(b, X64_XMM0, xa, xb);
+            else if (xo == 0x4c4)
+                x64_vpxor_xxx(b, X64_XMM0, xa, xb);
+            else {
+                x64_vpor_xxx(b, X64_XMM0, xa, xb);
+                x64_movdqa_xm(b, X64_XMM1, X64_R12, VMX_CONST_OFF(allff));
+                x64_vpxor_xxx(b, X64_XMM0, X64_XMM0, X64_XMM1);
+            }
         } else {
             x64_movdqa_xx(b, X64_XMM0, xa);
             if (xo == 0x404)
@@ -602,7 +614,10 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
             }
         }
         int xd = vr_write(ctx, (int)d);
-        x64_movdqa_xx(b, xd, X64_XMM0);
+        if (b->has_fma3)
+            x64_vmovdqa_xx(b, xd, X64_XMM0);
+        else
+            x64_movdqa_xx(b, xd, X64_XMM0);
         ctx->insns++;
         return 0;
     }
