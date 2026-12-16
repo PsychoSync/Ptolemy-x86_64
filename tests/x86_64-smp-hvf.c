@@ -582,8 +582,68 @@ static void test_smp_tlbie_multi_asid(void) {
            g_use_hvf ? "hvf" : "no-hvf", ITERS, fails, (unsigned long long)(kern1 - kern0),
            (unsigned long long)(inl1 - inl0), (unsigned long long)(tr1 - tr0));
     assert(fails == 0);
-    if (g_use_hvf && pt_x64_hvf_has_invpcid())
+    if (g_use_hvf && pt_x64_hvf_has_invpcid()) {
+        assert(kern1 == kern0);
         assert(tr1 - tr0 > 0); /* peer shootdowns ride the in-guest flush trampoline */
+    }
+}
+
+/* Both vCPUs are parked between runs. CPU0 retains an identity shadow mapping;
+ * CPU1 must discard its translated mapping even when its SR/BAT keys are unchanged. */
+static void test_invpcid_lazy_flush(void) {
+    if (!g_use_hvf)
+        return;
+    enum { HTAB = 0x40000, PAGE_A = 0x60000, PAGE_B = 0x61000 };
+    const uint32_t load[] = {insn_d(32, 5, 3, 0)};
+    memset(g_ram, 0, SMP_RAM_BYTES);
+    for (int i = 0; i < 2; i++) {
+        init_cpu_slot(g_cpus[i], i, i ? CODE1_BASE : CODE0_BASE);
+        write_halt(g_cpus[i]->pc, load, 1);
+    }
+    g_cpus[0]->gpr[3] = PAGE_A;
+    g_cpus[1]->gpr[3] = 0x10000000u;
+    g_cpus[1]->msr |= MSR_DR;
+    g_cpus[1]->spr[SPR_SDR1] = HTAB;
+    wbe32(g_ram + HTAB, 0x80000000u); /* VSID 0, page index 0 */
+    wbe32(g_ram + HTAB + 4, PAGE_A | 2u);
+    wbe32(g_ram + PAGE_A, 1);
+    pt_x64_jit_flush();
+    run_both();
+    assert(g_cpus[0]->gpr[5] == 1 && g_cpus[1]->gpr[5] == 1);
+
+    uint8_t *other = mmap(NULL, SMP_RAM_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(other != MAP_FAILED);
+    memcpy(other, g_ram, SMP_RAM_BYTES);
+    wbe32(other + PAGE_A, 2);
+    wbe32(other + PAGE_B, 3);
+    wbe32(other + HTAB + 4, PAGE_B | 2u);
+    pt_hv_unmap(0, SMP_RAM_BYTES);
+    pt_hv_map(other, 0, SMP_RAM_BYTES, 0);
+    for (int i = 0; i < 2; i++) {
+        g_cpus[i]->mem = other;
+        g_cpus[i]->preg[0].host = other;
+        g_cpus[i]->pc = i ? CODE1_BASE : CODE0_BASE;
+        g_cpus[i]->halted = 0;
+    }
+    run_both();
+    assert(g_cpus[0]->gpr[5] == 2 && g_cpus[1]->gpr[5] == 3);
+
+    wbe32(other + HTAB + 4, PAGE_A | 2u);
+    pt_x64_hvf_notify_mmu(g_cpus[0], 1, 0);
+    for (int i = 0; i < 2; i++) {
+        g_cpus[i]->pc = i ? CODE1_BASE : CODE0_BASE;
+        g_cpus[i]->halted = 0;
+    }
+    run_both();
+    assert(g_cpus[0]->gpr[5] == 2 && g_cpus[1]->gpr[5] == 2);
+    pt_hv_unmap(0, SMP_RAM_BYTES);
+    pt_hv_map(g_ram, 0, SMP_RAM_BYTES, 0);
+    for (int i = 0; i < 2; i++) {
+        g_cpus[i]->mem = g_ram;
+        g_cpus[i]->preg[0].host = g_ram;
+    }
+    munmap(other, SMP_RAM_BYTES);
+    printf("  smp-invpcid-lazy-flush (hvf): remap and peer invalidation PASS\n");
 }
 
 int main(int argc, char **argv) {
@@ -610,6 +670,7 @@ int main(int argc, char **argv) {
     test_kick_and_timebase();
     test_smp_tlbie_tlbsync();
     test_smp_tlbie_multi_asid();
+    test_invpcid_lazy_flush();
 
     pt_smp_sleep_begin();
     pthread_mutex_lock(&g_run_mtx);

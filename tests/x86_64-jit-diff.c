@@ -660,7 +660,13 @@ static void test_protected_vram_coherency(void) {
 static uint8_t g_mmio_mem[2][64];
 static void test_env_mmio(CPU *c, uint32_t pa, uint8_t *buf, int bytes, int store) {
     int slot = (c == g_ref) ? 0 : 1;
+    if (g_use_hvf && c == g_dut && (pa == 0xF0000044u || pa == 0xF0000714u)) {
+        uint32_t pc = CODE_BASE + (pa == 0xF0000044u ? 4u : 12u) + (store ? 4u : 0u);
+        assert(pt_hv_mmio_ppc(NULL) == pc);
+    }
     uint32_t off = pa & 63u;
+    if (!store && pa == 0xF000003Cu && bytes == 4)
+        wbe32(g_mmio_mem[slot] + off, be32(g_mmio_mem[slot] + off) + 1);
     if (store)
         memcpy(g_mmio_mem[slot] + off, buf, (size_t)bytes);
     else
@@ -695,6 +701,31 @@ static void test_mmio_ept(void) {
     };
     run_diff("mmio_ept_rw", prog, sizeof prog / sizeof prog[0], setup_mmio_ept, 1);
     assert(memcmp(g_mmio_mem[0], g_mmio_mem[1], 64) == 0);
+
+    /* The direct EPT path publishes the faulting PPC PC for each scalar register access. */
+    const uint32_t regs[] = {
+            insn_d(15, 3, 0, 0xF000), insn_d(32, 16, 3, 0x0044), insn_d(36, 5, 3, 0x0044),
+            insn_d(32, 17, 3, 0x0714), insn_d(36, 6, 3, 0x0714),
+    };
+    uint64_t direct = pt_x64_hvf_direct_mmio_count();
+    run_diff("mmio_ept_radeon_regs", regs, sizeof regs / sizeof regs[0], setup_mmio_ept, 1);
+    assert(memcmp(g_mmio_mem[0], g_mmio_mem[1], 64) == 0);
+    if (g_use_hvf)
+        assert(pt_x64_hvf_direct_mmio_count() - direct == 4);
+
+    /* Each port read advances the device. Cross a batch boundary with a dirty
+     * accumulator, checking that the second batch does not need a full warm-up. */
+    const uint32_t burst[] = {
+            insn_d(15, 3, 0, 0xF000), insn_d(14, 4, 0, 10000), insn_mtspr(9, 4),
+            insn_d(32, 5, 3, 0x3C), insn_xo(6, 6, 5, 0, 266, 0), insn_bc(16, 0, -8, 0, 0),
+    };
+    direct = pt_x64_hvf_direct_mmio_count();
+    run_diff("mmio_ept_repeat_burst", burst, sizeof burst / sizeof burst[0], setup_mmio_ept, 1);
+    assert(be32(g_mmio_mem[1] + 60) == 0x5C5D5E5Fu + 10000);
+    if (g_use_hvf && !getenv("PT_NOLINK") && !getenv("PT_X64_HVF_BUDGET")) {
+        uint64_t scalar = pt_x64_hvf_direct_mmio_count() - direct;
+        assert(scalar > 0 && scalar < 30);
+    }
 }
 
 static void test_smc_icbi_tlbie(void) {
@@ -4001,6 +4032,54 @@ static void test_phase10b_codegen(void) {
 }
 
 /* --- Phase 10C: HVF per-set tlbie lists, lazy per-PCID INVPCID and the deferred guest-flush trampoline --- */
+static void setup_p10c_pressure(CPU *c, uint8_t *ram) {
+    c->msr |= MSR_DR;
+    c->spr[SPR_SDR1] = HTAB_BASE;
+    c->sr[1] = 0xABC00u;
+    c->gpr[7] = 0x201004u;
+    /* One PTE per 2 MiB range, all backed by different words of a single RAM page. */
+    for (uint32_t k = 0; k < 128; k++) {
+        uint32_t ea = 0x10000000u + k * c->gpr[7];
+        uint32_t pte = HTAB_BASE + ((c->sr[1] ^ (ea >> 12)) & 0x3ffu) * 64;
+        wbe32(ram + pte, 0x80000000u | (c->sr[1] << 7) | ((ea >> 22) & 63u));
+        wbe32(ram + pte + 4, DATA_BASE | 2u);
+        wbe32(ram + DATA_BASE + 4 * k, k + 1);
+    }
+}
+
+static void test_shadow_pool(void) {
+    if (!g_use_hvf)
+        return;
+
+    uint64_t fills, evictions, resets;
+    const uint32_t real[] = {insn_d(15, 3, 0, DATA_BASE >> 16), insn_d(32, 4, 3, 0)};
+    run_diff("p10c_real_warm", real, 2, setup_mem_mmu, 1);
+    pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+    uint64_t warm = fills;
+    run_diff("p10c_real_after_flush", real, 2, setup_mem_mmu, 1);
+    pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+    assert(fills == warm && resets == 0);
+
+    /* 64 ASIDs x 128 PTs exceed the 7680-page pool. Change an unused SR to give
+     * each ASID the same working set, then revisit the first reclaimed slot. */
+    uint64_t before = evictions;
+    const uint32_t prog[] = {
+            insn_x(31, 6, 2, 0, 210, 0), insn_xl(0, 0, 150, 0), /* mtsr 2,r6; isync */
+            insn_d(15, 4, 0, 0x1000), insn_d(14, 8, 0, 128), insn_mtspr(9, 8),
+            insn_d(32, 9, 4, 0), insn_xo(10, 10, 9, 0, 266, 0), insn_xo(4, 4, 7, 0, 266, 0),
+            insn_bc(16, 0, -12, 0, 0), insn_d(14, 6, 6, 1), insn_d(11, 0, 6, 64),
+            insn_bc(12, 0, -44, 0, 0),
+            insn_x(31, 5, 2, 0, 210, 0), insn_xl(0, 0, 150, 0), /* mtsr 2,r5 (zero) */
+            insn_d(15, 4, 0, 0x1000), insn_d(32, 11, 4, 0),
+    };
+    run_diff("p10c_shadow_pool_pressure", prog, sizeof prog / sizeof prog[0], setup_p10c_pressure, 1);
+    assert(g_dut->gpr[10] == 64 * 128 * 129 / 2 && g_dut->gpr[11] == 1);
+    pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+    printf("  p10c shadow pressure: evictions=%llu pool_resets=%llu\n",
+           (unsigned long long)(evictions - before), (unsigned long long)resets);
+    assert(evictions > before && resets == 0);
+}
+
 static void setup_p10c_overflow(CPU *c, uint8_t *ram) {
     setup_mem_mmu(c, ram);
     const uint32_t vsid = 0x0005A500u;
@@ -4035,6 +4114,9 @@ static void setup_p10c_overflow(CPU *c, uint8_t *ram) {
 static void setup_p10c_multi(CPU *c, uint8_t *ram) {
     setup_mem_mmu(c, ram);
     uint32_t ea = 0x10022000u;
+    c->gpr[4] = ea;
+    c->gpr[5] = c->sr[1];
+    c->gpr[6] = c->sr[2];
     uint32_t h_a = (0x000ABC00u ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
     uint32_t h_b = (0x000DEF00u ^ ((ea >> 12) & 0xFFFFu)) & 0x3FFu;
     wbe32(ram + DATA_BASE + 0x3000u, 0x2222BBBBu);
@@ -4101,7 +4183,7 @@ static void test_phase10c_hvf_tlb(void) {
     assert(g_dut->gpr[26] == sum && g_dut->gpr[20] == 0x6B000013u && g_dut->gpr[21] == 0x6C000002u &&
            g_dut->gpr[22] == 0x7A000007u);
 
-    /* 2. One tlbie hitting two live address spaces (multi-PCID INVPCID), then a tlbie of an empty set (no-op) */
+    /* 2. One tlbie hitting two live address spaces (active B, lazy A), then an empty set (no-op). */
     const uint32_t multi_prog[] = {
             insn_x(31, 16, 0, 0, 83, 0),     insn_d(24, 16, 16, MSR_DR),  insn_x(31, 16, 0, 0, 146, 0),
             insn_d(15, 4, 0, 0x1002),        insn_d(24, 4, 4, 0x2000),
@@ -4134,7 +4216,31 @@ static void test_phase10c_hvf_tlb(void) {
     if (check_flush)
         assert(inl1 > inl0);
 
-    /* 3. Protection DSI on a warm read-only page: the shadow PTE is dropped and its PCID flush is deferred to the
+    /* 3. Only inactive A loses a PTE. Re-enter A via the host, not a guest MOV CR3. */
+    const uint32_t lazy_prog[] = {
+            insn_x(31, 16, 0, 0, 83, 0), insn_d(24, 16, 16, MSR_DR), insn_x(31, 16, 0, 0, 146, 0),
+            mtsr1_r6, isync, mtsr1_r5, isync,
+            insn_d(32, 18, 4, 0), mtsr1_r6, isync,
+            insn_d(36, 29, 28, 0), insn_x(31, 0, 0, 0, 598, 0),
+            insn_x(31, 0, 0, 4, 306, 0), insn_x(31, 0, 0, 0, 598, 0),
+    };
+    p10c_counts(&inl0, &tr0);
+    run_diff("p10c_invpcid_lazy_flush", lazy_prog, sizeof lazy_prog / sizeof lazy_prog[0], setup_p10c_multi, 1);
+    assert(g_dut->gpr[18] == 0xCAFEBABEu);
+    if (check_flush && pt_x64_hvf_has_pcid()) {
+        p10c_counts(&inl1, &tr1);
+        assert(inl1 == inl0);
+        g_dut->sr[1] = g_dut->gpr[5];
+        g_dut->srgen++;
+        g_dut->pc = CODE_BASE + 7 * 4; /* resume at the load from A */
+        g_dut->halted = 0;
+        jit_run(g_dut);
+        assert(g_dut->gpr[18] == 0x3333CCCCu);
+        p10c_counts(&inl0, &tr0);
+        assert(tr0 > tr1);
+    }
+
+    /* 4. Protection DSI on a warm read-only page: the shadow PTE is dropped and its PCID flush is deferred to the
      *    guest-flush trampoline on the next entry; the handler rfi's past the store and the page refaults clean */
     const uint32_t dsi_prog[] = {
             insn_x(31, 16, 0, 0, 83, 0),     insn_d(24, 16, 16, MSR_DR),  insn_x(31, 16, 0, 0, 146, 0),
@@ -5044,6 +5150,7 @@ int main(int argc, char **argv) {
     test_random_stress();
     test_phase10b_codegen();
     test_phase10c_hvf_tlb();
+    test_shadow_pool();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }

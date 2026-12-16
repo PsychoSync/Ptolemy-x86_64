@@ -61,6 +61,7 @@ enum {
 /* X64_VMCALL_TLBIE result in RAX: bit 0 = leave the block (code invalidated); bit 1 = run in-guest
  * INVPCID with X64SharedArea.invpcid_type/invpcid_desc (only when pt_x64_hvf_has_invpcid()). */
 enum { X64_TLBIE_RET_EXIT = 1, X64_TLBIE_RET_INVPCID = 2 };
+#define X64_CR3_NOFLUSH (1ULL << 63)
 
 enum { X64_VR_CACHE_SLOTS = 10, X64_L1_ENTRIES = 4096, X64_L2_SETS = 16384, X64_L2_WAYS = 2, X64_HV_DR1_SLOTS = 64 };
 
@@ -219,10 +220,13 @@ typedef struct {
 void pt_hv_set_disabled(int disabled);
 int pt_x64_hvf_active(void);
 int pt_x64_hvf_has_fma3(void);
+int pt_x64_hvf_has_pcid(void);
 int pt_x64_hvf_has_invpcid(void);
 void pt_x64_hvf_set_flush_tramp(uint64_t gva, uint32_t len);
 /* Lifetime TLB flush counts: kernel hv_vcpu_invalidate_tlb, in-guest INVPCID after TLBIE/MTDBAT, trampolines. */
 void pt_x64_hvf_flush_counts(uint64_t *kernel, uint64_t *inline_invpcid, uint64_t *tramp);
+void pt_x64_hvf_pool_counts(uint64_t *fills, uint64_t *evictions, uint64_t *resets);
+uint64_t pt_x64_hvf_direct_mmio_count(void);
 void *pt_x64_hvf_code_buf(size_t *out_size, int64_t *out_delta);
 void *pt_x64_hvf_l2_buf(const CPU *c, uint64_t *out_gva);
 void pt_x64_hvf_get_tsc_cal(uint64_t *tsc_base, uint64_t *mat_base, uint64_t *mul);

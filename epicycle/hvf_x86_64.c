@@ -43,6 +43,7 @@ enum {
 
 _Static_assert(sizeof(CPU) <= ENG_CPU_STRIDE, "CPU exceeds HVF slot");
 _Static_assert(X64_HV_DR1_SLOTS <= 64, "vs_ok is a 64-bit mask");
+_Static_assert(2 * (1 + X64_HV_DR1_SLOTS) + 2 <= X64_HV_POOL_PAGES_PER_CPU, "no room for roots and first fill");
 _Static_assert(ENG_L2_SIZE <= ENG_L2_STRIDE, "L2 exceeds per-CPU stride");
 _Static_assert(ENG_L2_OFF + PT_SMP_MAX * ENG_L2_STRIDE <= ENG_CODE_OFF, "L2 overlaps JIT cache");
 _Static_assert(ENG_CODE_OFF + ENG_CODE_SIZE == ENG_POOL_OFF, "code/pool layout mismatch");
@@ -67,7 +68,6 @@ _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER
 #define CR4_VMXE       (1ULL << 13)
 #define CR4_PCIDE      (1ULL << 17)
 #define CR4_OSXSAVE    (1ULL << 18)
-#define CR3_NOFLUSH    (1ULL << 63)
 
 _Static_assert(offsetof(X64SharedArea, vmx) == 32, "X64SharedArea vmx offset mismatch");
 _Static_assert(sizeof(X64SharedArea) <= ENG_SHARED_STRIDE, "X64SharedArea exceeds shared slot");
@@ -136,6 +136,8 @@ typedef struct {
     uint32_t mmio_ppc_lr;
     uint32_t mmio_last_pc;
     uint32_t mmio_burst;
+    uint64_t mmio_hot_rip;
+    uint64_t mmio_hot_gpa;
     struct {
         uint64_t rip;
         uint32_t gen;
@@ -250,12 +252,11 @@ static uint64_t vmcs_ctrl_cpu_based = 0;
 static _Atomic uint64_t prof_guest_ticks, prof_host_ticks, prof_enter_ticks;
 static _Atomic uint64_t prof_tlbi_cnt, prof_notify_mmu_cnt, prof_tlbi_ticks;
 static _Atomic uint64_t prof_tlbie_unmap_ticks, prof_tlbie_code_ticks, prof_tlbie_scans, prof_tlbie_listed;
-static _Atomic uint64_t prof_tlbie_noop, prof_invpcid_one, prof_invpcid_all;
+static _Atomic uint64_t prof_tlbie_noop, prof_invpcid_one, prof_invpcid_all, prof_lazy_pcids;
 static _Atomic uint64_t prof_cat_cnt[PROF_CAT_COUNT];
 static _Atomic uint64_t prof_cat_ticks[PROF_CAT_COUNT];
 
-enum { POOL_RESET_ATTACH, POOL_RESET_FLUSH_ALL, POOL_RESET_PT_GEN, POOL_RESET_EXHAUSTED, POOL_RESET_CAUSES };
-static _Atomic uint64_t st_pool_reset_cause[POOL_RESET_CAUSES];
+static _Atomic uint64_t st_root_inits, st_pt_gen_invalidations, st_pool_evictions;
 
 static inline uint64_t prof_ticks_to_ns(uint64_t ticks) {
     if (!tb_info.denom)
@@ -273,7 +274,6 @@ static inline void prof_record(int cat, uint64_t t_start) {
 enum {
     TLBI_TLBIE_FALLBACK,
     TLBI_DRAIN,
-    TLBI_NOTIFY_ALL,
     TLBI_NOTIFY_TLBIE,
     TLBI_ENTER,
     TLBI_MTDBAT,
@@ -281,12 +281,10 @@ enum {
     TLBI_PF_EXHAUST,
     TLBI_PF_UPGRADE,
     TLBI_DSI,
-    TLBI_GFLUSH_BUSY,
     TLBI_SITES
 };
-static const char *const tlbi_site_names[TLBI_SITES] = {"tlbie",      "drain",      "notify_all", "notify_tlbie",
-                                                       "enter",      "mtdbat",     "pf_switch",  "pf_exhaust",
-                                                       "pf_upgrade", "dsi",        "tramp_busy"};
+static const char *const tlbi_site_names[TLBI_SITES] = {"tlbie", "drain", "notify_tlbie", "enter", "mtdbat",
+                                                       "pf_switch", "pf_exhaust", "pf_upgrade", "dsi"};
 static _Atomic uint64_t prof_tlbi_site[TLBI_SITES];
 static _Atomic uint64_t prof_gflush_site[TLBI_SITES];
 static _Atomic uint64_t prof_gflush_armed, prof_gflush_merged;
@@ -348,7 +346,7 @@ static inline uint64_t slot_vmcs_cr3(const X64Cr3Slot *s) {
 }
 
 static inline uint64_t slot_guest_cr3(const X64Cr3Slot *s) {
-    return slot_vmcs_cr3(s) | (hvf_pcid_enabled ? CR3_NOFLUSH : 0ULL);
+    return slot_vmcs_cr3(s) | (hvf_pcid_enabled ? X64_CR3_NOFLUSH : 0ULL);
 }
 
 static uint64_t *pool_alloc_page(X64VcpuState *vs, uint64_t *out_gpa) {
@@ -398,6 +396,8 @@ static inline void tl_note_map(X64VcpuState *vs, int si, uint32_t ea_page) {
 }
 
 static void reclaim_slot_pages(X64VcpuState *vs, X64Cr3Slot *slot) {
+    if (!slot->pdpt_mask)
+        return;
     int si = dr1_slot_index(vs, slot);
     if (si >= 0)
         tl_reset_slot(vs, si);
@@ -438,38 +438,21 @@ static void invalidate_all_dr1_slots(X64VcpuState *vs) {
         shared_for_idx(vs->idx)->vs_ok = 0ULL;
 }
 
-static void rebuild_vcpu_roots(X64VcpuState *vs, int cause) {
-    st_pool_resets++;
-    st_pool_reset_cause[cause]++;
-    vs->pool_next = 0;
-    vs->pool_free_n = 0;
-    memset(vs->tl_n, 0, sizeof vs->tl_n);
+/* The PML4/PDPT pairs and their engine mappings live for the lifetime of this vCPU.
+ * Only the low 4 GiB PD/PT children are recyclable. */
+static void init_vcpu_roots(X64VcpuState *vs) {
+    st_root_inits++;
     vs->pt_gen = atomic_load(&global_pt_gen);
-    uint64_t eng_pd_gpa = X64_HV_ENG_GPA + ENG_PD_OFF;
-
-    memset(&vs->real_root, 0, sizeof vs->real_root);
-    vs->real_root.pml4 = pool_alloc_page(vs, &vs->real_root.pml4_gpa);
-    vs->real_root.pdpt = pool_alloc_page(vs, &vs->real_root.pdpt_gpa);
-    vs->real_root.pml4[0] = vs->real_root.pdpt_gpa | PTE_P | PTE_W;
-    vs->real_root.pdpt[16] = eng_pd_gpa | PTE_P | PTE_W;
-    vs->real_root.pcid = 0ULL;
+    for (int i = 0; i <= X64_HV_DR1_SLOTS; i++) {
+        X64Cr3Slot *s = i ? &vs->dr1_slots[i - 1] : &vs->real_root;
+        s->pml4 = pool_alloc_page(vs, &s->pml4_gpa);
+        s->pdpt = pool_alloc_page(vs, &s->pdpt_gpa);
+        s->pml4[0] = s->pdpt_gpa | PTE_P | PTE_W;
+        s->pdpt[16] = (X64_HV_ENG_GPA + ENG_PD_OFF) | PTE_P | PTE_W;
+        s->pcid = (uint64_t)i;
+    }
     vs->real_root.pt_gen = vs->pt_gen;
-
-    for (int i = 0; i < X64_HV_DR1_SLOTS; i++) {
-        memset(&vs->dr1_slots[i], 0, sizeof vs->dr1_slots[i]);
-        vs->dr1_slots[i].pml4 = pool_alloc_page(vs, &vs->dr1_slots[i].pml4_gpa);
-        vs->dr1_slots[i].pdpt = pool_alloc_page(vs, &vs->dr1_slots[i].pdpt_gpa);
-        vs->dr1_slots[i].pml4[0] = vs->dr1_slots[i].pdpt_gpa | PTE_P | PTE_W;
-        vs->dr1_slots[i].pdpt[16] = eng_pd_gpa | PTE_P | PTE_W;
-        vs->dr1_slots[i].pcid = (uint64_t)(i + 1);
-    }
-    vs->current_cr3 = 0;
-    if (eng_host) {
-        X64SharedArea *sh = shared_for_idx(vs->idx);
-        sh->vs_ok = 0ULL;
-        sh->real_cr3 = slot_guest_cr3(&vs->real_root);
-        sh->cur_cr3 = 0;
-    }
+    shared_for_idx(vs->idx)->real_cr3 = slot_guest_cr3(&vs->real_root);
 }
 
 static void init_gdt_and_pd(void) {
@@ -564,7 +547,7 @@ static void attach_vcpu(int idx) {
             hvf_fma3_enabled = ok;
         }
     }
-    rebuild_vcpu_roots(vs, POOL_RESET_ATTACH);
+    init_vcpu_roots(vs);
 
     static const uint32_t native_msrs[] = {
             HV_MSR_IA32_STAR, HV_MSR_IA32_LSTAR, HV_MSR_IA32_CSTAR, HV_MSR_IA32_FMASK, HV_MSR_IA32_FS_BASE,
@@ -734,6 +717,10 @@ int pt_x64_hvf_has_fma3(void) {
     return hvf_active ? hvf_fma3_enabled : 0;
 }
 
+int pt_x64_hvf_has_pcid(void) {
+    return hvf_active && hvf_pcid_enabled;
+}
+
 int pt_x64_hvf_has_invpcid(void) {
     return hvf_active ? hvf_invpcid_enabled : 0;
 }
@@ -748,6 +735,16 @@ void pt_x64_hvf_flush_counts(uint64_t *kernel, uint64_t *inline_invpcid, uint64_
         *inline_invpcid = atomic_load_explicit(&st_invpcid_inline, memory_order_relaxed);
     if (tramp)
         *tramp = atomic_load_explicit(&st_gflush_armed, memory_order_relaxed);
+}
+
+void pt_x64_hvf_pool_counts(uint64_t *fills, uint64_t *evictions, uint64_t *resets) {
+    *fills = atomic_load(&st_pf_fills);
+    *evictions = atomic_load(&st_pool_evictions);
+    *resets = atomic_load(&st_pool_resets);
+}
+
+uint64_t pt_x64_hvf_direct_mmio_count(void) {
+    return atomic_load(&st_ept_mmio);
 }
 
 void pt_x64_hvf_set_flush_tramp(uint64_t gva, uint32_t len) {
@@ -960,9 +957,22 @@ static uint64_t flush_slot_pcids(X64VcpuState *vs, X64SharedArea *sh, uint64_t m
         vcpu_tlbi(vs, site);
         return 0;
     }
-    if (hvf_pcid_enabled && !(mask & (mask - 1ULL))) {
+    if (hvf_pcid_enabled) {
+        /* At a local vmcall no guest CR3 switch is in flight. Mark inactive PCIDs for a
+         * flushing MOV CR3 on first reuse. Asynchronous peer drains cannot assume this. */
+        uint64_t pcid = sh->cur_cr3 & 0xFFFu;
+        uint64_t active = pcid ? 1ULL << (pcid - 1) : 0;
+        uint64_t lazy = mask & ~active;
+        if (__builtin_expect(pt_profile_on && lazy, 0))
+            atomic_fetch_add_explicit(&prof_lazy_pcids, __builtin_popcountll(lazy), memory_order_relaxed);
+        while (lazy) {
+            sh->vs_cr3[__builtin_ctzll(lazy)] &= ~X64_CR3_NOFLUSH;
+            lazy &= lazy - 1;
+        }
+        if (!(mask & active))
+            return 0;
         sh->invpcid_type = 1; /* single-context */
-        sh->invpcid_desc[0] = vs->dr1_slots[__builtin_ctzll(mask)].pcid;
+        sh->invpcid_desc[0] = pcid;
         if (__builtin_expect(pt_profile_on, 0))
             atomic_fetch_add_explicit(&prof_invpcid_one, 1, memory_order_relaxed);
     } else {
@@ -1002,16 +1012,19 @@ static void arm_guest_flush(X64VcpuState *vs, X64SharedArea *sh) {
     uint64_t rip = 0;
     hv_vcpu_read_register(vs->vcpu, HV_X86_RIP, &rip);
     if (rip - flush_tramp_gva < flush_tramp_len) {
-        if (rip == flush_tramp_gva && sh->tramp_pending) {
-            /* Previous trampoline has not started yet: widen it instead of nesting. */
-            sh->tramp_type = 2;
-            sh->tramp_desc[0] = 0;
-            sh->tramp_desc[1] = 0;
-            if (__builtin_expect(pt_profile_on, 0))
-                atomic_fetch_add_explicit(&prof_gflush_merged, 1, memory_order_relaxed);
-        } else {
-            vcpu_tlbi(vs, TLBI_GFLUSH_BUSY);
+        /* The first instruction saves R11, the only register the trampoline changes.
+         * Restart an interrupted flush with both requests covered, keeping the original
+         * return RIP even if the first INVPCID or pending-bit clear already ran. */
+        if (rip != flush_tramp_gva) {
+            hv_vcpu_write_register(vs->vcpu, HV_X86_R11, sh->tramp_r11);
+            hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, flush_tramp_gva);
         }
+        sh->tramp_pending = 1;
+        sh->tramp_type = 2;
+        sh->tramp_desc[0] = 0;
+        sh->tramp_desc[1] = 0;
+        if (__builtin_expect(pt_profile_on, 0))
+            atomic_fetch_add_explicit(&prof_gflush_merged, 1, memory_order_relaxed);
         return;
     }
     if (hvf_pcid_enabled && m != X64_GFLUSH_ALL && !(m & (m - 1ULL))) {
@@ -1097,19 +1110,19 @@ void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
         return;
     if (__builtin_expect(pt_profile_on, 0))
         atomic_fetch_add_explicit(&prof_notify_mmu_cnt, 1, memory_order_relaxed);
-    X64VcpuState *vs = vcpu_for_cpu(c);
     if (flush_all_cr3) {
+        /* Even an explicit JIT flush can be issued by a different thread. Each owner
+         * retires its translations and flushes its own VPID before the next entry. */
         atomic_fetch_add(&global_pt_gen, 1);
-        rebuild_vcpu_roots(vs, POOL_RESET_FLUSH_ALL);
-        defer_tlbi(vs, X64_GFLUSH_ALL, TLBI_NOTIFY_ALL);
         return;
     }
+    X64VcpuState *vs = vcpu_for_cpu(c);
     if (tlbie_only && c->tlbie_n > 0) {
-        int any_cleared = 0;
+        uint64_t cleared = 0;
         if (c->tlbie_n > 64) {
             pt_x64_hvf_queue_tlbie(c, 0, 1);
             invalidate_all_dr1_slots(vs);
-            any_cleared = 1;
+            cleared = X64_GFLUSH_ALL;
         } else {
             for (uint32_t i = 0; i < c->tlbie_n; i++) {
                 uint32_t entry = c->tlbie_ea[i];
@@ -1117,18 +1130,17 @@ void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
                     uint32_t va_page = entry & ~0xFFFu;
                     for (int s = 0; s < X64_HV_DR1_SLOTS; s++) {
                         if (vs->dr1_slots[s].pt_gen && unmap_va_page(&vs->dr1_slots[s], va_page))
-                            any_cleared = 1;
+                            cleared |= 1ULL << s;
                     }
                 } else {
                     uint32_t set = (entry >> 12) & 63u;
-                    if (tlbie_set_all_slots(vs, set))
-                        any_cleared = 1;
+                    cleared |= tlbie_set_all_slots(vs, set);
                     pt_x64_hvf_queue_tlbie(c, set, 0);
                 }
             }
         }
-        if (any_cleared)
-            defer_tlbi(vs, X64_GFLUSH_ALL, TLBI_NOTIFY_TLBIE);
+        if (cleared)
+            defer_tlbi(vs, cleared, TLBI_NOTIFY_TLBIE);
     }
 }
 
@@ -1136,17 +1148,15 @@ static X64Cr3Slot *active_root_for(CPU *c, X64VcpuState *vs, int *need_tlbi) {
     *need_tlbi = 0;
     X64SharedArea *sh = shared_for_idx(vs->idx);
     uint64_t gpg = atomic_load(&global_pt_gen);
-    if (gpg != vs->pt_gen) {
-        rebuild_vcpu_roots(vs, POOL_RESET_PT_GEN);
-        *need_tlbi = 1;
-    }
     uint32_t tgen = (uint32_t)atomic_load(&global_tlbie_gen);
-    if (tgen != vs->last_tlbie_gen) {
+    if (gpg != vs->pt_gen || tgen != vs->last_tlbie_gen || c->bgen != vs->last_bgen || c->xgen != vs->last_xgen) {
+        /* DR=0 always maps EA -> identical GPA, with permissions and backing enforced
+         * by EPT. Only translated slots can contain obsolete PPC translations. */
+        if (gpg != vs->pt_gen)
+            st_pt_gen_invalidations++;
+        vs->mmio_hot_rip = 0;
+        vs->real_root.pt_gen = vs->pt_gen = gpg;
         vs->last_tlbie_gen = tgen;
-        invalidate_all_dr1_slots(vs);
-        *need_tlbi = 1;
-    }
-    if (c->bgen != vs->last_bgen || c->xgen != vs->last_xgen) {
         vs->last_bgen = c->bgen;
         vs->last_xgen = c->xgen;
         invalidate_all_dr1_slots(vs);
@@ -1163,6 +1173,11 @@ static X64Cr3Slot *active_root_for(CPU *c, X64VcpuState *vs, int *need_tlbi) {
         X64Cr3Slot *s = &vs->dr1_slots[i];
         if (s->pt_gen == vs->pt_gen && s->pr == pr && s->bgen == c->bgen && s->xgen == c->xgen &&
             memcmp(s->sr, c->sr, sizeof c->sr) == 0) {
+            /* A VMCS CR3 write is not a guest MOV CR3. Pay any pending flush explicitly. */
+            if (hvf_pcid_enabled && !(sh->vs_cr3[i] & X64_CR3_NOFLUSH)) {
+                defer_tlbi(vs, 1ULL << i, TLBI_ENTER);
+                sh->vs_cr3[i] = slot_guest_cr3(s);
+            }
             s->used_tick = ++vs->slot_tick;
             sh->srgen_ok = c->srgen;
             return s;
@@ -1194,7 +1209,7 @@ static X64Cr3Slot *active_root_for(CPU *c, X64VcpuState *vs, int *need_tlbi) {
 }
 
 static inline X64Cr3Slot *slot_for_cr3(X64VcpuState *vs, uint64_t cr3_val) {
-    uint64_t pml4 = cr3_val & ~(CR3_NOFLUSH | 0xFFFULL);
+    uint64_t pml4 = cr3_val & ~(X64_CR3_NOFLUSH | 0xFFFULL);
     if (vs->real_root.pml4_gpa == pml4)
         return &vs->real_root;
     if (hvf_pcid_enabled) {
@@ -1245,6 +1260,28 @@ static int hv_map_4k(X64VcpuState *vs, X64Cr3Slot *slot, uint32_t ea_page, uint3
     }
     pt[pti] = new_pte;
     return 1;
+}
+
+/* A fill needs at most one PD and one PT. Leave the faulting CR3 installed and
+ * flush the victim's PCID before any of its recycled pages can be used in-guest. */
+static void reclaim_shadow_space(X64VcpuState *vs, X64Cr3Slot *active) {
+    X64Cr3Slot *cold = NULL;
+    for (int i = 0; i < X64_HV_DR1_SLOTS; i++) {
+        X64Cr3Slot *s = &vs->dr1_slots[i];
+        if (s != active && s->pdpt_mask && (!cold || s->used_tick < cold->used_tick))
+            cold = s;
+    }
+    if (cold) {
+        reclaim_slot_pages(vs, cold);
+        st_pool_evictions++;
+        defer_tlbi(vs, slot_flush_bit(vs, cold), TLBI_PF_EXHAUST);
+    } else {
+        st_pool_resets++;
+        reclaim_slot_pages(vs, &vs->real_root);
+        for (int i = 0; i < X64_HV_DR1_SLOTS; i++)
+            reclaim_slot_pages(vs, &vs->dr1_slots[i]);
+        defer_tlbi(vs, X64_GFLUSH_ALL, TLBI_PF_EXHAUST);
+    }
 }
 
 CPU *pt_hv_init(int sys) {
@@ -1538,7 +1575,7 @@ void pt_hv_stats(void) {
                 "vmcalls=%llu cr3_switches=%llu pool_resets=%llu\n",
                 (unsigned long long)atomic_load(&st_vm_exits), (unsigned long long)atomic_load(&st_pf_fills),
                 (unsigned long long)atomic_load(&st_pf_dsi), (unsigned long long)atomic_load(&st_ept_guard),
-                (unsigned long long)atomic_load(&st_ept_mmio), (unsigned long long)atomic_load(&st_vmcalls),
+                (unsigned long long)pt_x64_hvf_direct_mmio_count(), (unsigned long long)atomic_load(&st_vmcalls),
                 (unsigned long long)atomic_load(&st_cr3_switches), (unsigned long long)atomic_load(&st_pool_resets));
         if (pt_profile_on) {
             uint64_t g_ns = prof_ticks_to_ns(atomic_load(&prof_guest_ticks));
@@ -1562,8 +1599,8 @@ void pt_hv_stats(void) {
             uint64_t tlbi_n = atomic_load(&prof_tlbi_cnt);
             fprintf(stderr,
                     "ptolemy: x86_64 hvf tlb: tlbi_total=%.2f ms (avg %.3f us) tlbie_unmap=%.2f ms tlbie_code=%.2f ms "
-                    "tlbie_scans=%llu tlbie_listed=%llu tlbie_noop=%llu invpcid_one=%llu invpcid_all=%llu | "
-                    "pool_resets attach=%llu flush_all=%llu pt_gen=%llu exhausted=%llu\n",
+                    "tlbie_scans=%llu tlbie_listed=%llu tlbie_noop=%llu invpcid_one=%llu invpcid_all=%llu lazy_pcids=%llu | "
+                    "root_inits=%llu pt_gen_invalidations=%llu pool_evictions=%llu pool_resets=%llu\n",
                     tlbi_ns / 1e6, tlbi_n ? (tlbi_ns / 1e3) / (double)tlbi_n : 0.0,
                     prof_ticks_to_ns(atomic_load(&prof_tlbie_unmap_ticks)) / 1e6,
                     prof_ticks_to_ns(atomic_load(&prof_tlbie_code_ticks)) / 1e6,
@@ -1572,10 +1609,11 @@ void pt_hv_stats(void) {
                     (unsigned long long)atomic_load(&prof_tlbie_noop),
                     (unsigned long long)atomic_load(&prof_invpcid_one),
                     (unsigned long long)atomic_load(&prof_invpcid_all),
-                    (unsigned long long)atomic_load(&st_pool_reset_cause[POOL_RESET_ATTACH]),
-                    (unsigned long long)atomic_load(&st_pool_reset_cause[POOL_RESET_FLUSH_ALL]),
-                    (unsigned long long)atomic_load(&st_pool_reset_cause[POOL_RESET_PT_GEN]),
-                    (unsigned long long)atomic_load(&st_pool_reset_cause[POOL_RESET_EXHAUSTED]));
+                    (unsigned long long)atomic_load(&prof_lazy_pcids),
+                    (unsigned long long)atomic_load(&st_root_inits),
+                    (unsigned long long)atomic_load(&st_pt_gen_invalidations),
+                    (unsigned long long)atomic_load(&st_pool_evictions),
+                    (unsigned long long)atomic_load(&st_pool_resets));
             fprintf(stderr, "ptolemy: x86_64 hvf tlbi sites:");
             for (int i = 0; i < TLBI_SITES; i++)
                 fprintf(stderr, " %s=%llu", tlbi_site_names[i], (unsigned long long)atomic_load(&prof_tlbi_site[i]));
@@ -1949,7 +1987,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     why = pt_xlate(c, ea, is_write, !!(c->msr & MSR_PR), &ra, &wr);
                 if (why == 0) {
                     uint64_t gcr3 = sh->cur_cr3;
-                    if (gcr3 != slot_guest_cr3(slot)) {
+                    if (gcr3 != slot_guest_cr3(slot) || slot->pt_gen != vs->pt_gen) {
                         X64Cr3Slot *gslot = slot_for_cr3(vs, gcr3);
                         if (gslot) {
                             slot = gslot;
@@ -1965,14 +2003,12 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                     }
                     int upgraded = 0;
                     if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded)) {
-                        rebuild_vcpu_roots(vs, POOL_RESET_EXHAUSTED);
-                        slot = active_root_for(c, vs, &need_tlbi);
-                        uint64_t vmcs_cr3 = slot_vmcs_cr3(slot);
-                        hv_vcpu_write_register(vs->vcpu, HV_X86_CR3, vmcs_cr3);
-                        hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_CR3, vmcs_cr3);
-                        vs->current_cr3 = sh->cur_cr3 = slot_guest_cr3(slot);
-                        defer_tlbi(vs, X64_GFLUSH_ALL, TLBI_PF_EXHAUST);
-                        hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded);
+                        reclaim_shadow_space(vs, slot);
+                        if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded)) {
+                            fprintf(stderr, "hvf_x86_64: shadow PT allocation failed after reclaim on vCPU %d\n",
+                                    vs->idx);
+                            exit(3);
+                        }
                     } else if (upgraded || (err & 1))
                         defer_tlbi(vs, slot_flush_bit(vs, slot), TLBI_PF_UPGRADE);
                     atomic_fetch_add(&st_pf_fills, 1);
@@ -2062,7 +2098,14 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
             }
             int32_t mmio_d = (int32_t)(ms->ppc_pc - vs->mmio_last_pc);
             if (mmio_d >= -32 && mmio_d <= 32) {
-                if (++vs->mmio_burst >= 16u) {
+                /* A long transfer can span many bounded interpreter batches. Don't
+                 * pay another 16 exits to rediscover the same port and instruction. */
+                vs->mmio_burst++;
+                if (vs->mmio_burst >= 16u ||
+                    (vs->mmio_burst >= 2u && rip == vs->mmio_hot_rip && gpa == vs->mmio_hot_gpa &&
+                     ms->ppc_pc == vs->mmio_ppc_pc)) {
+                    vs->mmio_hot_rip = rip;
+                    vs->mmio_hot_gpa = gpa;
                     vs->mmio_burst = 0;
                     flush_vcpu_dirty_slots(c, vs, ms);
                     c->pc = ms->ppc_pc;

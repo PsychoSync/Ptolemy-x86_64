@@ -687,7 +687,8 @@ static void emit_runtime_helpers(X64Buf *b) {
     x64_mov_mi32(b, X64_RBP, CPU_OFF(jit_exit), X64_EXIT_IND);
     x64_jmp_to(b, exit_common_fn);
 
-    /* 2. srsw_fn: ESI = target PR (0/1). Preserves cached GPRs and XMM6..XMM15. Returns CR3 in RAX or 0. */
+    /* 2. srsw_fn: ESI = target PR (0/1). Preserves cached GPRs and XMM6..XMM15.
+     * Returns CR3 in RAX and slot index in RCX on hit, RAX = 0 on miss. */
     while (((uintptr_t)b->p & 15u) != 0)
         x64_nop(b);
     srsw_fn = b->p;
@@ -1059,7 +1060,8 @@ static void init_jit(void) {
         x64_xor_rr32(&code_buf, X64_R11, X64_R11); /* X64_VMCALL_EXIT = 0 */
         x64_vmcall(&code_buf);
         if (hvf_invpcid) {
-            /* Flush trampoline (see X64SharedArea.tramp_*): touches no stack, no flags, no GPR but R11. */
+            /* arm_guest_flush can restart this at any instruction boundary. Save R11
+             * first and touch no other GPR, flags or stack. */
             uint8_t *tp = code_buf.p;
             x64_mov_mr64(&code_buf, X64_R12, SHARED_OFF(tramp_r11), X64_R11);
             x64_mov_rm64(&code_buf, X64_R11, X64_R12, SHARED_OFF(tramp_type));
@@ -1190,12 +1192,8 @@ static void flush_all(void) {
 
 void pt_x64_jit_flush(void) {
     atomic_fetch_add(&st_flush_explicit, 1);
-    if (hvf_mode) {
-        for (size_t i = 0; i < sizeof cpu_states / sizeof cpu_states[0]; i++) {
-            if (cpu_states[i].active && cpu_states[i].cpu)
-                pt_x64_hvf_notify_mmu(cpu_states[i].cpu, 1, 0);
-        }
-    }
+    if (hvf_mode)
+        pt_x64_hvf_notify_mmu(NULL, 1, 0);
     flush_all();
     pthread_mutex_lock(&tlb_reg_lock);
     for (size_t i = 0; i < sizeof cpu_states / sizeof cpu_states[0]; i++) {
@@ -3554,6 +3552,21 @@ static void emit_exit_ind_cur(X64Buf *b, int tgt_from_srr0, uint32_t imm_tgt) {
     x64_jmp_to(b, exit_common_fn);
 }
 
+/* Consume the srsw_fn hit. A cleared NOFLUSH bit requests a one-shot flush of this
+ * PCID. Restore the hint only after MOV CR3, and keep cur_cr3 in canonical form. */
+static void emit_hvf_switch_slot(X64Buf *b) {
+    x64_mov_cr3_r64(b, X64_RAX);
+    if (hvf_invpcid && pt_x64_hvf_has_pcid()) {
+        x64_test_rr64(b, X64_RAX, X64_RAX);
+        size_t clean = x64_jcc_rel8(b, X64_CC_S, 0);
+        x64_mov_ri64(b, X64_RDX, X64_CR3_NOFLUSH);
+        x64_or_rr64(b, X64_RAX, X64_RDX);
+        x64_mov_sib_mr64(b, X64_R12, X64_RCX, 3, SHARED_OFF(vs_cr3), X64_RAX);
+        x64_patch_rel8(b, clean, b->p);
+    }
+    x64_mov_mr64(b, X64_R12, SHARED_OFF(cur_cr3), X64_RAX);
+}
+
 /* tgt_mode: 0 = imm_tgt, 1 = SRR0 & ~3, 2 = 0xC00 | (new_msr & MSR_IP ? 0xFFF00000 : 0).
  * EAX holds new_msr (already stored to c->msr); dirty cached state flushed and icount incremented. */
 static void emit_switch_mmu_and_jump(X64Ctx *ctx, int tgt_mode, uint32_t imm_tgt) {
@@ -3589,8 +3602,7 @@ static void emit_switch_mmu_and_jump(X64Ctx *ctx, int tgt_mode, uint32_t imm_tgt
             j_miss[n_miss++] = x64_jcc_rel32(b, X64_CC_Z);
             x64_cmp_mr64(b, X64_R12, SHARED_OFF(cur_cr3), X64_RAX);
             size_t j_same_cr3 = x64_jcc_rel32(b, X64_CC_E);
-            x64_mov_cr3_r64(b, X64_RAX);
-            x64_mov_mr64(b, X64_R12, SHARED_OFF(cur_cr3), X64_RAX);
+            emit_hvf_switch_slot(b);
             x64_patch_rel32(b, j_same_cr3, b->p);
             x64_mov_rm32(b, X64_RDX, X64_RBP, CPU_OFF(srgen));
             x64_cmp_mr32(b, X64_R12, SHARED_OFF(srgen_ok), X64_RDX);
@@ -5015,8 +5027,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_call_to(b, srsw_fn);
                 x64_test_rr64(b, X64_RAX, X64_RAX);
                 j_cold[n_cold++] = x64_jcc_rel32(b, X64_CC_Z);
-                x64_mov_cr3_r64(b, X64_RAX);
-                x64_mov_mr64(b, X64_R12, SHARED_OFF(cur_cr3), X64_RAX);
+                emit_hvf_switch_slot(b);
                 x64_mov_rm32(b, X64_RDX, X64_RBP, CPU_OFF(srgen));
                 x64_mov_mr32(b, X64_R12, SHARED_OFF(srgen_ok), X64_RDX);
                 x64_mov_ri64(b, X64_RCX, UINT64_C(0x10000000000));
