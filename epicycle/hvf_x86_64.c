@@ -2009,7 +2009,28 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                                     vs->idx);
                             exit(3);
                         }
-                    } else if (upgraded || (err & 1))
+                    }
+                    int need_tlb_flush = upgraded || (err & 1);
+                    uint32_t ea_page = ea >> 12;
+                    if (c->msr & MSR_DR) {
+                        for (uint32_t distance = 1; distance <= 3; distance++) {
+                            uint32_t next_page = ea_page + distance;
+                            if (next_page < ea_page || (next_page >> 9) != (ea_page >> 9))
+                                break;
+                            uint32_t next_ea = next_page << 12, next_ra = next_ea;
+                            int next_wr = 1;
+                            if (pt_xlate_probe(c, next_ea, is_write, !!(c->msr & MSR_PR), &next_ra, &next_wr) != 0)
+                                continue;
+                            uint32_t next_ra_page = next_ra & ~0xFFFu;
+                            if (pt_hv_page_prot(next_ra_page) != 3 || !pmem(c, next_ra_page, 1))
+                                continue;
+                            int next_upgraded = 0;
+                            if (!hv_map_4k(vs, slot, next_page << 12, next_ra_page, next_wr, &next_upgraded))
+                                break;
+                            need_tlb_flush |= next_upgraded;
+                        }
+                    }
+                    if (need_tlb_flush)
                         defer_tlbi(vs, slot_flush_bit(vs, slot), TLBI_PF_UPGRADE);
                     atomic_fetch_add(&st_pf_fills, 1);
                     if (prof)

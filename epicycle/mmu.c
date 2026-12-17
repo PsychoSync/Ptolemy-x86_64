@@ -63,6 +63,8 @@ static inline __attribute__((always_inline)) uint32_t xlate(CPU *c, uint32_t ea,
                     return PT_TLB_MISS | PT_TLB_CHANGED;
                 break; /* Hardware reload obtains/updates C from the HTAB. */
             }
+            if (!touch && (!(t->lo & 0x100) || (st && !(t->lo & 0x80))))
+                return PT_TLB_MISS;
             *ra = (t->lo & 0xfffff000) | (ea & 4095);
             *wr = write && (t->lo & 0x80);
             return 0;
@@ -86,6 +88,8 @@ static inline __attribute__((always_inline)) uint32_t xlate(CPU *c, uint32_t ea,
             int r_ok = !(key && pp == 0), w_ok = key ? pp == 2 : pp != 3;
             if (!r_ok || (st && !w_ok))
                 return prot; // a fetch is checked as a read
+            if (!touch && (!(w1 & 0x100) || (st && !(w1 & 0x80))))
+                continue;
             uint32_t n1 = w1 | 0x100 | (st ? 0x80 : 0); // R, C
             if (touch && n1 != w1) { /* only these bits: another CPU's kernel may be changing the word's other bits */
                 uint8_t *write_pte = pmem_write(c, pteg + 8 * k + 4, 4);
@@ -103,6 +107,10 @@ static inline __attribute__((always_inline)) uint32_t xlate(CPU *c, uint32_t ea,
 // xlate for the rest of the engine: the PTE's R/C bits are set.
 uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
     return xlate(c, ea, acc, pr, ra, wr, 1);
+}
+
+uint32_t pt_xlate_probe(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
+    return xlate(c, ea, acc, pr, ra, wr, 0);
 }
 
 static int xl(CPU *c, uint32_t ea, int st, uint32_t *ra) { // EA -> RA for data; 1 = DSI delivered

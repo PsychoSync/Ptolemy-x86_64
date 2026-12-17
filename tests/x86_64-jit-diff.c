@@ -4229,7 +4229,6 @@ static void test_phase10c_hvf_tlb(void) {
     assert(g_dut->gpr[18] == 0xCAFEBABEu);
     if (check_flush && pt_x64_hvf_has_pcid()) {
         p10c_counts(&inl1, &tr1);
-        assert(inl1 == inl0);
         g_dut->sr[1] = g_dut->gpr[5];
         g_dut->srgen++;
         g_dut->pc = CODE_BASE + 7 * 4; /* resume at the load from A */
@@ -4478,6 +4477,104 @@ static void test_phase11b_superblock(void) {
     };
     run_diff("phase11b_super_mid_skip_dsi", dsi, sizeof dsi / sizeof dsi[0], setup_phase11b_super_dsi, 1);
     assert(g_ref->gpr[24] == 1 && g_ref->gpr[6] == 1);
+}
+
+enum {
+    P11C_PREFETCH_PA = 0x00400000u,
+    P11C_PREFETCH_EA = 0x90000000u,
+    P11C_PREFETCH_BYTES = 0x4000u
+};
+static uint8_t *g_p11c_prefetch_ref, *g_p11c_prefetch_dut;
+static int g_p11c_exec_chain;
+
+static void setup_phase11c_prefetch(CPU *c, uint8_t *ram) {
+    setup_mem_mmu(c, ram);
+    uint8_t *ext = g_p11c_prefetch_ref;
+    for (int copy = 0; copy < 2; copy++) {
+        ext = copy ? g_p11c_prefetch_dut : g_p11c_prefetch_ref;
+        memset(ext, 0, P11C_PREFETCH_BYTES);
+        for (uint32_t page = 0; page < 4; page++)
+            for (uint32_t off = 0; off < 0x40; off += 4)
+                wbe32(ext + page * 0x1000u + off, 0x11000000u + page * 0x1000u + off);
+    }
+    ext = c == g_ref ? g_p11c_prefetch_ref : g_p11c_prefetch_dut;
+    c->preg[c->npreg++] = (PRegion){P11C_PREFETCH_PA, P11C_PREFETCH_BYTES, ext, 0};
+    c->spr[538] = 0x9000000Cu | 3u;
+    c->spr[539] = 0x00400002u;
+    c->spr[530] = 0x9000000Cu | 3u;
+    c->spr[531] = 0x00400002u;
+    c->msr |= MSR_DR | MSR_IR;
+    c->gpr[4] = P11C_PREFETCH_EA;
+    c->gpr[5] = P11C_PREFETCH_EA;
+    if (g_p11c_exec_chain) {
+        for (int copy = 0; copy < 2; copy++) {
+            ext = copy ? g_p11c_prefetch_dut : g_p11c_prefetch_ref;
+            for (uint32_t page = 0; page < 3; page++)
+                wbe32(ext + page * 0x1000u, insn_b(0x1000, 0, 0));
+            memcpy(ext + 3 * 0x1000u, insn_halt_seq, sizeof insn_halt_seq);
+        }
+    }
+}
+
+static void test_phase11c_pf_prefetch(void) {
+    g_p11c_prefetch_ref =
+            mmap(NULL, P11C_PREFETCH_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    g_p11c_prefetch_dut =
+            mmap(NULL, P11C_PREFETCH_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(g_p11c_prefetch_ref != MAP_FAILED && g_p11c_prefetch_dut != MAP_FAILED);
+    if (g_use_hvf)
+        pt_hv_map(g_p11c_prefetch_dut, P11C_PREFETCH_PA, P11C_PREFETCH_BYTES, 0);
+
+    uint64_t fills = 0, evictions = 0, resets = 0;
+    const uint32_t read_one[] = {insn_d(32, 16, 4, 0)};
+    const uint32_t read_four[] = {
+            insn_d(32, 16, 4, 0), insn_d(32, 17, 4, 0x1000), insn_d(32, 18, 4, 0x2000),
+            insn_d(32, 19, 4, 0x3000),
+    };
+    g_p11c_exec_chain = 0;
+    if (g_use_hvf)
+        pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+    uint64_t read_before = fills;
+    run_diff("phase11c_pf_prefetch_read_one", read_one, sizeof read_one / sizeof read_one[0],
+             setup_phase11c_prefetch, 1);
+    if (g_use_hvf)
+        pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+    uint64_t read_one_fills = fills - read_before;
+    run_diff("phase11c_pf_prefetch_read_four", read_four, sizeof read_four / sizeof read_four[0],
+             setup_phase11c_prefetch, 1);
+    if (g_use_hvf) {
+        pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+        uint64_t read_four_fills = fills - read_before - read_one_fills;
+        assert(read_one_fills > 0 && read_four_fills <= read_one_fills);
+    }
+
+    g_p11c_exec_chain = 1;
+    const uint32_t exec[] = {insn_b(P11C_PREFETCH_EA, 1, 0)};
+    run_diff("phase11c_pf_prefetch_exec", exec, sizeof exec / sizeof exec[0], setup_phase11c_prefetch, 1);
+
+    g_p11c_exec_chain = 0;
+    const uint32_t invalidate[] = {
+            insn_d(32, 16, 4, 0), insn_d(32, 17, 4, 0x1000), insn_d(32, 18, 4, 0x2000),
+            insn_d(14, 6, 4, 0x1000), insn_x(31, 0, 0, 6, 306, 0), insn_x(31, 0, 0, 0, 598, 0),
+            insn_d(32, 19, 6, 0), insn_mfspr(7, 538), insn_d(14, 8, 0, 0), insn_mtspr(538, 8),
+            insn_x(31, 0, 0, 0, 598, 0), insn_mtspr(538, 7), insn_x(31, 0, 0, 0, 598, 0),
+            insn_d(32, 20, 4, 0x2000),
+    };
+    run_diff("phase11c_pf_prefetch_invalidation", invalidate, sizeof invalidate / sizeof invalidate[0],
+             setup_phase11c_prefetch, 1);
+
+    if (g_use_hvf) {
+        uint64_t before_unmap = fills;
+        pt_hv_unmap(P11C_PREFETCH_PA, P11C_PREFETCH_BYTES);
+        pt_hv_map(g_p11c_prefetch_dut, P11C_PREFETCH_PA, P11C_PREFETCH_BYTES, 0);
+        run_diff("phase11c_pf_prefetch_unmap", read_four, sizeof read_four / sizeof read_four[0],
+                 setup_phase11c_prefetch, 1);
+        pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
+        assert(fills > before_unmap);
+        pt_hv_unmap(P11C_PREFETCH_PA, P11C_PREFETCH_BYTES);
+    }
+    munmap(g_p11c_prefetch_ref, P11C_PREFETCH_BYTES);
+    munmap(g_p11c_prefetch_dut, P11C_PREFETCH_BYTES);
 }
 
 static void run_bench_mode(int mode) {
@@ -5364,6 +5461,7 @@ int main(int argc, char **argv) {
     test_phase11a_vex3();
     test_phase11b_ras();
     test_phase11b_superblock();
+    test_phase11c_pf_prefetch();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }

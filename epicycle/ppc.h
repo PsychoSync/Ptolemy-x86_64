@@ -304,6 +304,7 @@ static inline uint8_t *pmem_write(CPU *c, uint32_t ra, uint32_t n) {
 }
 // mmu.c: 750 address translation and memory access through it (1 = exception delivered)
 uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr);
+uint32_t pt_xlate_probe(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr);
 void ppc_mmu_fault(CPU *, uint32_t ea, int access, uint32_t reason);
 extern void (*ppc_icbi_map)(CPU *, uint32_t ea); // hvf.c: the page of an icbi with a translation into its tables
 int ppc_st_cond(CPU *c, uint32_t ea, uint32_t expect, uint32_t v);
