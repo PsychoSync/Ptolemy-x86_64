@@ -4,11 +4,11 @@
 
 [docs/open_letter.md](docs/open_letter.md): An Open Letter on the Use of AI in the Project
 
-Ptolemy is a PowerPC Mac emulator for Apple silicon. It runs Mac OS 9.2.2 and Mac OS X from 10.0 to Leopard
+Ptolemy is a PowerPC Mac emulator for Intel Macs. It runs Mac OS 9.2.2 and Mac OS X from 10.0 to Leopard
 10.5 for PowerPC, unmodified (their own kernel or nanokernel, drivers, Finder and applications), in a window or full
-screen on a current Mac. The PowerPC code is translated to ARM64 and runs on the Mac's CPU cores under
+screen on a current Mac. The PowerPC code is translated to x86_64 and runs on the Mac under
 Hypervisor.framework; the systems' own graphics drivers drive an emulated ATI Radeon 9700, Radeon 9000 or 3dfx
-Voodoo 5 5500, whose 2D and 3D work runs on the Mac's GPU through Metal.
+Voodoo 5 5500, whose 2D and 3D work runs on the Mac's AMD GPU through Metal.
 
 **1.0 beta 6**, the largest release since the first beta. A hobby project, made for fun by a human and several
 frontier models. Expect rough edges: most applications and games have never been tried.
@@ -42,6 +42,8 @@ If you miss your Power Mac G4 or PowerBook G4, Ptolemy gives you one back, in a 
 - **Mac OS 9.2.2.** Ptolemy installs it from your CD onto a disk it prepares with Apple's own driver from that CD, and
   starts it on a Power Mac G4 (Sawtooth) with a G4 7455 and a Radeon 9000. Sound, the network (DHCP), the Radeon's
   RAVE and ATI OpenGL work; display modes and the cursor come from Ptolemy's display driver for Mac OS 9.
+
+  **If you miss the OS X Dock in OS 9, try [Ptolemy Dock](https://github.com/dadanobel/ptolemy-dock).**
 - **Ptolemy Tools Classic**, in Mac OS 9's Extensions: the clipboard both ways (Cyrillic too, with the Cyrillic
   Language Kit installed), files to and from the Mac, an orderly shut down from Ptolemy's window.
 - **3dfx Voodoo 5 5500.** A model of the VSA-100 for 3dfx's own Mac drivers: Glide games (Unreal, Unreal Tournament,

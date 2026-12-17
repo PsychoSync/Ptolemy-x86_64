@@ -1625,6 +1625,33 @@ static void pt_engine_icon(void) {
     if (icon)
         NSApp.applicationIconImage = icon;
 }
+
+/* The engine is its own Dock item, separate from the launcher. Its icon follows the system the launcher boots:
+ * PT_GUEST_SYSTEM names it ("Tiger", "Mac OS 9", ...); the emblem is guest-<slug>.png next to this executable
+ * (Contents/Resources in the product bundle), the same file the launcher shows in its sidebar. The slug is the
+ * system name lowercased with spaces turned to hyphens, so a new system needs only its guest-<slug>.png asset -
+ * no engine or build change. An absent file (e.g. running the build tree directly) leaves the default icon alone. */
+static void pt_set_dock_icon(NSApplication *app) {
+    const char *system = getenv("PT_GUEST_SYSTEM");
+    if (!system)
+        return;
+    char path[PATH_MAX];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0)
+        return;
+    char *slash = strrchr(path, '/');
+    if (!slash)
+        return;
+    slash[1] = '\0';
+    NSString *slug = [[NSString stringWithUTF8String:system] lowercaseString];
+    slug = [slug stringByReplacingOccurrencesOfString:@" " withString:@"-"];
+    NSString *file = [NSString stringWithFormat:@"%sguest-%@.png", path, slug];
+    NSImage *icon = [[NSImage alloc] initWithContentsOfFile:file];
+    if (!icon)
+        return;
+    [app setApplicationIconImage:icon];
+    NSLog(@"Dock icon: %@", file);
+}
 /* Main thread with --window: picks the guest screen mode (PT_EDID_MODE), builds the window and its menus, starts
  * the CPU thread and runs the Cocoa event loop until the guest stops. */
 int pt_stand_window_main(PtStandWindow *w) {
@@ -1635,6 +1662,7 @@ int pt_stand_window_main(PtStandWindow *w) {
          * other explicit mode wins. No mode switch when a running window changes monitor. */
         [NSApplication sharedApplication];
         pt_engine_icon();
+        pt_set_dock_icon(NSApp); /* the booted system's icon wins over the generic engine icon */
         NSScreen *screen = [NSScreen mainScreen];
         const char *wf = getenv("PT_WINDOW_FRAME"); /* the product's choice of display: the one the window opens on */
         if (wf) {
@@ -1710,8 +1738,10 @@ int pt_stand_window_main(PtStandWindow *w) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         pt_engine_icon();
+        pt_set_dock_icon(app); /* the booted system's icon wins over the generic engine icon */
         dispatch_async(dispatch_get_main_queue(), ^{ /* after finishLaunching, which takes the Info.plist's (none) */
             pt_engine_icon();
+            pt_set_dock_icon(app);
         });
         NSWindow.allowsAutomaticWindowTabbing =
                 NO; /* no Show Tab Bar / Show All Tabs in the View menu: one guest window */
