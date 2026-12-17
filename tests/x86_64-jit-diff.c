@@ -4712,6 +4712,177 @@ static void test_phase12_mtmsr_and_l2(void) {
     }
 }
 
+static uint64_t g_p13_f0, g_p13_f1, g_p13_f2;
+static uint32_t g_p13_fpscr;
+
+static void setup_p13_fp(CPU *c, uint8_t *ram) {
+    (void)ram;
+    c->msr = MSR_FP | MSR_VEC | MSR_ME;
+    c->fpscr = g_p13_fpscr;
+    memcpy(&c->fpr[1], &g_p13_f0, 8);
+    memcpy(&c->fpr[2], &g_p13_f1, 8);
+    memcpy(&c->fpr[3], &g_p13_f2, 8);
+}
+
+static void setup_p13_vsl(CPU *c, uint8_t *ram) {
+    (void)ram;
+    c->msr = MSR_FP | MSR_VEC | MSR_ME;
+    static const uint8_t va[16] = {0xA5, 0x5A, 0x81, 0xFF, 0x01, 0x7E, 0xC3, 0x3C,
+                                   0x99, 0x66, 0xF0, 0x0F, 0xDE, 0xAD, 0xBE, 0xEF};
+    memcpy(c->vr[1], va, 16);
+    memcpy(c->vr[2], va, 16);
+    for (int sh = 0; sh < 8; sh++) {
+        memset(c->vr[10 + sh], 0xE0 + sh, 16);
+        c->vr[10 + sh][15] = (uint8_t)(0xF8u | (uint32_t)sh); /* upper bits ignored, low 3 bits = sh */
+    }
+}
+
+static void setup_p13_mtdbat(CPU *c, uint8_t *ram) {
+    c->msr = MSR_FP | MSR_DR | MSR_ME;
+    /* DBAT0 maps VA 0x40000000..0x4001FFFF (128 KiB) -> PA 0x00020000; DBAT1 invalid (0) */
+    c->spr[536] = 0x40000003u; /* DBAT0U: valid sup+user, BL=0 (128 KiB) */
+    c->spr[537] = 0x00020002u; /* DBAT0L: PA 0x20000, RW */
+    c->spr[538] = 0x00000000u; /* DBAT1U: invalid */
+    c->spr[539] = 0x00000000u; /* DBAT1L */
+    wbe32(ram + 0x20000u, 0x11223344u);
+    wbe32(ram + 0x40000u, 0x55667788u);
+    c->gpr[3] = 0x40000000u;
+    c->gpr[4] = 0x40000003u; /* identical DBAT0U */
+    c->gpr[5] = 0x00020002u; /* identical DBAT0L */
+    c->gpr[6] = 0x00040002u; /* remapped DBAT0L -> PA 0x40000 */
+    c->gpr[7] = 0x00000000u; /* invalid DBATU */
+    c->gpr[8] = 0x50000000u; /* invalid DBAT1U (Vs=Vp=0) */
+    c->gpr[9] = 0x00040002u; /* DBAT1L while DBAT1U is invalid */
+    c->gpr[10] = 0x50000003u; /* valid DBAT1U -> VA 0x50000000 -> PA 0x40000 */
+    c->gpr[11] = 0x50000000u;
+}
+
+static void test_phase13_vmx_fp_mtdbat(void) {
+    /* 1. vsl (0x1c4) and vsr (0x2c4) across shift counts 0..7, cross-64-bit carries, and aliasing */
+    {
+        uint32_t prog[128];
+        size_t n = 0;
+        for (uint32_t sh = 0; sh < 8; sh++) {
+            prog[n++] = insn_v(3, 1, 10 + sh, 0x1c4, 0); /* vsl v3, v1, v(10+sh) */
+            prog[n++] = insn_v(4, 3, 10 + sh, 0x2c4, 0); /* vsr v4, v3, v(10+sh) */
+            prog[n++] = insn_v(5, 5, 4, 0x4c4, 0);       /* vxor v5, v5, v4 */
+            prog[n++] = insn_v(6, 6, 3, 0x4c4, 0);       /* vxor v6, v6, v3 */
+        }
+        /* Aliasing: vD == vA, vD == vB, vA == vB */
+        prog[n++] = insn_v(2, 2, 13, 0x1c4, 0);
+        prog[n++] = insn_v(2, 2, 15, 0x2c4, 0);
+        prog[n++] = insn_v(13, 1, 13, 0x1c4, 0);
+        prog[n++] = insn_v(15, 1, 15, 0x2c4, 0);
+        prog[n++] = insn_v(7, 1, 1, 0x1c4, 0);
+        prog[n++] = insn_v(8, 1, 1, 0x2c4, 0);
+        run_diff("p13_vsl_vsr", prog, n, setup_p13_vsl, 1);
+    }
+
+    /* 2. Single-precision op=59 with double-precision operands (near midpoint, exact boundary, overflow, XX=0/1, RN=0..3) */
+    {
+        static const uint64_t dbl_vals[] = {
+                0x3FB999999999999AULL, /* 0.1 (double, non-float32) */
+                0x3FD5555555555555ULL, /* 1/3 (double) */
+                0x400921FB54442D18ULL, /* pi (double) */
+                0x3FF0000010000000ULL, /* exact float32 midpoint: 1.0 + 2^-24 */
+                0x3FF000000FFFFFFFULL, /* 1 double ULP below midpoint */
+                0x3FF0000010000001ULL, /* 1 double ULP above midpoint */
+                0xBFF0000010000001ULL, /* negative above midpoint */
+                0x47EFFFFFEFFFFFFFULL, /* near FLT_MAX */
+                0x3810000000000000ULL, /* FLT_MIN (exp=897) */
+                0x380FFFFF00000001ULL, /* subnormal float32 */
+                0x0000000000000000ULL, /* +0.0 */
+                0x7FF0000000000000ULL, /* +Inf */
+        };
+        enum { ND = sizeof dbl_vals / sizeof dbl_vals[0] };
+        const uint32_t sgl_ops[] = {
+                insn_a(59, 4, 1, 2, 0, 21, 0), /* fadds */
+                insn_a(59, 5, 1, 2, 0, 20, 1), /* fsubs. */
+                insn_a(59, 6, 1, 0, 2, 25, 0), /* fmuls */
+                insn_a(59, 7, 1, 2, 0, 18, 0), /* fdivs */
+                insn_a(59, 8, 1, 3, 2, 29, 0), /* fmadds */
+                insn_a(59, 9, 1, 3, 2, 28, 1), /* fmsubs. */
+                insn_a(59, 10, 1, 3, 2, 31, 0), /* fnmadds */
+                insn_a(59, 11, 1, 3, 2, 30, 0), /* fnmsubs */
+        };
+        for (int rn = 0; rn < 4; rn += 3) {
+            for (int xx = 0; xx < 2; xx++) {
+                g_p13_fpscr = (uint32_t)rn | (xx ? 0x02000000u : 0u);
+                for (int i = 0; i < ND; i += 2) {
+                    g_p13_f0 = dbl_vals[i];
+                    g_p13_f1 = dbl_vals[(i + 1) % ND];
+                    g_p13_f2 = dbl_vals[(i + 3) % ND];
+                    char lbl[64];
+                    snprintf(lbl, sizeof lbl, "p13_sgl_dbl_rn%d_xx%d_%d", rn, xx, i);
+                    run_diff(lbl, sgl_ops, sizeof sgl_ops / sizeof sgl_ops[0], setup_p13_fp, 1);
+                }
+            }
+        }
+    }
+
+    /* 3. frsp (FLT_MIN/subnormal/Inf/NaN), fcmpu/fcmpo (QNaN/SNaN/ordered, VE=0/1), fctiw/fctiwz (saturation/NaN/-2^31) */
+    {
+        static const uint64_t edge_vals[] = {
+                0x3810000000000000ULL, /* FLT_MIN (exp=897) */
+                0xB810000000000000ULL, /* -FLT_MIN */
+                0x3808000000000000ULL, /* subnormal float32 */
+                0x7FF0000000000000ULL, /* +Inf */
+                0xFFF0000000000000ULL, /* -Inf */
+                0x7FF8000000000001ULL, /* QNaN */
+                0x7FF0000000000001ULL, /* SNaN */
+                0xC1E0000000000000ULL, /* -2147483648.0 */
+                0xC1E0000000100000ULL, /* -2147483648.5 */
+                0xC1E0000000200000ULL, /* -2147483649.0 */
+                0x41DFFFFFFFC00000ULL, /* 2147483647.0 */
+                0x41DFFFFFFFE00000ULL, /* 2147483647.5 */
+                0x41E0000000000000ULL, /* 2147483648.0 */
+                0x4620000000000000ULL, /* huge positive */
+                0xC620000000000000ULL, /* huge negative */
+        };
+        enum { NE = sizeof edge_vals / sizeof edge_vals[0] };
+        const uint32_t edge_ops[] = {
+                insn_x(63, 4, 0, 1, 12, 0),  /* frsp f4, f1 */
+                insn_x(63, 5, 0, 1, 14, 0),  /* fctiw f5, f1 */
+                insn_x(63, 6, 0, 1, 15, 1),  /* fctiwz. f6, f1 */
+                insn_x(63, 0, 1, 2, 0, 0),   /* fcmpu cr0, f1, f2 */
+                insn_x(63, 4, 1, 2, 32, 0),  /* fcmpo cr1, f1, f2 */
+                insn_x(63, 8, 2, 1, 32, 0),  /* fcmpo cr2, f2, f1 */
+        };
+        for (int ve = 0; ve <= 1; ve++) {
+            for (int i = 0; i < NE; i++) {
+                g_p13_fpscr = ve ? 0x80u : 0u;
+                g_p13_f0 = edge_vals[i];
+                g_p13_f1 = edge_vals[(i + 5) % NE];
+                g_p13_f2 = 0;
+                char lbl[64];
+                snprintf(lbl, sizeof lbl, "p13_fp_edge_ve%d_%d", ve, i);
+                run_diff(lbl, edge_ops, sizeof edge_ops / sizeof edge_ops[0], setup_p13_fp, 1);
+            }
+        }
+    }
+
+    /* 4. mtdbat no-op, inactive-BATU DBATL/DBATU writes, and active-BAT remap invalidation */
+    {
+        const uint32_t bat_prog[] = {
+                insn_d(32, 16, 3, 0),   /* lwz r16, 0(r3) -> 0x11223344 (fills shadow PT for DBAT0) */
+                insn_mtspr(536, 4),     /* mtdbatu 0, r4 (unchanged -> inline no-op) */
+                insn_mtspr(537, 5),     /* mtdbatl 0, r5 (unchanged -> inline no-op) */
+                insn_mtspr(538, 8),     /* mtdbatu 1, r8 (invalid -> invalid -> inline store) */
+                insn_mtspr(539, 9),     /* mtdbatl 1, r9 (while DBAT1U invalid -> inline store) */
+                insn_d(14, 20, 0, 0x42),/* dirty cached GPR across inline mtdbat */
+                insn_mtspr(537, 6),     /* mtdbatl 0, r6 (active remap -> PA 0x40000!) */
+                insn_xl(0, 0, 150, 0),  /* isync */
+                insn_d(32, 17, 3, 0),   /* lwz r17, 0(r3) -> must read 0x55667788 */
+                insn_mtspr(538, 10),    /* mtdbatu 1, r10 (activates DBAT1 -> PA 0x40000 via DBAT1L=r9!) */
+                insn_xl(0, 0, 150, 0),  /* isync */
+                insn_d(32, 18, 11, 0),  /* lwz r18, 0(r11) -> must read 0x55667788 */
+                insn_mtspr(538, 7),     /* mtdbatu 1, r7 (disables DBAT1) */
+                insn_mtspr(539, 7),     /* mtdbatl 1, r7 (while DBAT1U invalid -> inline store) */
+        };
+        run_diff("p13_mtdbat_fast", bat_prog, sizeof bat_prog / sizeof bat_prog[0], setup_p13_mtdbat, 1);
+    }
+}
+
 static void run_bench_mode(int mode) {
     /* mode: 0 = interp, 1 = userspace (--no-hvf), 2 = hvf (--hvf) */
     enum { BENCH_RAM = 64u << 20, HTAB_PA = 0x100000u, ARRAY_EA = 0x20000000u, ARRAY_PA = 0x01000000u, NPAGES = 8192u };
@@ -5641,6 +5812,58 @@ static void run_bench_mode(int mode) {
         if (mode != 0)
             pt_hv_stats();
     }
+    {
+        /* 12. Phase 13 Quartz/CoreGraphics hot loop: vsl + vsr + double-operand fmadds/fadds + fctiwz + fcmpu(QNaN) */
+        uint32_t iters = (mode == 0) ? 20000u : 200000u;
+        uint32_t q_prog[] = {
+                insn_v(3, 1, 2, 0x1c4, 0),       /* vsl v3, v1, v2 */
+                insn_v(1, 3, 2, 0x2c4, 0),       /* vsr v1, v3, v2 */
+                insn_a(59, 4, 1, 3, 2, 29, 0),   /* fmadds f4, f1, f2, f3 (double operands!) */
+                insn_a(59, 5, 4, 2, 0, 21, 0),   /* fadds f5, f4, f2 */
+                insn_x(63, 6, 0, 5, 12, 0),      /* frsp f6, f5 */
+                insn_x(63, 7, 0, 8, 15, 0),      /* fctiwz f7, f8 (overflow saturate) */
+                insn_x(63, 0, 9, 5, 0, 0),       /* fcmpu cr0, f9(QNaN), f5 */
+                insn_bc(16, 0, -28, 0, 0),       /* bdnz -28 */
+        };
+        memset(ram, 0, BENCH_RAM);
+        memset(c, 0, sizeof *c);
+        c->mem = ram;
+        c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+        c->npreg = 1;
+        c->sys = 1;
+        c->spr[287] = 0x80030102u;
+        c->msr = MSR_FP | MSR_VEC;
+        c->pc = 0x10000u;
+        c->ctr = iters;
+        uint64_t b1 = 0x3FB999999999999AULL, b2 = 0x3FD5555555555555ULL, b3 = 0x400921FB54442D18ULL;
+        uint64_t b8 = 0x4620000000000000ULL, b9 = 0x7FF8000000000001ULL;
+        memcpy(&c->fpr[1], &b1, 8);
+        memcpy(&c->fpr[2], &b2, 8);
+        memcpy(&c->fpr[3], &b3, 8);
+        memcpy(&c->fpr[8], &b8, 8);
+        memcpy(&c->fpr[9], &b9, 8);
+        for (int i = 0; i < 16; i++)
+            c->vr[1][i] = (uint8_t)(0xA0 + i);
+        c->vr[2][15] = 3;
+        write_insns_halt(ram, 0x10000u, q_prog, sizeof q_prog / sizeof q_prog[0]);
+        pt_x64_jit_flush();
+        t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == 0) {
+            while (!c->halted)
+                interp_step(c);
+        } else {
+            jit_run(c);
+        }
+        t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dt = (double)(t_end - t_start) / 1e9;
+        uint64_t f4b = 0;
+        memcpy(&f4b, &c->fpr[4], 8);
+        fprintf(stderr, "BENCH p13-quartz-hot [%s]: insns=%llu time=%.4fs mips=%.1f f4=%016llx v1[0]=%02x\n",
+                mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"), (unsigned long long)c->icount, dt,
+                (double)c->icount / (dt * 1e6), (unsigned long long)f4b, c->vr[1][0]);
+        if (mode != 0)
+            pt_hv_stats();
+    }
     munmap(ram, BENCH_RAM);
 }
 
@@ -5720,6 +5943,7 @@ int main(int argc, char **argv) {
     test_phase11b_ras();
     test_phase11c_pf_prefetch();
     test_phase12_mtmsr_and_l2();
+    test_phase13_vmx_fp_mtdbat();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }

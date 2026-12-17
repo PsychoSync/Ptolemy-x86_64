@@ -1950,21 +1950,32 @@ struct Exec {
         return OPTICS_FRAME_PENDING;
     }
     /* GPU-resident 2D blit into an already-owned 32-bit colour surface (avoids readback + native scanout drop).
-     * Returns 1 when executed on the GPU, 0 to fall back to the CPU 2D engine, -1 on fatal error. */
+     * Supports VRAM surface-to-surface copies (including overlapping self-scroll), SRC_ENDIAN-swapped GART/VRAM
+     * sub-rectangle uploads, and solid fills. Returns 1 when executed on the GPU, 0 to fall back, -1 on error. */
     int blit(uint64_t dst_gpu, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, int copy,
-             uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy, const uint8_t fill_px[4]) {
+             uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy, unsigned swap, const uint8_t fill_px[4]) {
         if (broken || !renderer || !w || !h || dpitch < 4)
             return 0;
+        uint64_t dst_vram = 0;
+        if (!optics_frontend_vram_offset(dev, dst_gpu, &dst_vram))
+            return 0;
         Surface *dst_s = nullptr;
+        uint32_t dst_row_off = 0;
         for (auto &s : owned)
-            if (s.gpu == dst_gpu && (uint64_t)s.width * 4 == dpitch && s.fmt == 6 && s.aa == 1 &&
-                s.target.scale == PT_R2_SCALE_ONE && (!s.sel || s.sel == 0x1b) && dx <= s.width &&
-                w <= s.width - dx && dy <= s.height && h <= s.height - dy) {
-                dst_s = &s;
-                break;
+            if ((uint64_t)s.width * 4 == dpitch && s.fmt == 6 && s.aa == 1 && s.target.scale == PT_R2_SCALE_ONE &&
+                (!s.sel || s.sel == 0x1b) && dst_vram >= s.start && dst_vram < s.end &&
+                (dst_vram - s.start) % dpitch == 0) {
+                uint64_t ro = (dst_vram - s.start) / dpitch;
+                if (dx <= s.width && w <= s.width - dx && ro <= s.height && dy <= s.height - ro &&
+                    h <= s.height - ro - dy) {
+                    dst_s = &s;
+                    dst_row_off = (uint32_t)ro;
+                    break;
+                }
             }
         if (!dst_s)
             return 0;
+        dy += dst_row_off;
         uint64_t dst_lo = dst_s->start + (uint64_t)dy * dpitch + (uint64_t)dx * 4;
         uint64_t dst_hi = dst_s->start + (uint64_t)(dy + h - 1) * dpitch + (uint64_t)(dx + w) * 4;
         for (auto &z : depths)
@@ -1975,15 +1986,26 @@ struct Exec {
                 return 0;
         NSError *e = nil;
         if (copy) {
+            uint64_t src_vram = 0;
+            int src_in_vram = optics_frontend_vram_offset(dev, src_gpu, &src_vram);
             Surface *src_s = nullptr;
-            for (auto &s : owned)
-                if (s.gpu == src_gpu && (uint64_t)s.width * 4 == spitch && s.fmt == 6 && s.aa == 1 &&
-                    s.target.scale == PT_R2_SCALE_ONE && s.sel == dst_s->sel && sx <= s.width &&
-                    w <= s.width - sx && sy <= s.height && h <= s.height - sy) {
-                    src_s = &s;
-                    break;
-                }
+            uint32_t src_row_off = 0;
+            if (src_in_vram && !swap && spitch >= 4) {
+                for (auto &s : owned)
+                    if ((uint64_t)s.width * 4 == spitch && s.fmt == 6 && s.aa == 1 &&
+                        s.target.scale == PT_R2_SCALE_ONE && s.sel == dst_s->sel && src_vram >= s.start &&
+                        src_vram < s.end && (src_vram - s.start) % spitch == 0) {
+                        uint64_t ro = (src_vram - s.start) / spitch;
+                        if (sx <= s.width && w <= s.width - sx && ro <= s.height && sy <= s.height - ro &&
+                            h <= s.height - ro - sy) {
+                            src_s = &s;
+                            src_row_off = (uint32_t)ro;
+                            break;
+                        }
+                    }
+            }
             if (src_s) {
+                uint32_t sy_adj = sy + src_row_off;
                 if (!apply_clear(*src_s) || (src_s != dst_s && !apply_clear(*dst_s)))
                     return -1;
                 BOOL ok = retry(
@@ -1991,7 +2013,7 @@ struct Exec {
                             return owner.on([&] {
                                 return [renderer copy:src_s->target
                                                     x:sx
-                                                    y:sy
+                                                    y:sy_adj
                                                 width:w
                                                height:h
                                                    to:dst_s->target
@@ -2013,8 +2035,7 @@ struct Exec {
             }
             if ((uint64_t)w * h * 4 > (8u << 20))
                 return 0;
-            uint64_t src_vram = 0;
-            if (optics_frontend_vram_offset(dev, src_gpu, &src_vram)) {
+            if (src_in_vram) {
                 uint64_t slo = src_vram + (uint64_t)sy * spitch + (uint64_t)sx * 4;
                 uint64_t shi = src_vram + (uint64_t)(sy + h - 1) * spitch + (uint64_t)(sx + w) * 4;
                 for (auto &s : owned)
@@ -2034,6 +2055,11 @@ struct Exec {
             busy = false;
             if (!got)
                 return 0;
+            if (swap == 2)
+                optics_unswap(2, pixels.data(), pixels.size());
+            else if (swap == 1)
+                for (size_t j = 0; j + 2 <= pixels.size(); j += 2)
+                    std::swap(pixels[j], pixels[j + 1]);
             if (!apply_clear(*dst_s))
                 return -1;
             OpticsPixelLayout l = colour_layout(6, dst_s->sel);
@@ -2291,8 +2317,16 @@ int Exec::draw(const OpticsDraw *d, const char **why) {
             if (!import_ram(d->cb_offset, W, H, cfmt, sel, d->cb_endian, temp, why, &code))
                 return code;
             surface = &temp;
-        } else if (!surface && !(surface = import(d->cb_offset, W, H, cfmt, sel, why, &code, d)))
-            return code;
+        } else if (!surface) {
+            /* If this draw targets the active CRTC scanout with a partial dirty-rect height, import at full scanout
+             * height immediately so the very first frame publishes natively without copied-frame readbacks or growth. */
+            uint32_t import_h = H;
+            if (scan_valid && start == scan_start && cfmt == 6 && aa == 1 && (uint64_t)W * 4 == scan_line &&
+                H < scan_h)
+                import_h = scan_h;
+            if (!(surface = import(d->cb_offset, W, import_h, cfmt, sel, why, &code, d)))
+                return code;
+        }
         if (d->color_mask)
             surface->sel = sel;
         if (d->resolve)
@@ -3469,11 +3503,11 @@ static int x_compiling(void *o) {
     return x && x->renderer && [x->renderer librariesCompiling];
 } /* the CP thread, as draw */
 static int x_blit(void *o, PtRadeon *, uint64_t dst_gpu, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t w,
-                  uint32_t h, int copy, uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy,
+                  uint32_t h, int copy, uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy, unsigned swap,
                   const uint8_t fill_px[4]) {
     int r;
     @autoreleasepool {
-        r = at(o)->blit(dst_gpu, dpitch, dx, dy, w, h, copy, src_gpu, spitch, sx, sy, fill_px);
+        r = at(o)->blit(dst_gpu, dpitch, dx, dy, w, h, copy, src_gpu, spitch, sx, sy, swap, fill_px);
     }
     return r;
 }

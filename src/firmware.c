@@ -802,13 +802,15 @@ static void schedule_alarm(void) {
     if (scc_rx_on() && clock_model.last_ns + 10000000 < deadline)
         deadline = clock_model.last_ns + 10000000; /* ponytail: stdin polled every 10 ms while the guest listens */
     deadline = pt_vtime_host(&vtime, deadline); /* the one virtual -> host conversion */
-    int moved = atomic_exchange(&alarm_ns, deadline) != deadline;
+    uint64_t prev0 = atomic_exchange(&alarm_ns, deadline);
+    int wake_ticker = (deadline < prev0);
     if (cpu1) {
         delay = pt_clock_deadline(&clock1);
         uint64_t second = delay == UINT64_MAX ? UINT64_MAX : pt_vtime_host(&vtime, clock1.last_ns + delay);
-        moved |= atomic_exchange(&alarm1_ns, second) != second;
+        uint64_t prev1 = atomic_exchange(&alarm1_ns, second);
+        wake_ticker |= (second < prev1);
     }
-    if (moved)
+    if (wake_ticker)
         pt_event_signal(&alarm_event);
 }
 static void kick(void *opaque) {

@@ -309,13 +309,16 @@ static void relax(void) {
     __asm__ volatile("pause");
 #endif
 }
-static int try_take(PtRadeon *d) { /* 0: held; otherwise the holder is in a long hold */
-    for (unsigned i = 0; i < 4096; i++) {
+static int try_take_n(PtRadeon *d, unsigned spins) { /* 0: held; otherwise the holder is in a long hold */
+    for (unsigned i = 0; i < spins; i++) {
         if (!pthread_mutex_trylock(&d->lock))
             return 0;
         relax();
     }
     return -1;
+}
+static int try_take(PtRadeon *d) {
+    return try_take_n(d, 4096);
 }
 /* Takes the device lock: a short spin first, then blocks. */
 static void take(PtRadeon *d) {
@@ -1423,8 +1426,9 @@ static void blit(PtRadeon *d, int cp_rectangle) {
         surface_gpu(d, soff, (gmc & 1) ? diag_src : def >> 30, 0, "a 2D source");
     surface_gpu(d, doff, (gmc & 2) ? diag_dst : def >> 30, DIAG_2D, "2D destination");
     uint32_t color = rop == 0xff ? 0xffffffffu : rop == 0 ? 0 : d->reg[DP_BRUSH_FRGD_CLR / 4];
-    /* GPU-resident 2D blit fast path: keeps owned 32-bit targets (including scanout) on the GPU without readback. */
-    if (exec_ops.blit && bpp == 4 && !swap && !dswap && (!explicit_direction || (down && (direction & 1)))) {
+    /* GPU-resident 2D blit fast path: keeps owned 32-bit targets (including scanout) on the GPU without readback,
+     * including SRC_ENDIAN-swapped GART-to-VRAM uploads. */
+    if (exec_ops.blit && bpp == 4 && !dswap && (!explicit_direction || (down && (direction & 1)))) {
         uint8_t fill_px[4] = {0};
         if (!copy) {
             if (exact_2d() || d->r200) {
@@ -1440,7 +1444,7 @@ static void blit(PtRadeon *d, int cp_rectangle) {
             }
         }
         d->in_executor = 1;
-        int handled = exec_ops.blit(d->exec, d, doff, dpitch, dx, dy, w, h, copy, soff, spitch, sx, sy, fill_px);
+        int handled = exec_ops.blit(d->exec, d, doff, dpitch, dx, dy, w, h, copy, soff, spitch, sx, sy, swap, fill_px);
         d->in_executor = 0;
         if (handled < 0) {
             failed(d, "GPU 2D blit");
@@ -2030,7 +2034,9 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
         irq_write_status(d, v);
         break;
     case CRTC_STATUS:
+        pthread_mutex_lock(&d->irq_lock);
         d->crtc_status &= ~(v & CRTC_VBLANK_SAVE);
+        pthread_mutex_unlock(&d->irq_lock);
         break;
     case CP_RB_WPTR:
         if (!from_cp && !cp_pio(d)) /* the PIO queue has its own write pointer */
@@ -2227,11 +2233,15 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
         return irq_get_cntl(d);
     case GEN_INT_STATUS:
         return irq_read_status(d);
-    case CRTC_STATUS:
+    case CRTC_STATUS: {
         d->stats.vblank_reads++;
-        return d->crtc_status | (vline(d) >= (d->reg[CRTC_V_TOTAL_DISP / 4] >> 16 & 0xfff) + 1
-                                         ? CRTC_VBLANK_NOW
-                                         : 0); /* in blank while the CRTC_VLINE model is past the visible lines */
+        pthread_mutex_lock(&d->irq_lock);
+        uint32_t cs = d->crtc_status;
+        pthread_mutex_unlock(&d->irq_lock);
+        return cs | (vline(d) >= (d->reg[CRTC_V_TOTAL_DISP / 4] >> 16 & 0xfff) + 1
+                             ? CRTC_VBLANK_NOW
+                             : 0); /* in blank while the CRTC_VLINE model is past the visible lines */
+    }
     case CP_RB_RPTR:
         return d->reg[CP_RB_RPTR / 4];
     default:
@@ -4112,14 +4122,35 @@ static int publish_scanout(PtRadeon *d, int force) {
 /* CPU owner, about every millisecond: VBL, a CP waiting on a completion fence (or with packets left by its budget),
  * and at the display period the scanout publication. */
 static void service(PtRadeon *d, uint64_t guest_ns);
-/* The CPU owner does not wait behind a long CP hold (a GPU wait): it skips the tick and runs the guest; VBL is latched
- * from guest time and the CP wake, scanout publication follow on a later tick. Between packets the CP lets go (want). */
+/* Latches 60 Hz VBL under leaf irq_lock so VBL delivery never stalls when the CP thread holds d->lock. */
+static uint64_t latch_vblank(PtRadeon *d, uint64_t guest_ns) {
+    pthread_mutex_lock(&d->irq_lock);
+    uint64_t vb = d->vblank_ns;
+    if (guest_ns - vb >= 16666667u) {
+        vb = guest_ns - guest_ns % 16666667u;
+        d->vblank_ns = vb;
+        d->int_status |= INT_VBLANK;
+        d->crtc_status |= CRTC_VBLANK_SAVE;
+        uint32_t icntl = d->int_cntl;
+        irq_update_locked(d);
+        pthread_mutex_unlock(&d->irq_lock);
+        static unsigned shown;
+        if (icntl && shown++ < 4)
+            fprintf(stderr, "optics-frontend: vblank with GEN_INT_CNTL %08x\n", icntl);
+        return vb;
+    }
+    pthread_mutex_unlock(&d->irq_lock);
+    return vb;
+}
+/* The CPU owner does not wait behind a long CP hold (a GPU wait): it latches VBL under irq_lock, skips the rest of the
+ * tick and runs the guest; scanout publication and CP wake follow on a later tick. */
 uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
     if (!d)
         return UINT64_MAX;
+    uint64_t vb = latch_vblank(d, guest_ns);
     if (d->cp_async) {
         atomic_fetch_add_explicit(&d->want, 1, memory_order_relaxed);
-        int busy = try_take(d);
+        int busy = try_take_n(d, 256);
         atomic_fetch_sub_explicit(&d->want, 1, memory_order_relaxed);
         if (busy) {
             d->service_skips++; /* the caller's thread only */
@@ -4128,7 +4159,7 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
         drain_async_wptr(d);
     }
     service(d, guest_ns);
-    uint64_t next = d->vblank_ns + 16666667u, publish = d->published_ns + 16666667u;
+    uint64_t next = vb + 16666667u, publish = d->published_ns + 16666667u;
     if (publish > guest_ns && publish < next)
         next = publish;
     if (cp_pending(d) || d->engaged || d->frame_pending || rate_on())
@@ -4136,21 +4167,9 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
     leave(d);
     return next;
 }
-/* Periodic device work in guest time: 60 Hz vertical blank, interrupts, the CP, deferred completions. */
+/* Periodic device work in guest time: CP wake, deferred completions, and 60 Hz scanout publication. */
 static void service(PtRadeon *d, uint64_t guest_ns) {
     d->guest_ns = guest_ns;
-    if (guest_ns - d->vblank_ns >= 16666667u) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
-        d->vblank_ns = guest_ns - guest_ns % 16666667u;
-        pthread_mutex_lock(&d->irq_lock);
-        d->int_status |= INT_VBLANK;
-        uint32_t icntl = d->int_cntl;
-        irq_update_locked(d);
-        pthread_mutex_unlock(&d->irq_lock);
-        d->crtc_status |= CRTC_VBLANK_SAVE;
-        static unsigned shown;
-        if (icntl && shown++ < 4)
-            fprintf(stderr, "optics-frontend: vblank with GEN_INT_CNTL %08x\n", icntl);
-    }
     if (cp_pending(d)) {
         if (!d->cp_async)
             cp_run(d, 0);

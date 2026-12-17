@@ -64,7 +64,8 @@ typedef struct {
     /* Optional GPU-resident 2D blit into an already-owned 32-bit colour surface (copy or solid fill).
      * Returns 1 when executed on the GPU, 0 to fall back to the CPU 2D engine, -1 on fatal error. */
     int (*blit)(void *, PtRadeon *, uint64_t dst_gpu, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h,
-                int copy, uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy, const uint8_t fill_px[4]);
+                int copy, uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy, unsigned swap,
+                const uint8_t fill_px[4]);
 } OpticsExecutor;
 void optics_frontend_set_executor(const OpticsExecutor *);
 const OpticsExecutor *

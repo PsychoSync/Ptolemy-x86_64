@@ -1304,6 +1304,38 @@ static int vmx_translate_op4_body(X64Ctx *ctx, uint32_t in) {
         return 0;
     }
 
+    /* 128-bit whole-register bit shift: vsl (0x1c4) / vsr (0x2c4) by vB[15] & 7 */
+    if (xo == 0x1c4 || xo == 0x2c4) {
+        int xa = vr_read(ctx, (int)a);
+        int xb = vr_read(ctx, (int)breg);
+        int xd = vr_write(ctx, (int)d);
+        x64_movdqa_xx(b, X64_XMM1, xb);
+        x64_psrldq_imm(b, X64_XMM1, 12);
+        x64_movd_rx(b, X64_RCX, X64_XMM1);
+        x64_shr_ri32(b, X64_RCX, 24);
+        x64_and_ri32(b, X64_RCX, 7);
+        x64_movq_rx(b, X64_RAX, xa);
+        x64_bswap64(b, X64_RAX);
+        x64_movhlps_xx(b, X64_XMM0, xa);
+        x64_movq_rx(b, X64_RDX, X64_XMM0);
+        x64_bswap64(b, X64_RDX);
+        if (xo == 0x1c4) {
+            x64_shld_r64_cl(b, X64_RAX, X64_RDX);
+            x64_shl_cl64(b, X64_RDX);
+        } else {
+            x64_shrd_r64_cl(b, X64_RDX, X64_RAX);
+            x64_shr_cl64(b, X64_RAX);
+        }
+        x64_bswap64(b, X64_RAX);
+        x64_bswap64(b, X64_RDX);
+        x64_movq_xr(b, X64_XMM0, X64_RAX);
+        x64_movq_xr(b, X64_XMM1, X64_RDX);
+        x64_punpcklqdq_xx(b, X64_XMM0, X64_XMM1);
+        x64_movdqa_xx(b, xd, X64_XMM0);
+        ctx->insns++;
+        return 0;
+    }
+
     /* 8-bit Shifts & Rotates (vrlb/vslb/vsrb/vsrab): uniform shift count fast path, inline staged per-lane path if
      * heterogeneous */
     if ((xo & 63u) == 4u && lane == 0 &&

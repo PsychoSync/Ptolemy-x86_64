@@ -1768,6 +1768,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
         if (atomic_load_explicit(&vs->gflush_mask, memory_order_relaxed))
             arm_guest_flush(vs, sh);
         pt_smp_run_begin();
+    fast_reenter:;
         uint64_t t_run0 = prof ? mach_absolute_time() : 0;
         hv_return_t r = hv_vcpu_run_until(vs->vcpu, HV_DEADLINE_FOREVER);
         uint64_t t_exit0 = prof ? mach_absolute_time() : 0;
@@ -1780,12 +1781,56 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
         uint64_t id_r11 = 0;
         if (reason == VMX_REASON_VMCALL)
             hv_vcpu_read_register(vs->vcpu, HV_X86_R11, &id_r11);
-        pt_smp_run_end(reason == VMX_REASON_VMCALL && id_r11 == X64_VMCALL_EXIT);
 
         if (r != HV_SUCCESS) {
+            pt_smp_run_end(1);
             fprintf(stderr, "hvf_x86_64: hv_vcpu_run_until failed: 0x%x\n", r);
             exit(1);
         }
+        /* Fast CPU-private VMCALLs (touch only caller's own CPU struct): handle without acquiring global smp_lock. */
+        if (reason == VMX_REASON_VMCALL &&
+            (id_r11 == X64_VMCALL_FP_HELPER || id_r11 == X64_VMCALL_SGL2DBL || id_r11 == X64_VMCALL_DBL2SGL)) {
+            atomic_fetch_add(&st_vm_exits, 1);
+            atomic_fetch_add(&st_vmcalls, 1);
+            vs->mmio_burst = 0;
+            uint64_t rip = 0, ilen = 3;
+            hv_vcpu_read_register(vs->vcpu, HV_X86_RIP, &rip);
+            hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_RO_VMEXIT_INSTR_LEN, &ilen);
+            int vm_cat = PROF_VMCALL_OTHER;
+            if (id_r11 == X64_VMCALL_FP_HELPER) {
+                uint64_t insn = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RSI, &insn);
+                pt_x64_jit_fp_helper(c, (uint32_t)insn);
+                vm_cat = PROF_VMCALL_FP_HELPER;
+            } else if (id_r11 == X64_VMCALL_SGL2DBL) {
+                uint64_t w = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RDI, &w);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_sgl2dbl((uint32_t)w));
+                vm_cat = PROF_VMCALL_SGL2DBL;
+            } else {
+                uint64_t bval = 0;
+                hv_vcpu_read_register(vs->vcpu, HV_X86_RDI, &bval);
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_dbl2sgl(bval));
+                vm_cat = PROF_VMCALL_DBL2SGL;
+            }
+            hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
+            if (prof)
+                prof_record(vm_cat, t_exit0);
+            /* Re-enter guest without pt_smp_run_end/begin (still in SMP_RUN); drain_hvf_pending_tlbie needs smp_lock
+             * only if a peer queued a tlbie, in which case we fall through to normal lock acquisition. */
+            if (!atomic_load_explicit(&vs->pending_tlbie_all, memory_order_acquire) &&
+                !atomic_load_explicit(&vs->pending_tlbie_mask, memory_order_acquire) &&
+                !atomic_load_explicit(&vs->gflush_mask, memory_order_relaxed)) {
+                atomic_store_explicit(&vs->running, 1, memory_order_seq_cst);
+                if (!atomic_load_explicit(&vs->pending_tlbie_all, memory_order_seq_cst) &&
+                    !atomic_load_explicit(&vs->pending_tlbie_mask, memory_order_seq_cst))
+                    goto fast_reenter;
+                atomic_store_explicit(&vs->running, 0, memory_order_seq_cst);
+            }
+            pt_smp_run_end(0);
+            continue;
+        }
+        pt_smp_run_end(reason == VMX_REASON_VMCALL && id_r11 == X64_VMCALL_EXIT);
         atomic_fetch_add(&st_vm_exits, 1);
 
         if (reason == VMX_REASON_VMCALL) {

@@ -842,6 +842,13 @@ static inline void x64_shld_r32_cl(X64Buf *b, int dst, int src) {
     x64_modrm_rr(b, src, dst);
 }
 
+static inline void x64_shld_r64_cl(X64Buf *b, int dst, int src) {
+    x64_rex(b, 1, src, 0, dst);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xA5);
+    x64_modrm_rr(b, src, dst);
+}
+
 static inline void x64_shrd_r32_imm(X64Buf *b, int dst, int src, uint8_t imm) {
     x64_rex(b, 0, src, 0, dst);
     x64_emit8(b, 0x0F);
@@ -852,6 +859,13 @@ static inline void x64_shrd_r32_imm(X64Buf *b, int dst, int src, uint8_t imm) {
 
 static inline void x64_shrd_r32_cl(X64Buf *b, int dst, int src) {
     x64_rex(b, 0, src, 0, dst);
+    x64_emit8(b, 0x0F);
+    x64_emit8(b, 0xAD);
+    x64_modrm_rr(b, src, dst);
+}
+
+static inline void x64_shrd_r64_cl(X64Buf *b, int dst, int src) {
+    x64_rex(b, 1, src, 0, dst);
     x64_emit8(b, 0x0F);
     x64_emit8(b, 0xAD);
     x64_modrm_rr(b, src, dst);

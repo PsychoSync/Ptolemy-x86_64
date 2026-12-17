@@ -1234,6 +1234,53 @@ static void test_gpu_2d_blit(PtR2Renderer *r) {
     printf("discrete-metal: GPU 2D copyTexture + overlapping self-copy exact (16x16)\n");
 }
 
+#if defined(__x86_64__)
+static void test_exec_swapped_blit(void) {
+    static uint8_t ram[8192];
+    PtRadeonConfig cfg = {};
+    cfg.ram.bytes = ram;
+    cfg.ram.size = sizeof ram;
+    PtRadeon *d = nullptr;
+    assert(!pt_radeon_create(&d, &cfg));
+    void *x = m->create(d);
+    assert(x && m->blit);
+    const uint32_t fs[] = {0, 0, 0, 0, 0, 0, 0x400000, 0, 7u << 26, 1u << 24,
+                           (21u << 7) | (20u << 14), 9u | (17u << 7) | (16u << 14)};
+    constexpr unsigned W = 64, H = 64;
+    triangle(W, fs, 0x5010);
+    dr.cb_offset = 0x100000;
+    dr.color_mask = 15;
+    const char *why = nullptr;
+    assert(m->draw(x, d, &dr, &why) == OPTICS_EXEC_DONE);
+    /* Write a 16x16 big-endian ARGB32 patch into VRAM at 0x200000, then blit it with swap=2 into owned target at
+     * row offset 8 (dst_gpu = cb_offset + 8 * W * 4) and verify GPU-resident execution + exact pixel export. */
+    const uint32_t src_gpu = 0x200000;
+    uint8_t src_be[16 * 16 * 4];
+    for (unsigned i = 0; i < 16 * 16; i++) {
+        src_be[4 * i + 0] = 0xFF; /* A */
+        src_be[4 * i + 1] = 0x12; /* R */
+        src_be[4 * i + 2] = 0x34; /* G */
+        src_be[4 * i + 3] = 0x56; /* B */
+    }
+    assert(optics_frontend_gpu_write(d, src_gpu, src_be, sizeof src_be));
+    PtR2IoStats before = {}, after = {};
+    pt_r2_io_stats(optics_frontend_io(d), &before);
+    const uint8_t zero_px[4] = {0};
+    int handled = m->blit(x, d, dr.cb_offset + 8u * W * 4u, W * 4u, 4, 4, 16, 16, 1, src_gpu, 16 * 4, 0, 0, 2, zero_px);
+    pt_r2_io_stats(optics_frontend_io(d), &after);
+    assert(handled == 1);
+    assert(after.guard_calls == before.guard_calls); /* stayed GPU-resident: zero readback/unwatch/rewatch */
+    uint8_t out[W * H * 4];
+    finish(x, d, dr.cb_offset, out, sizeof out);
+    /* Pixel at (x=4, y=12) must hold little-endian BGRA (0x56, 0x34, 0x12, 0xFF) after 32-bit unswap. */
+    const uint8_t *p = &out[(12 * W + 4) * 4];
+    assert(p[0] == 0x56 && p[1] == 0x34 && p[2] == 0x12 && p[3] == 0xFF);
+    m->destroy(x, d);
+    pt_radeon_close(d);
+    printf("discrete-metal: executor GPU-resident swap=2 2D blit at row offset exact (0 extra guardCalls)\n");
+}
+#endif
+
 int main(void) {
     @autoreleasepool {
         setenv("OPTICS_INTERNAL", "1", 1);
@@ -1265,6 +1312,9 @@ int main(void) {
         [r close];
         test_3d_depth_scale_1x_vs_1_5x(dev);
         test_buffer_pool_and_profile(dev);
+#if defined(__x86_64__)
+        test_exec_swapped_blit();
+#endif
         puts("PASS: discrete GPU Metal smoke test (caps, ROP, R200, RGB565 unpack, MetalFX, depth growth, CMP/CND, scale 1x/1.5x, MSAA+ROP, buffer pool, gpu-geometry/scene 1x)");
         return 0;
     }
