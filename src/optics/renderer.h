@@ -208,7 +208,12 @@ typedef struct {
                             levels:(unsigned)levels
                              bytes:(const float *)rgba
                              error:(NSError **)error;
-/* Colour import of a guest surface into a single-sample target (same size); depth/stencil cleared. */
+/* Blit-copies a 1-level texture into a sub-rectangle of an initialized single-sample target (no readback). */
+- (BOOL)copyTexture:(PtR2Texture *)source
+                 to:(PtR2Target *)target
+                  x:(uint32_t)x
+                  y:(uint32_t)y
+              error:(NSError **)error;
 /* RB3D_AARESOLVE: the multisampled source resolved (control: RB3D_AARESOLVE_CTL), then a rectangle of it copied into a
  * single-sample target. */
 - (BOOL)resolve:(PtR2Target *)source

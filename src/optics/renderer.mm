@@ -2610,23 +2610,99 @@ void store_start(id<MTLDevice> device) {
     if (![self owner:error] || ![self valid:src ? src->lease : nil error:error] ||
         ![self valid:dst ? dst->lease : nil error:error])
         return NO;
-    if (src == dst || src->surface.samples.count != 1 || dst->surface.samples.count != 1 || !src->initialized ||
+    if (src->surface.samples.count != 1 || dst->surface.samples.count != 1 || !src->initialized ||
         !dst->initialized || !w || !h || sx > src.width || w > src.width - sx || sy > src.height ||
         h > src.height - sy || dx > dst.width || w > dst.width - dx || dy > dst.height || h > dst.height - dy)
         return fail(error, @"Copy needs two initialized single-sample targets and an in-bounds rectangle");
+    if (src == dst && sx == dx && sy == dy)
+        return YES;
     if (![self admit:0 error:error])
         return NO;
-    if (src->scale != PT_R2_SCALE_ONE || dst->scale != PT_R2_SCALE_ONE)
+    if (src->scale != PT_R2_SCALE_ONE || dst->scale != PT_R2_SCALE_ONE) {
+        if (src == dst)
+            return fail(error, @"Self-copy is only supported at native target scale");
         return [self copyScaled:src x:sx y:sy width:w height:h to:dst x:dx y:dy error:error];
+    }
     id<MTLTexture> from = src->surface.color;
     [self endRender:6];
     id<MTLBlitCommandEncoder> e = [_batch blitCommandEncoder];
     if (!e)
         return fail(error, @"Copy blit encoder failed");
+    if (src == dst) {
+        /* Same-target scroll/copy: stage through a private w x h scratch texture so overlapping rectangles are exact. */
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:from.pixelFormat
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        td.hazardTrackingMode = MTLHazardTrackingModeTracked;
+        id<MTLTexture> tmp = [_device newTextureWithDescriptor:td];
+        if (!tmp) {
+            [e endEncoding];
+            return fail(error, @"Self-copy scratch texture allocation failed");
+        }
+        [e copyFromTexture:from
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(sx, sy, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                        toTexture:tmp
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [e copyFromTexture:tmp
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                        toTexture:dst->surface.color
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(dx, dy, 0)];
+        [e endEncoding];
+        [_leases addObject:dst];
+        _jobs++;
+        return YES;
+    }
     [e copyFromTexture:from
                   sourceSlice:0
                   sourceLevel:0
                  sourceOrigin:MTLOriginMake(sx, sy, 0)
+                   sourceSize:MTLSizeMake(w, h, 1)
+                    toTexture:dst->surface.color
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(dx, dy, 0)];
+    [e endEncoding];
+    [_leases addObject:src];
+    [_leases addObject:dst];
+    _jobs++;
+    return YES;
+}
+- (BOOL)copyTexture:(PtR2Texture *)src
+                 to:(PtR2Target *)dst
+                  x:(uint32_t)dx
+                  y:(uint32_t)dy
+              error:(NSError **)error {
+    if (![self owner:error] || ![self valid:dst ? dst->lease : nil error:error] ||
+        ![self valid:src ? src->lease : nil error:error])
+        return NO;
+    id<MTLTexture> from = src->lease->texture;
+    uint32_t w = (uint32_t)from.width, h = (uint32_t)from.height;
+    if (dst->surface.samples.count != 1 || !dst->initialized || dst->scale != PT_R2_SCALE_ONE || !w || !h ||
+        dx > dst.width || w > dst.width - dx || dy > dst.height || h > dst.height - dy)
+        return fail(error, @"Sub-rectangle texture copy needs an initialized unscaled single-sample target and in-bounds rect");
+    if (![self admit:0 error:error] || ![self current:src error:error])
+        return NO;
+    [self endRender:6];
+    id<MTLBlitCommandEncoder> e = [_batch blitCommandEncoder];
+    if (!e)
+        return fail(error, @"Sub-rectangle texture copy blit encoder failed");
+    [e copyFromTexture:from
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
                    sourceSize:MTLSizeMake(w, h, 1)
                     toTexture:dst->surface.color
              destinationSlice:0

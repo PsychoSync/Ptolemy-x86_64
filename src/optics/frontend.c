@@ -203,7 +203,9 @@ struct PtRadeon {
     unsigned defer_head, defer_count;
     int held; /* the CP holds a completion packet (BUSY): counted once per packet as a fence wait */
     uint64_t guest_ns, frame_seq, epoch, published_ns, vblank_ns, vram_writes, published_writes;
-    uint32_t int_status, crtc_status;
+    pthread_mutex_t irq_lock; /* leaf lock (order: lock -> irq_lock) for GEN_INT_STATUS / GEN_INT_CNTL */
+    uint32_t int_status, int_cntl, crtc_status;
+    uint64_t vblank_reads_irq, vblank_acks_irq;
     int irq_level;
     pthread_mutex_t frame_lock;
     pthread_t owner;
@@ -241,6 +243,9 @@ struct PtRadeon {
     pthread_t cp;
     PtEvent cp_event;
     _Atomic unsigned want;
+    _Atomic uint64_t async_wptr_packed; /* bit 32 = pending, low 32 = WPTR written while CP holds lock */
+    _Atomic uint64_t rbbm_reads_async;
+    _Atomic int cp_running_a, cp_ring_fast;
     int cp_async, cp_quit, cp_kicked, cp_running, cp_sleeping;
     uint64_t cp_progress;
     _Atomic int draw_wait; /* a draw packet waits in the ring for its shader (run_draw), read by compile completions */
@@ -317,6 +322,14 @@ static void take(PtRadeon *d) {
     if (try_take(d))
         pthread_mutex_lock(&d->lock);
 }
+/* Drains any CP_RB_WPTR written atomically while the CP held d->lock. Caller holds d->lock. */
+static void drain_async_wptr(PtRadeon *d) {
+    uint64_t p = atomic_exchange_explicit(&d->async_wptr_packed, 0, memory_order_acq_rel);
+    if (p) {
+        d->reg[CP_RB_WPTR / 4] = (uint32_t)p;
+        d->cp_kicked = 1;
+    }
+}
 static uint64_t mono_ns(void);
 /* A device entry point, on any thread but the CP thread. light: an access that touches neither the executor nor the
  * CP's ring and stream, so it does not wait for a packet the CP left in a GPU wait (engaged). want stays up while the
@@ -351,6 +364,7 @@ static void enter_at(PtRadeon *d, uint32_t line, int light) {
                 d->lock_wait_max = t;
         }
     }
+    drain_async_wptr(d);
     atomic_fetch_sub_explicit(&d->want, 1, memory_order_relaxed);
 }
 #define enter(d) enter_at((d), __LINE__, 0)
@@ -379,12 +393,20 @@ static int cp_yield(PtRadeon *d) {
  * thread the device lock is released until optics_frontend_gpu_wait_end (returns 1): light entries run meanwhile, the
  * rest waits for the packet as before. Other threads keep the lock (the caller itself needs the result) and are counted.
  * OPTICS_GPU_WAIT_UNLOCK=0: the CP keeps the lock too (the behaviour before; diagnostic switch). */
-static int gpu_wait_unlock = -1;
+static _Atomic int gpu_wait_unlock = -1;
+static int gpu_wait_unlock_on(void) {
+    int v = atomic_load_explicit(&gpu_wait_unlock, memory_order_acquire);
+    if (v < 0) {
+        const char *e = getenv("OPTICS_GPU_WAIT_UNLOCK");
+        v = !e || atoi(e) != 0;
+        atomic_store_explicit(&gpu_wait_unlock, v, memory_order_release);
+    }
+    return v;
+}
 int optics_frontend_gpu_wait_begin(PtRadeon *d) {
-    if (gpu_wait_unlock < 0)
-        gpu_wait_unlock = !getenv("OPTICS_GPU_WAIT_UNLOCK") || atoi(getenv("OPTICS_GPU_WAIT_UNLOCK"));
+    int on = gpu_wait_unlock_on();
     d->gpu_wait_since = mono_ns();
-    if (!gpu_wait_unlock || !d->cp_async || !pthread_equal(pthread_self(), d->cp_self))
+    if (!on || !d->cp_async || !pthread_equal(pthread_self(), d->cp_self))
         return 0;
     d->engaged = 1;
     pthread_mutex_unlock(&d->lock);
@@ -1400,7 +1422,67 @@ static void blit(PtRadeon *d, int cp_rectangle) {
     if (copy)
         surface_gpu(d, soff, (gmc & 1) ? diag_src : def >> 30, 0, "a 2D source");
     surface_gpu(d, doff, (gmc & 2) ? diag_dst : def >> 30, DIAG_2D, "2D destination");
-    size_t row = (size_t)w * bpp, allocation = cp_rectangle ? row * h : row;
+    uint32_t color = rop == 0xff ? 0xffffffffu : rop == 0 ? 0 : d->reg[DP_BRUSH_FRGD_CLR / 4];
+    /* GPU-resident 2D blit fast path: keeps owned 32-bit targets (including scanout) on the GPU without readback. */
+    if (exec_ops.blit && bpp == 4 && !swap && !dswap && (!explicit_direction || (down && (direction & 1)))) {
+        uint8_t fill_px[4] = {0};
+        if (!copy) {
+            if (exact_2d() || d->r200) {
+                fill_px[0] = (uint8_t)color;
+                fill_px[1] = (uint8_t)(color >> 8);
+                fill_px[2] = (uint8_t)(color >> 16);
+                fill_px[3] = (uint8_t)(color >> 24);
+            } else {
+                fill_px[0] = (uint8_t)(color >> 24);
+                fill_px[1] = (uint8_t)(color >> 16);
+                fill_px[2] = (uint8_t)(color >> 8);
+                fill_px[3] = (uint8_t)color;
+            }
+        }
+        d->in_executor = 1;
+        int handled = exec_ops.blit(d->exec, d, doff, dpitch, dx, dy, w, h, copy, soff, spitch, sx, sy, fill_px);
+        d->in_executor = 0;
+        if (handled < 0) {
+            failed(d, "GPU 2D blit");
+            return;
+        }
+        if (handled > 0) {
+            d->stats.blit_bytes += (uint64_t)w * h * 4;
+            d->stats.blits++;
+            return;
+        }
+    }
+    size_t row = (size_t)w * bpp;
+    /* Hoist VRAM ownership/view sync out of the per-row loop for contiguous VRAM rectangles. */
+    uint64_t src_vram_base = 0, dst_vram_base = 0;
+    int src_in_vram = 0, dst_in_vram = 0;
+    if (copy && optics_frontend_vram_offset(d, soff, &src_vram_base)) {
+        uint32_t sy_min = (explicit_direction && !down) ? sy - (h - 1) : sy;
+        uint32_t sy_max = (explicit_direction && !down) ? sy : sy + (h - 1);
+        uint64_t lo = src_vram_base + (uint64_t)sy_min * spitch + (uint64_t)sx * bpp;
+        uint64_t hi = src_vram_base + (uint64_t)sy_max * spitch + (uint64_t)sx * bpp + row;
+        if (lo <= hi && hi <= d->vram_bytes) {
+            if (own_check(d, lo, hi - lo, 0)) {
+                blit_refused(d, "2D source export failed");
+                return;
+            }
+            src_in_vram = 1;
+        }
+    }
+    if (optics_frontend_vram_offset(d, doff, &dst_vram_base)) {
+        uint32_t dy_min = (explicit_direction && !down) ? dy - (h - 1) : dy;
+        uint32_t dy_max = (explicit_direction && !down) ? dy : dy + (h - 1);
+        uint64_t lo = dst_vram_base + (uint64_t)dy_min * dpitch + (uint64_t)dx * bpp;
+        uint64_t hi = dst_vram_base + (uint64_t)dy_max * dpitch + (uint64_t)dx * bpp + row;
+        if (lo <= hi && hi <= d->vram_bytes) {
+            if (own_check(d, lo, hi - lo, 1)) {
+                blit_refused(d, "2D destination export failed");
+                return;
+            }
+            dst_in_vram = 1;
+        }
+    }
+    size_t allocation = cp_rectangle ? row * h : row;
     if (allocation > (64u << 20)) {
         blit_refused(d, "2D rectangle snapshot exceeds budget");
         return;
@@ -1410,15 +1492,38 @@ static void blit(PtRadeon *d, int cp_rectangle) {
         blit_refused(d, "2D row allocation failed");
         return;
     }
-    if (cp_rectangle)
-        for (uint32_t y = 0; y < h; y++)
-            if (!gpu_copy(d, (uint64_t)soff + (uint64_t)(sy + y) * spitch + (uint64_t)sx * bpp, tmp + y * row, row,
-                          0)) {
+    if (cp_rectangle) {
+        for (uint32_t y = 0; y < h; y++) {
+            if (src_in_vram)
+                memcpy(tmp + y * row, d->vram + src_vram_base + (uint64_t)(sy + y) * spitch + (uint64_t)sx * bpp, row);
+            else if (!gpu_copy(d, (uint64_t)soff + (uint64_t)(sy + y) * spitch + (uint64_t)sx * bpp, tmp + y * row,
+                               row, 0)) {
                 free(tmp);
                 blit_refused(d, "CP rectangle source mapping failed");
                 return;
             }
-    uint32_t color = rop == 0xff ? 0xffffffffu : rop == 0 ? 0 : d->reg[DP_BRUSH_FRGD_CLR / 4];
+        }
+    } else if (!copy) {
+        for (uint32_t j = 0; j < w; j++) { /* brush colour is a register value; VRAM pixels are big-endian */
+            /* A Radeon 9000's fills land little-endian, as its 3D results do: Tiger's RV250 driver clears its colour
+             * targets with them and reads them back through a swapped region (u399: gl-features' clear colour). */
+            if (exact_2d() || d->r200)
+                for (unsigned byte = 0; byte < bpp; byte++)
+                    tmp[bpp * j + byte] = (uint8_t)(color >> (8 * byte));
+            else if (bpp == 4) {
+                tmp[4 * j] = (uint8_t)(color >> 24);
+                tmp[4 * j + 1] = (uint8_t)(color >> 16);
+                tmp[4 * j + 2] = (uint8_t)(color >> 8);
+                tmp[4 * j + 3] = (uint8_t)color;
+            } else if (bpp == 2) {
+                tmp[2 * j] = (uint8_t)(color >> 8);
+                tmp[2 * j + 1] = (uint8_t)color;
+            } else
+                tmp[j] = (uint8_t)color;
+        }
+        if (dswap)
+            optics_unswap(dswap, tmp, row);
+    }
     /* Overlap-safe order: copy rows bottom-up when the destination starts later in the same surface. */
     int up = copy && doff == soff && (dy > sy || (dy == sy && dx > sx));
     for (uint32_t k = 0; k < h; k++) {
@@ -1428,10 +1533,20 @@ static void blit(PtRadeon *d, int cp_rectangle) {
         if (copy) {
             uint32_t src_y = explicit_direction ? (down ? sy + k : sy - k) : sy + i;
             uint64_t src = (uint64_t)soff + (uint64_t)src_y * spitch + (uint64_t)sx * bpp;
-            if (!cp_rectangle && !gpu_copy(d, src, tmp, row, 0)) {
-                free(tmp);
-                blit_refused(d, "2D source mapping failed");
-                return;
+            if (!cp_rectangle) {
+                if (src_in_vram) {
+                    if (dst_in_vram && !swap && !dswap) {
+                        memmove(d->vram + dst_vram_base + (uint64_t)dst_y * dpitch + (uint64_t)dx * bpp,
+                                d->vram + src_vram_base + (uint64_t)src_y * spitch + (uint64_t)sx * bpp, row);
+                        d->stats.blit_bytes += row;
+                        continue;
+                    }
+                    memcpy(tmp, d->vram + src_vram_base + (uint64_t)src_y * spitch + (uint64_t)sx * bpp, row);
+                } else if (!gpu_copy(d, src, tmp, row, 0)) {
+                    free(tmp);
+                    blit_refused(d, "2D source mapping failed");
+                    return;
+                }
             }
             if (swap == 2)
                 optics_unswap(2, tmp, row);
@@ -1441,27 +1556,13 @@ static void blit(PtRadeon *d, int cp_rectangle) {
                     tmp[j] = tmp[j + 1];
                     tmp[j + 1] = t;
                 }
-        } else
-            for (uint32_t j = 0; j < w; j++) { /* brush colour is a register value; VRAM pixels are big-endian */
-                /* A Radeon 9000's fills land little-endian, as its 3D results do: Tiger's RV250 driver clears its colour
-                 * targets with them and reads them back through a swapped region (u399: gl-features' clear colour). */
-                if (exact_2d() || d->r200)
-                    for (unsigned byte = 0; byte < bpp; byte++)
-                        tmp[bpp * j + byte] = (uint8_t)(color >> (8 * byte));
-                else if (bpp == 4) {
-                    tmp[4 * j] = (uint8_t)(color >> 24);
-                    tmp[4 * j + 1] = (uint8_t)(color >> 16);
-                    tmp[4 * j + 2] = (uint8_t)(color >> 8);
-                    tmp[4 * j + 3] = (uint8_t)color;
-                } else if (bpp == 2) {
-                    tmp[2 * j] = (uint8_t)(color >> 8);
-                    tmp[2 * j + 1] = (uint8_t)color;
-                } else
-                    tmp[j] = (uint8_t)color;
-            }
-        if (dswap)
-            optics_unswap(dswap, tmp, row);
-        if (!gpu_copy(d, dst, tmp + (cp_rectangle ? i * row : 0), row, 1)) {
+            if (dswap)
+                optics_unswap(dswap, tmp, row);
+        }
+        if (dst_in_vram) {
+            memcpy(d->vram + dst_vram_base + (uint64_t)dst_y * dpitch + (uint64_t)dx * bpp,
+                   tmp + (cp_rectangle ? i * row : 0), row);
+        } else if (!gpu_copy(d, dst, tmp + (cp_rectangle ? i * row : 0), row, 1)) {
             free(tmp);
             blit_refused(d, "2D destination mapping failed");
             return;
@@ -1544,6 +1645,8 @@ static void pio_write(PtRadeon *d, uint32_t v) {
 /* The driver programmed CP_RB_CNTL, or changed between the ring and the PIO queue: (re)creates the command ring with
  * its new size and base. */
 static void rb_setup(PtRadeon *d) {
+    atomic_store_explicit(&d->cp_ring_fast, 0, memory_order_release);
+    atomic_store_explicit(&d->async_wptr_packed, 0, memory_order_relaxed);
     unsigned exponent = cp_pio(d) ? (unsigned)__builtin_ctz(PIO_WORDS) - 1 : d->reg[CP_RB_CNTL / 4] & 0x3f;
     if (d->ring_ready)
         pt_r2_ring_destroy(&d->ring);
@@ -1559,6 +1662,8 @@ static void rb_setup(PtRadeon *d) {
     if (!pt_r2_ring_init(&d->ring, words, 0, optics_ring_read, cp_execute, d)) {
         d->ring_ready = 1;
         d->ring_words = words;
+        if (d->cp_async && !cp_pio(d) && !d->cp_quit)
+            atomic_store_explicit(&d->cp_ring_fast, 1, memory_order_release);
     }
 }
 /* Writes the ring's read pointer to its write-back address, unless the driver turned that off. */
@@ -1587,14 +1692,44 @@ static void cp_kick(PtRadeon *d) {
     if (d->cp_sleeping)
         pt_event_signal(&d->cp_event);
 }
-/* Raises or lowers the interrupt line from the pending and enabled sources (VBLANK, VBLANK2, software). */
-static void irq_update(PtRadeon *d) {
-    int level = (d->int_status & d->reg[GEN_INT_CNTL / 4] & (INT_VBLANK | INT_VBLANK2 | INT_SW)) != 0;
+/* Raises or lowers the interrupt line from the pending and enabled sources (VBLANK, VBLANK2, software).
+ * Caller holds d->irq_lock. */
+static void irq_update_locked(PtRadeon *d) {
+    int level = (d->int_status & d->int_cntl & (INT_VBLANK | INT_VBLANK2 | INT_SW)) != 0;
     if (level != d->irq_level) {
         d->irq_level = level;
         if (d->config.irq)
             d->config.irq(d->config.irq_opaque, level);
     }
+}
+static uint32_t irq_get_cntl(PtRadeon *d) {
+    pthread_mutex_lock(&d->irq_lock);
+    uint32_t v = d->int_cntl;
+    pthread_mutex_unlock(&d->irq_lock);
+    return v;
+}
+static void irq_set_cntl(PtRadeon *d, uint32_t v) {
+    pthread_mutex_lock(&d->irq_lock);
+    d->int_cntl = v;
+    irq_update_locked(d);
+    pthread_mutex_unlock(&d->irq_lock);
+}
+static uint32_t irq_read_status(PtRadeon *d) {
+    pthread_mutex_lock(&d->irq_lock);
+    d->vblank_reads_irq++;
+    uint32_t v = d->int_status;
+    pthread_mutex_unlock(&d->irq_lock);
+    return v;
+}
+static void irq_write_status(PtRadeon *d, uint32_t v) {
+    pthread_mutex_lock(&d->irq_lock);
+    if (v & (INT_VBLANK | INT_VBLANK2))
+        d->vblank_acks_irq++;
+    d->int_status &= ~(v & (INT_VBLANK | INT_VBLANK2 | INT_SW));
+    if (v & INT_SW_FIRE)
+        d->int_status |= INT_SW;
+    irq_update_locked(d);
+    pthread_mutex_unlock(&d->irq_lock);
 }
 static void cp_run(PtRadeon *d, int kicked);
 static int cp_pending(const PtRadeon *d);
@@ -1866,8 +2001,7 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     else if (a == WAIT_UNTIL) {
         d->stats.wait_untils++;
         d->stats.wait_until_bits |= v;
-    } else if (a == GEN_INT_STATUS && (v & (INT_VBLANK | INT_VBLANK2)))
-        d->stats.vblank_acks++;
+    }
     if (d->r200 && a >= 0x1c00 && a < 0x5000 && d->reg[a / 4] != v && a != 0x2084 && !(a >= 0x2300 && a <= 0x24ac) &&
         !(a >= 0x20c8 && a < 0x2124 && (a - 0x20c4) % 12)) /* not VF_CNTL (the draw's key), vertex data, array addresses */
         optics_r200_changed(d->r200);
@@ -1890,13 +2024,10 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
         cp_writeback_rptr(d);
         break;
     case GEN_INT_CNTL:
-        irq_update(d);
+        irq_set_cntl(d, v);
         break;
     case GEN_INT_STATUS:
-        d->int_status &= ~(v & (INT_VBLANK | INT_VBLANK2 | INT_SW));
-        if (v & INT_SW_FIRE)
-            d->int_status |= INT_SW;
-        irq_update(d);
+        irq_write_status(d, v);
         break;
     case CRTC_STATUS:
         d->crtc_status &= ~(v & CRTC_VBLANK_SAVE);
@@ -2092,9 +2223,10 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
     case CRTC_VLINE_CRNT_VLINE:
         d->stats.vblank_reads++;
         return (uint32_t)vline(d) << 16;
+    case GEN_INT_CNTL:
+        return irq_get_cntl(d);
     case GEN_INT_STATUS:
-        d->stats.vblank_reads++;
-        return d->int_status;
+        return irq_read_status(d);
     case CRTC_STATUS:
         d->stats.vblank_reads++;
         return d->crtc_status | (vline(d) >= (d->reg[CRTC_V_TOTAL_DISP / 4] >> 16 & 0xfff) + 1
@@ -3401,9 +3533,15 @@ static void rate_tick(PtRadeon *d) {
             (unsigned long long)d->rate_slow, d->rate_slow_lock / 1e6, d->rate_slow_own / 1e6, d->rate_slow_at,
             (unsigned long long)d->rate_yields);
     /* the frame limiter's design data: what ends a frame in this guest, how often, and what the driver waits for */
+    uint64_t vb_acks = d->stats.vblank_acks, vb_reads = d->stats.vblank_reads;
+    pthread_mutex_lock(&d->irq_lock);
+    vb_acks += d->vblank_acks_irq;
+    vb_reads += d->vblank_reads_irq;
+    uint32_t int_cntl_snap = d->int_cntl;
+    pthread_mutex_unlock(&d->irq_lock);
     uint64_t swap[9] = {d->stats.frames,      d->stats.flips,       d->stats.screen_copies,
                         d->stats.target_changes, d->stats.wait_untils, d->stats.writebacks,
-                        d->stats.vblank_acks,  d->stats.vblank_reads, d->stats.ib_launches},
+                        vb_acks,  vb_reads, d->stats.ib_launches},
              ds[9];
     for (int i = 0; i < 9; i++) {
         ds[i] = swap[i] - d->rate_swap[i];
@@ -3416,7 +3554,7 @@ static void rate_tick(PtRadeon *d) {
             s, (unsigned long long)ds[0], (unsigned long long)ds[1], (unsigned long long)ds[2],
             d->stats.screen_copy_width, d->stats.screen_copy_height, (unsigned long long)ds[3],
             (unsigned long long)ds[4], d->stats.wait_until_bits, (unsigned long long)ds[5], (unsigned long long)ds[6],
-            (unsigned long long)ds[7], d->reg[GEN_INT_CNTL / 4], (unsigned long long)ds[8]);
+            (unsigned long long)ds[7], int_cntl_snap, (unsigned long long)ds[8]);
     d->stats.screen_copy_width = d->stats.screen_copy_height = d->stats.wait_until_bits = 0;
     d->rate_last = now;
     d->rate_cp = d->rate_build = d->rate_exec = d->rate_yields = 0;
@@ -3428,6 +3566,7 @@ static void rate_tick(PtRadeon *d) {
  * completions. */
 static void cp_run_body(PtRadeon *d, int kicked) {
     uint32_t rptr = d->ring.rptr;
+    drain_async_wptr(d);
     publish_completions(d);
     if (!d->ring_ready || d->ring_stalled || d->stats.failed)
         return;
@@ -3443,6 +3582,15 @@ static void cp_run_body(PtRadeon *d, int kicked) {
             return; /* reset or close meanwhile: nothing of the old run is touched again */
         if (!d->ring_ready)
             break; /* the ring was reprogrammed meanwhile */
+        if (atomic_load_explicit(&d->async_wptr_packed, memory_order_acquire)) {
+            drain_async_wptr(d);
+            kicked = 1;
+            if (pt_r2_ring_wptr(&d->ring, cp_pio(d) ? d->pio_wptr : d->reg[CP_RB_WPTR / 4] & (d->ring_words - 1))) {
+                d->ring_stalled = 1;
+                note(d, "WPTR %u beyond free ring space (rptr %u)", d->reg[CP_RB_WPTR / 4], d->ring.rptr);
+                return;
+            }
+        }
         if (d->stream) { /* an indirect buffer in progress completes before the next root packet */
             unsigned n;
             OpticsStreamResult r = optics_stream_pump(d->stream, slice, &n);
@@ -3476,7 +3624,7 @@ static void cp_run_body(PtRadeon *d, int kicked) {
 }
 /* Work for the CP: a WPTR write it has not seen, a held/deferred completion, ring words or an unfinished IB. */
 static int cp_pending(const PtRadeon *d) {
-    return d->cp_kicked || d->cp_wait ||
+    return d->cp_kicked || d->cp_wait || atomic_load_explicit(&d->async_wptr_packed, memory_order_acquire) != 0 ||
            (d->ring_ready && !d->ring_stalled && (d->ring.rptr != d->ring.wptr || optics_stream_pending(d->stream)));
 }
 /* Is the CP running or has it work left? RBBM_STATUS GUI_ACTIVE. */
@@ -3492,14 +3640,18 @@ static void *cp_main(void *o) {
     d->cp_self = pthread_self();
     while (!d->cp_quit) {
         uint64_t g = pt_event_generation(&d->cp_event), before = d->cp_progress;
+        drain_async_wptr(d);
         if (cp_pending(d)) {
             int kicked = d->cp_kicked;
             d->cp_kicked = 0;
             d->cp_running = 1;
+            atomic_store_explicit(&d->cp_running_a, 1, memory_order_release);
             cp_run(d, kicked);
+            atomic_store_explicit(&d->cp_running_a, 0, memory_order_release);
             d->cp_running = 0;
         }
-        if (d->cp_quit || (d->cp_progress != before && cp_pending(d)))
+        drain_async_wptr(d);
+        if (d->cp_quit || ((d->cp_progress != before || d->cp_kicked) && cp_pending(d)))
             continue;
         d->cp_sleeping = 1;
         pthread_mutex_unlock(&d->lock);
@@ -3563,7 +3715,7 @@ int pt_radeon_create(PtRadeon **out, const PtRadeonConfig *c) {
     d->reg[DP_WRITE_MASK / 4] = 0xffffffffu;
     d->epoch = 1;
     d->cp_at = mono_ns();
-    if (pthread_mutex_init(&d->frame_lock, NULL)) {
+    if (pthread_mutex_init(&d->frame_lock, NULL) || pthread_mutex_init(&d->irq_lock, NULL)) {
         pt_r2_timeline_destroy(d->tl);
         pt_r2_io_destroy(d->io);
         pt_r2_guard_destroy(d->guards);
@@ -3620,6 +3772,47 @@ int pt_radeon_mmio(PtRadeon *d, uint32_t off, uint8_t *b, unsigned n, int wr) {
     if (!d || !b || (n != 1 && n != 2 && n != 4) || off >= REG_BYTES || off + n > REG_BYTES || (off & 3) + n > 4)
         return EINVAL;
     uint32_t a = off & ~3u, shift = (off & 3) * 8;
+    /* Fast non-blocking MMIO paths when the CP thread is active (preserves OPTICS_GPU_WAIT_UNLOCK=0 negative control):
+     * - GEN_INT_STATUS / GEN_INT_CNTL use the leaf irq_lock (never blocked by CP draws/blits/readbacks).
+     * - CP_RB_WPTR publishes atomically to async_wptr_packed if the CP thread is currently holding d->lock.
+     * - RBBM_STATUS / WAIT_UNTIL reads report GUI_ACTIVE immediately while the CP thread is running. */
+    if (d->cp_async && gpu_wait_unlock_on() && n == 4 && !diag_on() && !optics_trace()) {
+        if (a == GEN_INT_STATUS) {
+            if (wr)
+                irq_write_status(d, rd32le(b));
+            else
+                wr32le(b, irq_read_status(d));
+            return 0;
+        }
+        if (a == GEN_INT_CNTL) {
+            if (wr)
+                irq_set_cntl(d, rd32le(b));
+            else
+                wr32le(b, irq_get_cntl(d));
+            return 0;
+        }
+        if (wr && a == CP_RB_WPTR) {
+            uint32_t v = rd32le(b);
+            if (!pthread_mutex_trylock(&d->lock)) {
+                drain_async_wptr(d);
+                reg_write(d, a, v, 0);
+                pthread_mutex_unlock(&d->lock);
+                return 0;
+            }
+            if (atomic_load_explicit(&d->cp_running_a, memory_order_acquire) &&
+                atomic_load_explicit(&d->cp_ring_fast, memory_order_acquire)) {
+                atomic_store_explicit(&d->async_wptr_packed, (UINT64_C(1) << 32) | v, memory_order_release);
+                pt_event_signal(&d->cp_event);
+                return 0;
+            }
+        }
+        if (!wr && (a == RBBM_STATUS || a == WAIT_UNTIL) &&
+            atomic_load_explicit(&d->cp_running_a, memory_order_acquire)) {
+            atomic_fetch_add_explicit(&d->rbbm_reads_async, 1, memory_order_relaxed);
+            wr32le(b, a == RBBM_STATUS ? 0x80000040u : 0u);
+            return 0;
+        }
+    }
     /* Light: every read (RBBM_STATUS reports busy from cp_running, no executor call, while the CP is engaged) and the
      * writes that only store, kick the CP or acknowledge interrupts. */
     enter_at(d, __LINE__, !wr || a == CP_RB_WPTR || a == GEN_INT_CNTL || a == GEN_INT_STATUS || a == CRTC_STATUS);
@@ -3932,6 +4125,7 @@ uint64_t pt_radeon_service(PtRadeon *d, uint64_t guest_ns) {
             d->service_skips++; /* the caller's thread only */
             return guest_ns + 1000000;
         }
+        drain_async_wptr(d);
     }
     service(d, guest_ns);
     uint64_t next = d->vblank_ns + 16666667u, publish = d->published_ns + 16666667u;
@@ -3947,12 +4141,15 @@ static void service(PtRadeon *d, uint64_t guest_ns) {
     d->guest_ns = guest_ns;
     if (guest_ns - d->vblank_ns >= 16666667u) { /* vertical blank at 60 Hz guest time: latch and raise when unmasked */
         d->vblank_ns = guest_ns - guest_ns % 16666667u;
+        pthread_mutex_lock(&d->irq_lock);
         d->int_status |= INT_VBLANK;
+        uint32_t icntl = d->int_cntl;
+        irq_update_locked(d);
+        pthread_mutex_unlock(&d->irq_lock);
         d->crtc_status |= CRTC_VBLANK_SAVE;
-        irq_update(d);
         static unsigned shown;
-        if (d->reg[GEN_INT_CNTL / 4] && shown++ < 4)
-            fprintf(stderr, "optics-frontend: vblank with GEN_INT_CNTL %08x\n", d->reg[GEN_INT_CNTL / 4]);
+        if (icntl && shown++ < 4)
+            fprintf(stderr, "optics-frontend: vblank with GEN_INT_CNTL %08x\n", icntl);
     }
     if (cp_pending(d)) {
         if (!d->cp_async)
@@ -4055,6 +4252,11 @@ void pt_radeon_stats(PtRadeon *d, FILE *f) {
         return;
     enter(d);
     OpticsFrontendStats s = d->stats;
+    s.rbbm_reads += atomic_load_explicit(&d->rbbm_reads_async, memory_order_relaxed);
+    pthread_mutex_lock(&d->irq_lock);
+    s.vblank_reads += d->vblank_reads_irq;
+    s.vblank_acks += d->vblank_acks_irq;
+    pthread_mutex_unlock(&d->irq_lock);
     int direct = d->direct;
     uint64_t pf = d->pace_frames, pt = d->pace_time, pm = d->pace_max, pb[7], lw = d->lock_waits, ln = d->lock_wait_ns,
              lm = d->lock_wait_max, sk = d->service_skips, gw[2][3];
@@ -4083,7 +4285,7 @@ void pt_radeon_stats(PtRadeon *d, FILE *f) {
             "GPU waits inside executor calls: the CP thread %llu (%.2f s, longest %.1f ms; the device lock %s), other "
             "threads %llu holding it (%.2f s, longest %.1f ms)\n",
             (unsigned long long)gw[0][0], gw[0][1] / 1e9, gw[0][2] / 1e6,
-            gpu_wait_unlock ? "released" : "held: OPTICS_GPU_WAIT_UNLOCK=0", (unsigned long long)gw[1][0], gw[1][1] / 1e9,
+            gpu_wait_unlock_on() ? "released" : "held: OPTICS_GPU_WAIT_UNLOCK=0", (unsigned long long)gw[1][0], gw[1][1] / 1e9,
             gw[1][2] / 1e6);
     fprintf(f,
             "CP thread over the session: running %.1f s (of it GPU waits %.1f s), waiting for a shader %.1f s, for a "
@@ -4170,6 +4372,8 @@ static int reset(PtRadeon *d) {
     if (d->ring_ready)
         pt_r2_ring_destroy(&d->ring);
     (void)pt_r2_timeline_reset(d->tl);
+    atomic_store_explicit(&d->cp_ring_fast, 0, memory_order_release);
+    atomic_store_explicit(&d->async_wptr_packed, 0, memory_order_relaxed);
     d->issued = 0;
     d->defer_head = d->defer_count = 0;
     d->held = 0;
@@ -4179,6 +4383,11 @@ static int reset(PtRadeon *d) {
     d->cp_kicked = 0;
     d->ring_stalled = 0;
     d->frame_pending = 0;
+    pthread_mutex_lock(&d->irq_lock);
+    d->int_status = 0;
+    d->int_cntl = 0;
+    irq_update_locked(d);
+    pthread_mutex_unlock(&d->irq_lock);
     if (d->stream)
         optics_stream_reset(d->stream);
     optics_r300_state_reset(d->r300);
@@ -4247,6 +4456,7 @@ void pt_radeon_close(PtRadeon *d) {
         return;
     if (d->cp_async) { /* the CP thread stops between two packets; from here on the caller is the only owner */
         enter(d);
+        atomic_store_explicit(&d->cp_ring_fast, 0, memory_order_release);
         d->cp_quit = 1;
         leave(d);
         pt_event_signal(&d->cp_event);
@@ -4281,6 +4491,7 @@ void pt_radeon_close(PtRadeon *d) {
         slot_free(&d->slot[i]);
     if (d->ring_ready)
         pt_r2_ring_destroy(&d->ring);
+    pthread_mutex_destroy(&d->irq_lock);
     pthread_mutex_destroy(&d->frame_lock);
     optics_stream_destroy(d->stream);
     optics_r300_state_destroy(d->r300);
@@ -4293,8 +4504,15 @@ void pt_radeon_close(PtRadeon *d) {
     free(d);
 }
 void optics_frontend_stats(const PtRadeon *d, OpticsFrontendStats *s) {
-    if (d && s)
+    if (d && s) {
+        PtRadeon *m = (PtRadeon *)d;
         *s = d->stats;
+        s->rbbm_reads += atomic_load_explicit(&m->rbbm_reads_async, memory_order_relaxed);
+        pthread_mutex_lock(&m->irq_lock);
+        s->vblank_reads += d->vblank_reads_irq;
+        s->vblank_acks += d->vblank_acks_irq;
+        pthread_mutex_unlock(&m->irq_lock);
+    }
 }
 void optics_frontend_cpu_vram(const PtRadeon *d, uint64_t *accesses, uint64_t *bytes) {
     *accesses = d ? d->stats.cpu_vram_accesses : 0;

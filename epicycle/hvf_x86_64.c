@@ -24,7 +24,7 @@ enum {
 };
 
 #define X64_HV_ENG_GPA    0x0000000400000000ULL /* 16 GiB: cleanly above low 4 GiB PPC EA window */
-#define X64_HV_ENG_SIZE   0x10000000u           /* 256 MiB */
+#define X64_HV_ENG_SIZE   0x28000000u           /* 640 MiB (fits within one 2 MiB-page PD = 1 GiB) */
 #define ENG_GDT_OFF       0x00000000u
 #define ENG_TSS_OFF       0x00000100u
 #define ENG_PD_OFF        0x00001000u
@@ -32,23 +32,25 @@ enum {
 #define ENG_STACK_STRIDE  0x00008000u
 #define ENG_CPU_OFF       0x00020000u           /* 128 KiB per CPU */
 #define ENG_CPU_STRIDE    0x00020000u
-#define ENG_SHARED_OFF    0x00060000u           /* 128 KiB per CPU (L1 + CR3 slots + VMX consts) */
-#define ENG_SHARED_STRIDE 0x00020000u
-#define ENG_L2_OFF        0x00100000u           /* 1 MiB private 2-way L2 jump cache per CPU */
-#define ENG_L2_STRIDE     0x00100000u
+#define ENG_SHARED_OFF    0x00060000u           /* 256 KiB per CPU (8192-entry L1 + CR3 slots + VMX consts) */
+#define ENG_SHARED_STRIDE 0x00040000u
+#define ENG_L2_OFF        0x00100000u           /* 4 MiB private 4-way L2 jump cache per CPU */
+#define ENG_L2_STRIDE     0x00400000u
 #define ENG_L2_SIZE       ((size_t)X64_L2_SETS * X64_L2_WAYS * sizeof(X64L2Entry))
-#define ENG_CODE_OFF      0x00400000u           /* 192 MiB shared JIT cache */
-#define ENG_CODE_SIZE     0x0C000000u
-#define ENG_POOL_OFF      0x0C400000u           /* 60 MiB shadow PT pools (30 MiB per CPU) */
+#define ENG_CODE_OFF      0x01000000u           /* 512 MiB shared JIT cache */
+#define ENG_CODE_SIZE     0x20000000u
+#define ENG_POOL_OFF      0x21000000u           /* 60 MiB shadow PT pools (30 MiB per CPU) */
 
 _Static_assert(sizeof(CPU) <= ENG_CPU_STRIDE, "CPU exceeds HVF slot");
 _Static_assert(X64_HV_DR1_SLOTS <= 64, "vs_ok is a 64-bit mask");
 _Static_assert(2 * (1 + X64_HV_DR1_SLOTS) + 2 <= X64_HV_POOL_PAGES_PER_CPU, "no room for roots and first fill");
+_Static_assert(ENG_SHARED_OFF + PT_SMP_MAX * ENG_SHARED_STRIDE <= ENG_L2_OFF, "shared overlaps L2");
 _Static_assert(ENG_L2_SIZE <= ENG_L2_STRIDE, "L2 exceeds per-CPU stride");
 _Static_assert(ENG_L2_OFF + PT_SMP_MAX * ENG_L2_STRIDE <= ENG_CODE_OFF, "L2 overlaps JIT cache");
 _Static_assert(ENG_CODE_OFF + ENG_CODE_SIZE == ENG_POOL_OFF, "code/pool layout mismatch");
 _Static_assert(ENG_POOL_OFF + (size_t)PT_SMP_MAX * (size_t)X64_HV_POOL_PAGES_PER_CPU * 4096u <= X64_HV_ENG_SIZE,
                "HVF engine layout overflow");
+_Static_assert(X64_HV_ENG_SIZE / (2u << 20) <= 512u, "HVF engine exceeds single 2 MiB-page PD");
 
 #define PTE_P  (1ULL << 0)
 #define PTE_W  (1ULL << 1)

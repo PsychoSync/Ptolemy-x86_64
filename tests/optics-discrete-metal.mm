@@ -1200,6 +1200,40 @@ static void test_antiochus_geometry_and_scene_1x(PtR2Renderer *r) {
            maxOffErr);
 }
 
+static void test_gpu_2d_blit(PtR2Renderer *r) {
+    NSError *e = nil;
+    PtR2Target *t = [r targetWidth:64 height:64 samples:(PtR2MsaaInput){} error:&e];
+    assert(t && [r clear:t color:MTLClearColorMake(0, 0, 1, 1) depth:1 error:&e]);
+    uint8_t patch[16 * 16 * 4];
+    for (unsigned y = 0; y < 16; y++)
+        for (unsigned x = 0; x < 16; x++) {
+            size_t o = (y * 16 + x) * 4;
+            patch[o + 0] = (uint8_t)(x * 16);
+            patch[o + 1] = (uint8_t)(y * 16);
+            patch[o + 2] = 0x55;
+            patch[o + 3] = 0xFF;
+        }
+    OpticsPixelLayout rgba = {OPTICS_PIXEL_RGBA8, {0, 1, 2, 3}};
+    PtR2Texture *tex = [r textureWidth:16 height:16 bytes:patch rowBytes:16 * 4 layout:rgba error:&e];
+    assert(tex && [r copyTexture:tex to:t x:8 y:12 error:&e]);
+    /* Overlapping self-copy (scroll down-right by 4,4): must preserve original (8..23, 12..27) content cleanly. */
+    assert([r copy:t x:8 y:12 width:16 height:16 to:t x:12 y:16 error:&e]);
+    std::vector<uint8_t> px = read_target(r, t);
+    /* Corner outside blit stays blue (0,0,255,255). */
+    const uint8_t *bg = &px[(2 * 64 + 2) * 4];
+    assert(bg[0] == 0 && bg[1] == 0 && bg[2] == 255 && bg[3] == 255);
+    /* Top-left of original patch (8,12) untouched by destination (12..27, 16..31): patch(0,0) = (0,0,0x55,0xFF). */
+    const uint8_t *orig = &px[(12 * 64 + 8) * 4];
+    assert(orig[0] == 0 && orig[1] == 0 && orig[2] == 0x55 && orig[3] == 0xFF);
+    /* Destination (12+x, 16+y) matches patch(x, y) across all 16x16 pixels despite overlap. */
+    for (unsigned y = 0; y < 16; y++)
+        for (unsigned x = 0; x < 16; x++) {
+            const uint8_t *p = &px[((16 + y) * 64 + (12 + x)) * 4];
+            assert(p[0] == (uint8_t)(x * 16) && p[1] == (uint8_t)(y * 16) && p[2] == 0x55 && p[3] == 0xFF);
+        }
+    printf("discrete-metal: GPU 2D copyTexture + overlapping self-copy exact (16x16)\n");
+}
+
 int main(void) {
     @autoreleasepool {
         setenv("OPTICS_INTERNAL", "1", 1);
@@ -1226,6 +1260,7 @@ int main(void) {
         test_depth_growth_and_readback(r);
         test_r300_conditional_stripes(r);
         test_msaa_resolve_and_rop(r, dev);
+        test_gpu_2d_blit(r);
         test_antiochus_geometry_and_scene_1x(r);
         [r close];
         test_3d_depth_scale_1x_vs_1_5x(dev);

@@ -712,7 +712,7 @@ struct Exec {
         return r;
     }
     /* A dirty surface's colour back to VRAM. false: the bytes in VRAM are not current (the surface stays dirty). */
-    bool write_back(Surface &s) {
+    bool write_back(Surface &s, bool rewatch = true) {
         if (!s.dirty)
             return true;
         if (broken)
@@ -768,7 +768,8 @@ struct Exec {
         stats_writebacks++;
         invalidate(s.start, s.end);
         s.dirty = false;
-        (void)watch(s.watch, s.start, s.end - s.start); /* if this fails, materialize drops the unwatched surface */
+        if (rewatch)
+            (void)watch(s.watch, s.start, s.end - s.start); /* if this fails, materialize drops the unwatched surface */
         if (rate) {
             static uint64_t n, a, b, c, d, q;
             n++;
@@ -1188,7 +1189,7 @@ struct Exec {
                 }
                 bool ok;
                 @autoreleasepool {
-                    ok = apply_clear(owned[i]) && write_back(owned[i]);
+                    ok = apply_clear(owned[i]) && write_back(owned[i], !write);
                 }
                 if (!ok)
                     return -1; /* VRAM is not current: the surface keeps the only current version */
@@ -1396,7 +1397,7 @@ struct Exec {
             e = nil;
             drop_cache();
             while (!owned.empty()) {
-                if (!write_back(owned.front())) {
+                if (!write_back(owned.front(), false)) {
                     *code = failhard(why, "export for resident budget", nil);
                     return nullptr;
                 }
@@ -1434,8 +1435,8 @@ struct Exec {
                 pending.erase(pending.begin() + i);
             } else
                 i++;
-        if (owned.size() >= 16) {
-            if (!write_back(owned.front())) {
+        if (owned.size() >= 32) {
+            if (!write_back(owned.front(), false)) {
                 *code = failhard(why, "export of an evicted surface", nil);
                 return nullptr;
             }
@@ -1771,7 +1772,7 @@ struct Exec {
                     }
                     bool ok;
                     @autoreleasepool {
-                        ok = apply_clear(owned[i]) && write_back(owned[i]);
+                        ok = apply_clear(owned[i]) && write_back(owned[i], false);
                     }
                     if (!ok) {
                         *code = failhard(why, "colour export before its VRAM becomes depth", nil);
@@ -1920,7 +1921,7 @@ struct Exec {
          * frame waits for the GPU and copies VRAM on the CPU thread, ~3 ms a frame (t872). [start, start + line * h) is the
          * buffer the CRTC shows, so the taller surface covers no other VRAM object. At most one growth per 500 ms: a CPU
          * write into the shown buffer drops the surface (materialize), and a guest that does so every frame stays here. */
-        if (!s && part && now() - grown_at >= 500 * NSEC_PER_MSEC) {
+        if (!s && part && now() - grown_at >= 100 * NSEC_PER_MSEC) {
             const char *why = nullptr;
             int code = 0;
             grown_at = now();
@@ -1948,10 +1949,182 @@ struct Exec {
         commit(&e);
         return OPTICS_FRAME_PENDING;
     }
+    /* GPU-resident 2D blit into an already-owned 32-bit colour surface (avoids readback + native scanout drop).
+     * Returns 1 when executed on the GPU, 0 to fall back to the CPU 2D engine, -1 on fatal error. */
+    int blit(uint64_t dst_gpu, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, int copy,
+             uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy, const uint8_t fill_px[4]) {
+        if (broken || !renderer || !w || !h || dpitch < 4)
+            return 0;
+        Surface *dst_s = nullptr;
+        for (auto &s : owned)
+            if (s.gpu == dst_gpu && (uint64_t)s.width * 4 == dpitch && s.fmt == 6 && s.aa == 1 &&
+                s.target.scale == PT_R2_SCALE_ONE && (!s.sel || s.sel == 0x1b) && dx <= s.width &&
+                w <= s.width - dx && dy <= s.height && h <= s.height - dy) {
+                dst_s = &s;
+                break;
+            }
+        if (!dst_s)
+            return 0;
+        uint64_t dst_lo = dst_s->start + (uint64_t)dy * dpitch + (uint64_t)dx * 4;
+        uint64_t dst_hi = dst_s->start + (uint64_t)(dy + h - 1) * dpitch + (uint64_t)(dx + w) * 4;
+        for (auto &z : depths)
+            if (z.start < dst_hi && dst_lo < z.end)
+                return 0;
+        for (auto &s : owned)
+            if (s.zwatch.id && s.zstart < dst_hi && dst_lo < s.zend)
+                return 0;
+        NSError *e = nil;
+        if (copy) {
+            Surface *src_s = nullptr;
+            for (auto &s : owned)
+                if (s.gpu == src_gpu && (uint64_t)s.width * 4 == spitch && s.fmt == 6 && s.aa == 1 &&
+                    s.target.scale == PT_R2_SCALE_ONE && s.sel == dst_s->sel && sx <= s.width &&
+                    w <= s.width - sx && sy <= s.height && h <= s.height - sy) {
+                    src_s = &s;
+                    break;
+                }
+            if (src_s) {
+                if (!apply_clear(*src_s) || (src_s != dst_s && !apply_clear(*dst_s)))
+                    return -1;
+                BOOL ok = retry(
+                        [&] {
+                            return owner.on([&] {
+                                return [renderer copy:src_s->target
+                                                    x:sx
+                                                    y:sy
+                                                width:w
+                                               height:h
+                                                   to:dst_s->target
+                                                    x:dx
+                                                    y:dy
+                                                error:&e];
+                            });
+                        },
+                        &e);
+                if (!ok) {
+                    NSLog(@"optics-frontend: GPU 2D surface copy failed: %@", e.localizedDescription);
+                    return 0;
+                }
+                if (!touch_rows(*dst_s, dy, dy + h))
+                    return -1;
+                invalidate(dst_lo, dst_hi);
+                (void)optics_frontend_job(dev);
+                return 1;
+            }
+            if ((uint64_t)w * h * 4 > (8u << 20))
+                return 0;
+            uint64_t src_vram = 0;
+            if (optics_frontend_vram_offset(dev, src_gpu, &src_vram)) {
+                uint64_t slo = src_vram + (uint64_t)sy * spitch + (uint64_t)sx * 4;
+                uint64_t shi = src_vram + (uint64_t)(sy + h - 1) * spitch + (uint64_t)(sx + w) * 4;
+                for (auto &s : owned)
+                    if (s.start < shi && slo < s.end)
+                        return 0;
+                for (auto &z : depths)
+                    if (z.start < shi && slo < z.end)
+                        return 0;
+            }
+            size_t row = (size_t)w * 4;
+            std::vector<uint8_t> pixels(row * h);
+            busy = true;
+            int got = 1;
+            for (uint32_t y = 0; y < h && got; y++)
+                got = optics_frontend_gpu_read(dev, src_gpu + (uint64_t)(sy + y) * spitch + (uint64_t)sx * 4,
+                                               pixels.data() + y * row, row);
+            busy = false;
+            if (!got)
+                return 0;
+            if (!apply_clear(*dst_s))
+                return -1;
+            OpticsPixelLayout l = colour_layout(6, dst_s->sel);
+            PtR2Texture *tex = retry(
+                    [&] {
+                        return owner.on([&] {
+                            return [renderer textureWidth:w
+                                                   height:h
+                                                    bytes:pixels.data()
+                                                 rowBytes:row
+                                                   layout:l
+                                                    error:&e];
+                        });
+                    },
+                    &e);
+            if (!tex)
+                return 0;
+            BOOL ok = retry(
+                    [&] {
+                        return owner.on([&] { return [renderer copyTexture:tex to:dst_s->target x:dx y:dy error:&e]; });
+                    },
+                    &e);
+            if (!ok)
+                return 0;
+            if (!touch_rows(*dst_s, dy, dy + h))
+                return -1;
+            invalidate(dst_lo, dst_hi);
+            (void)optics_frontend_job(dev);
+            return 1;
+        }
+        /* Solid 32-bit fill onto an owned surface */
+        if (dx == 0 && dy == 0 && w == dst_s->width && h == dst_s->height) {
+            uint8_t q[4];
+            if (!optics_pixel_reference(colour_layout(6, dst_s->sel), fill_px, q))
+                return 0;
+            MTLClearColor col = MTLClearColorMake(q[0] / 255.0, q[1] / 255.0, q[2] / 255.0, q[3] / 255.0);
+            BOOL ok = retry(
+                    [&] {
+                        return owner.on([&] {
+                            return [renderer clear:dst_s->target mask:1 color:col depth:1 stencil:0 error:&e];
+                        });
+                    },
+                    &e);
+            if (!ok)
+                return 0;
+            dst_s->clear = 0;
+            if (!touch_rows(*dst_s, 0, h))
+                return -1;
+            invalidate(dst_lo, dst_hi);
+            (void)optics_frontend_job(dev);
+            return 1;
+        }
+        if ((uint64_t)w * h * 4 > (4u << 20))
+            return 0;
+        if (!apply_clear(*dst_s))
+            return -1;
+        size_t row = (size_t)w * 4;
+        std::vector<uint8_t> pixels(row * h);
+        for (size_t i = 0; i < pixels.size(); i += 4)
+            memcpy(&pixels[i], fill_px, 4);
+        OpticsPixelLayout l = colour_layout(6, dst_s->sel);
+        PtR2Texture *tex = retry(
+                [&] {
+                    return owner.on([&] {
+                        return [renderer textureWidth:w
+                                               height:h
+                                                bytes:pixels.data()
+                                             rowBytes:row
+                                               layout:l
+                                                error:&e];
+                    });
+                },
+                &e);
+        if (!tex)
+            return 0;
+        BOOL ok = retry(
+                [&] { return owner.on([&] { return [renderer copyTexture:tex to:dst_s->target x:dx y:dy error:&e]; }); },
+                &e);
+        if (!ok)
+            return 0;
+        if (!touch_rows(*dst_s, dy, dy + h))
+            return -1;
+        invalidate(dst_lo, dst_hi);
+        (void)optics_frontend_job(dev);
+        return 1;
+    }
+
     int reset() { /* device reset: VRAM gets every GPU result, then the old run's resources and epoch end */
         int r = 0;
         for (auto &s : owned) {
-            if (!(apply_clear(s) && write_back(s)))
+            if (!(apply_clear(s) && write_back(s, false)))
                 r = -1;
             forget(s);
         }
@@ -3295,8 +3468,18 @@ static int x_compiling(void *o) {
     Exec *x = (Exec *)o;
     return x && x->renderer && [x->renderer librariesCompiling];
 } /* the CP thread, as draw */
+static int x_blit(void *o, PtRadeon *, uint64_t dst_gpu, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t w,
+                  uint32_t h, int copy, uint64_t src_gpu, uint32_t spitch, uint32_t sx, uint32_t sy,
+                  const uint8_t fill_px[4]) {
+    int r;
+    @autoreleasepool {
+        r = at(o)->blit(dst_gpu, dpitch, dx, dy, w, h, copy, src_gpu, spitch, sx, sy, fill_px);
+    }
+    return r;
+}
 static const OpticsExecutor table = {x_create, x_destroy, x_reset,         x_draw, x_materialize, x_clear, x_fence,
-                                     x_poll,   x_frame,   x_frame_release, x_dump, x_status,      x_query, x_compiling};
+                                     x_poll,   x_frame,   x_frame_release, x_dump, x_status,      x_query, x_compiling,
+                                     x_blit};
 const OpticsExecutor *optics_metal_executor(void) {
     return &table;
 }
