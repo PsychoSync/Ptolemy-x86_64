@@ -54,16 +54,16 @@ static inline __attribute__((always_inline)) uint32_t xlate(CPU *c, uint32_t ea,
                 return 0x10000000u;
             unsigned pp = t->lo & 3;
             int read = !(key && !pp), write = key ? pp == 2 : pp != 3;
-            if (touch)
+            if (touch > 0)
                 c->tlb_lru[fetch][set] = way ^ 1;
             if (!read || (st && !write))
                 return prot;
             if (st && !(t->lo & 0x80)) {
-                if (c->spr[1008] & HID0_STEN)
+                if (touch > 0 && c->spr[1008] & HID0_STEN)
                     return PT_TLB_MISS | PT_TLB_CHANGED;
                 break; /* Hardware reload obtains/updates C from the HTAB. */
             }
-            if (!touch && (!(t->lo & 0x100) || (st && !(t->lo & 0x80))))
+            if (touch < 0 && (!(t->lo & 0x100) || (st && !(t->lo & 0x80))))
                 return PT_TLB_MISS;
             *ra = (t->lo & 0xfffff000) | (ea & 4095);
             *wr = write && (t->lo & 0x80);
@@ -88,10 +88,10 @@ static inline __attribute__((always_inline)) uint32_t xlate(CPU *c, uint32_t ea,
             int r_ok = !(key && pp == 0), w_ok = key ? pp == 2 : pp != 3;
             if (!r_ok || (st && !w_ok))
                 return prot; // a fetch is checked as a read
-            if (!touch && (!(w1 & 0x100) || (st && !(w1 & 0x80))))
+            if (touch < 0 && (!(w1 & 0x100) || (st && !(w1 & 0x80))))
                 continue;
             uint32_t n1 = w1 | 0x100 | (st ? 0x80 : 0); // R, C
-            if (touch && n1 != w1) { /* only these bits: another CPU's kernel may be changing the word's other bits */
+            if (touch > 0 && n1 != w1) { /* only these bits: another CPU's kernel may be changing the word's other bits */
                 uint8_t *write_pte = pmem_write(c, pteg + 8 * k + 4, 4);
                 if (write_pte)
                     __atomic_fetch_or((uint32_t *)write_pte, __builtin_bswap32(n1 ^ w1), __ATOMIC_SEQ_CST);
@@ -110,7 +110,7 @@ uint32_t pt_xlate(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
 }
 
 uint32_t pt_xlate_probe(CPU *c, uint32_t ea, int acc, int pr, uint32_t *ra, int *wr) {
-    return xlate(c, ea, acc, pr, ra, wr, 0);
+    return xlate(c, ea, acc, pr, ra, wr, -1);
 }
 
 static int xl(CPU *c, uint32_t ea, int st, uint32_t *ra) { // EA -> RA for data; 1 = DSI delivered
