@@ -199,15 +199,6 @@ typedef struct {
     int8_t loop_vr_guest[X64_VR_CACHE_SLOTS];
     uint8_t loop_vr_dirty[X64_VR_CACHE_SLOTS];
     uint8_t loop_xmm_is_fpr;
-    int super_active;
-    uint32_t super_target;
-    uint32_t super_insns;
-    size_t super_jmp;
-    uint8_t super_guest[6];
-    uint8_t super_dirty[6];
-    int8_t super_vr_guest[X64_VR_CACHE_SLOTS];
-    uint8_t super_vr_dirty[X64_VR_CACHE_SLOTS];
-    uint8_t super_xmm_is_fpr;
     /* code position right after a cmp/Rc=1 CR store whose signed CR value is still live in RAX */
     const uint8_t *cr_rax_pos;
     int cr_rax_f;
@@ -290,7 +281,6 @@ static int jit_inited = 0;
 static int maxblk = X64_DEFAULT_MAXBLK;
 static int nolink = 0;
 static int loop_on = 1;
-static int super_on = 1;
 static int64_t hvf_budget = X64_HVF_BUDGET;
 
 static void ras_clear_shared(X64SharedArea *sh) {
@@ -1066,9 +1056,6 @@ static void init_jit(void) {
         int v = atoi(mb);
         maxblk = v < 1 ? 1 : (v > 256 ? 256 : v);
     }
-    const char *super = getenv("PT_X64_SUPER");
-    if (super && *super)
-        super_on = *super == '0' ? 0 : 1;
     const char *hb = getenv("PT_X64_HVF_BUDGET");
     if (hb && *hb) {
         int64_t v = atoll(hb);
@@ -2521,61 +2508,6 @@ static int emit_loop_backedge(X64Ctx *ctx, uint32_t done) {
     st->exit_why = X64_EXIT_BUDGET;
     ctx->loop_seen++;
     return 0;
-}
-
-static int super_skip_body_ok(const uint8_t *page_host, uint32_t pc, uint32_t bytes) {
-    for (uint32_t off = 4; off < bytes; off += 4) {
-        uint32_t in = x64_be32(page_host + (((pc + off) & 0xFFFu)));
-        int op = in >> 26;
-        if (op == 3 || op == 16 || op == 17 || op == 18 || op == 19)
-            return 0;
-    }
-    return 1;
-}
-
-static int super_skip_start(X64Ctx *ctx, const uint8_t *page_host, uint32_t pc, uint32_t tgt, int remaining) {
-    uint32_t bytes = tgt - pc;
-    if (!super_on || nolink || maxblk == 1 || ctx->super_active || bytes < 8 || bytes > 24 || (bytes & 3) ||
-        ((pc ^ tgt) >> 12) || remaining <= (int)(bytes / 4))
-        return 0;
-    if (!super_skip_body_ok(page_host, pc, bytes))
-        return 0;
-    rc_snapshot_take(ctx, ctx->super_guest, ctx->super_dirty);
-    vr_snapshot_take(ctx, ctx->super_vr_guest, ctx->super_vr_dirty);
-    ctx->super_xmm_is_fpr = ctx->xmm_is_fpr;
-    ctx->super_target = tgt;
-    ctx->super_insns = bytes / 4u - 1u;
-    ctx->super_jmp = x64_jmp_rel32(&ctx->b);
-    ctx->super_active = 1;
-    return 1;
-}
-
-static void emit_super_merge(X64Ctx *ctx) {
-    X64Buf *b = &ctx->b;
-    size_t j_fall = x64_jmp_rel32(b);
-    uint8_t *taken = b->p;
-    x64_patch_rel32(b, ctx->super_jmp, taken);
-    if (ctx->super_insns)
-        x64_add_mi64(b, X64_RBP, CPU_OFF(icount), -(int32_t)ctx->super_insns);
-    for (int s = 0; s < 6; s++) {
-        int guest = ctx->super_guest[s] == 0xff ? -1 : ctx->super_guest[s];
-        if (guest >= 0 && ctx->super_dirty[s])
-            x64_mov_mr32(b, X64_RBP, CPU_OFF(gpr) + 4 * guest, kPool[s]);
-    }
-    for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
-        if (ctx->super_vr_guest[s] >= 0 && ctx->super_vr_dirty[s])
-            xmm_store_slot(b, ctx->super_xmm_is_fpr, ctx->super_vr_guest[s], kVrPool[s]);
-    }
-    for (int s = 0; s < 6; s++) {
-        if (ctx->slot_guest[s] >= 0)
-            x64_mov_rm32(b, kPool[s], X64_RBP, CPU_OFF(gpr) + 4 * ctx->slot_guest[s]);
-    }
-    for (int s = 0; s < X64_VR_CACHE_SLOTS; s++) {
-        if (ctx->vr_slot_guest[s] >= 0)
-            xmm_load_slot(b, ctx->xmm_is_fpr, kVrPool[s], ctx->vr_slot_guest[s]);
-    }
-    x64_patch_rel32(b, j_fall, b->p);
-    ctx->super_active = 0;
 }
 
 /* --- CR field update helpers --- */
@@ -4246,13 +4178,6 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             looped = emit_loop_backedge(ctx, ctx->insns) == 0;
             if (!looped)
                 loop_note(ctx);
-        }
-        if (!lk && tgt > pc && has_cr && !has_ctr && super_skip_start(ctx, page_host, pc, tgt, remaining)) {
-            if (has_ctr)
-                x64_patch_rel32(b, j_not_ctr, b->p);
-            if (has_cr)
-                x64_patch_rel32(b, j_not_cr, b->p);
-            return 0;
         }
         if (!looped) {
             X64Stub *st = add_stub(ctx, STUB_LINK_EXIT);
@@ -6654,13 +6579,9 @@ static int compile_pass(X64Ctx *ctx, const uint8_t *page_host, uint8_t **out_ent
 
     int ended = 0;
     for (int i = 0; i < maxblk && ((ctx->cur_pc >> 12) == (pc >> 12)); i++) {
-        if (ctx->super_active && ctx->cur_pc == ctx->super_target)
-            emit_super_merge(ctx);
         uint32_t in = x64_be32(page_host + (ctx->cur_pc & 0xFFFu));
         int rc = translate_one(ctx, in, page_host, maxblk - i);
         if (rc < 0) {
-            if (ctx->super_active)
-                return -1;
             if (ctx->insns == 0)
                 return -1;
             rc_flush_all(ctx);
@@ -6672,16 +6593,12 @@ static int compile_pass(X64Ctx *ctx, const uint8_t *page_host, uint8_t **out_ent
             break;
         }
         if (rc > 0) {
-            if (ctx->super_active)
-                return -1;
             ended = 1;
             break;
         }
         ctx->cur_pc += 4;
     }
 
-    if (ctx->super_active)
-        return -1;
     if (!ended) {
         rc_flush_all(ctx);
         emit_exit_direct_or_link(ctx, ctx->cur_pc, ctx->insns);

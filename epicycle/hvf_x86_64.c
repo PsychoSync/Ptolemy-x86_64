@@ -138,6 +138,9 @@ typedef struct {
     uint32_t mmio_burst;
     uint64_t mmio_hot_rip;
     uint64_t mmio_hot_gpa;
+    uint32_t pf_next_page[4];
+    uint8_t pf_next_shift[4];
+    uint8_t pf_next_pos;
     struct {
         uint64_t rip;
         uint32_t gen;
@@ -434,6 +437,7 @@ static void invalidate_all_dr1_slots(X64VcpuState *vs) {
         reclaim_slot_pages(vs, &vs->dr1_slots[i]);
         vs->dr1_slots[i].pt_gen = 0;
     }
+    memset(vs->pf_next_shift, 0, sizeof vs->pf_next_shift);
     if (eng_host)
         shared_for_idx(vs->idx)->vs_ok = 0ULL;
 }
@@ -1228,7 +1232,7 @@ static inline X64Cr3Slot *slot_for_cr3(X64VcpuState *vs, uint64_t cr3_val) {
 }
 
 static int hv_map_4k(X64VcpuState *vs, X64Cr3Slot *slot, uint32_t ea_page, uint32_t ra_page, int writable,
-                     int *upgraded) {
+                     int *upgraded, uint64_t **out_pt) {
     *upgraded = 0;
     uint32_t g = ea_page >> 30;
     if (!(slot->pdpt[g] & PTE_P)) {
@@ -1251,7 +1255,7 @@ static int hv_map_4k(X64VcpuState *vs, X64Cr3Slot *slot, uint32_t ea_page, uint3
     uint32_t pti = (ea_page >> 12) & 511u;
     uint64_t old = pt[pti];
     uint64_t new_pte = (uint64_t)ra_page | PTE_P | (writable ? PTE_W : 0ULL);
-    if ((old & PTE_P) && old != new_pte)
+    if ((old & PTE_P) && (old & ~0x60ULL) != new_pte)
         *upgraded = 1;
     if (!(old & PTE_P)) {
         int si = dr1_slot_index(vs, slot);
@@ -1259,6 +1263,8 @@ static int hv_map_4k(X64VcpuState *vs, X64Cr3Slot *slot, uint32_t ea_page, uint3
             tl_note_map(vs, si, ea_page);
     }
     pt[pti] = new_pte;
+    if (out_pt)
+        *out_pt = pt;
     return 1;
 }
 
@@ -2002,36 +2008,69 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
                         }
                     }
                     int upgraded = 0;
-                    if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded)) {
+                    uint64_t *pt = NULL;
+                    if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded, &pt)) {
                         reclaim_shadow_space(vs, slot);
-                        if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded)) {
+                        if (!hv_map_4k(vs, slot, ea & ~0xFFFu, ra & ~0xFFFu, wr, &upgraded, &pt)) {
                             fprintf(stderr, "hvf_x86_64: shadow PT allocation failed after reclaim on vCPU %d\n",
                                     vs->idx);
                             exit(3);
                         }
-                    }
-                    int need_tlb_flush = upgraded || (err & 1);
-                    uint32_t ea_page = ea >> 12;
-                    if (c->msr & MSR_DR) {
-                        for (uint32_t distance = 1; distance <= 3; distance++) {
-                            uint32_t next_page = ea_page + distance;
-                            if (next_page < ea_page || (next_page >> 9) != (ea_page >> 9))
+                    } else if (upgraded || (err & 1))
+                        defer_tlbi(vs, slot_flush_bit(vs, slot), TLBI_PF_UPGRADE);
+                    if ((c->msr & MSR_DR) && pt) {
+                        uint32_t ea_page = ea >> 12;
+                        int hit = -1;
+                        for (int k = 0; k < 4; k++) {
+                            if (vs->pf_next_page[k] == ea_page && vs->pf_next_shift[k]) {
+                                hit = k;
                                 break;
-                            uint32_t next_ea = next_page << 12, next_ra = next_ea;
-                            int next_wr = 1;
-                            if (pt_xlate_probe(c, next_ea, is_write, !!(c->msr & MSR_PR), &next_ra, &next_wr) != 0)
-                                continue;
-                            uint32_t next_ra_page = next_ra & ~0xFFFu;
-                            if (pt_hv_page_prot(next_ra_page) != 3 || !pmem(c, next_ra_page, 1))
-                                continue;
-                            int next_upgraded = 0;
-                            if (!hv_map_4k(vs, slot, next_page << 12, next_ra_page, next_wr, &next_upgraded))
-                                break;
-                            need_tlb_flush |= next_upgraded;
+                            }
+                        }
+                        if (hit < 0) {
+                            uint32_t pos = vs->pf_next_pos++ & 3u;
+                            vs->pf_next_page[pos] = ea_page < 0xFFFFFu ? ea_page + 1u : 0xFFFFFFFFu;
+                            vs->pf_next_shift[pos] = 2u;
+                        } else {
+                            uint32_t count = (1u << vs->pf_next_shift[hit]) - 1u;
+                            uint32_t pti0 = ea_page & 511u;
+                            uint32_t max_d = 511u - pti0;
+                            if (count > max_d)
+                                count = max_d;
+                            uint64_t gmin = atomic_load_explicit(&g_guard_min, memory_order_acquire);
+                            uint64_t gmax = atomic_load_explicit(&g_guard_max, memory_order_acquire);
+                            int si = dr1_slot_index(vs, slot);
+                            int pr = !!(c->msr & MSR_PR);
+                            uint32_t last_page = ea_page;
+                            for (uint32_t d = 1; d <= count; d++) {
+                                uint32_t next_pti = pti0 + d;
+                                if (pt[next_pti] & PTE_P)
+                                    break;
+                                uint32_t next_page = ea_page + d;
+                                uint32_t next_ea = next_page << 12;
+                                uint32_t next_ra = next_ea;
+                                int next_wr = 1;
+                                if (pt_xlate_probe(c, next_ea, is_write, pr, &next_ra, &next_wr) != 0)
+                                    break;
+                                uint32_t next_ra_page = next_ra & ~0xFFFu;
+                                if (!pmem_write(c, next_ra_page, 1))
+                                    break;
+                                if (next_ra_page < gmax && (uint64_t)next_ra_page + 4096u > gmin)
+                                    break;
+                                pt[next_pti] = (uint64_t)next_ra_page | PTE_P | (next_wr ? PTE_W : 0ULL);
+                                if (si >= 0)
+                                    tl_note_map(vs, si, next_ea);
+                                last_page = next_page;
+                            }
+                            vs->pf_next_page[hit] = last_page < 0xFFFFFu ? last_page + 1u : 0xFFFFFFFFu;
+                            if (last_page > ea_page) {
+                                if (vs->pf_next_shift[hit] < 4u)
+                                    vs->pf_next_shift[hit]++;
+                            } else {
+                                vs->pf_next_shift[hit] = 2u;
+                            }
                         }
                     }
-                    if (need_tlb_flush)
-                        defer_tlbi(vs, slot_flush_bit(vs, slot), TLBI_PF_UPGRADE);
                     atomic_fetch_add(&st_pf_fills, 1);
                     if (prof)
                         prof_record((upgraded || (err & 1)) ? PROF_PF_PROT : PROF_PF_FILL, t_exit0);

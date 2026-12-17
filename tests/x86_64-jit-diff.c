@@ -4229,6 +4229,7 @@ static void test_phase10c_hvf_tlb(void) {
     assert(g_dut->gpr[18] == 0xCAFEBABEu);
     if (check_flush && pt_x64_hvf_has_pcid()) {
         p10c_counts(&inl1, &tr1);
+        assert(inl1 == inl0);
         g_dut->sr[1] = g_dut->gpr[5];
         g_dut->srgen++;
         g_dut->pc = CODE_BASE + 7 * 4; /* resume at the load from A */
@@ -4421,64 +4422,6 @@ static void test_phase11b_ras(void) {
            be32(g_ref_ram + DATA_BASE) == be32(g_dut_ram + DATA_BASE));
 }
 
-static int g_phase11b_skip_taken;
-
-static void setup_phase11b_super(CPU *c, uint8_t *ram) {
-    setup_fp(c, ram);
-    c->msr |= MSR_VEC;
-    c->gpr[3] = g_phase11b_skip_taken ? 0u : 1u;
-    c->gpr[4] = 5;
-    c->fpr[1] = 1.25;
-    c->fpr[2] = 2.5;
-    for (int lane = 0; lane < 4; lane++) {
-        float a = 1.5f + (float)lane;
-        float b = 0.5f + (float)lane;
-        uint32_t ua, ub;
-        memcpy(&ua, &a, 4);
-        memcpy(&ub, &b, 4);
-        wbe32(c->vr[1] + 4 * lane, ua);
-        wbe32(c->vr[2] + 4 * lane, ub);
-    }
-}
-
-static void setup_phase11b_super_dsi(CPU *c, uint8_t *ram) {
-    setup_p10c_dsi(c, ram);
-    c->gpr[4] = 0x10023000u;
-    c->gpr[5] = 0xA5A5A5A5u;
-    c->gpr[6] = 0;
-    c->gpr[10] = 1;
-}
-
-static void test_phase11b_superblock(void) {
-    const uint32_t dirty[] = {
-            insn_d(11, 0, 3, 0),
-            insn_bc(12, 2, 16, 0, 0),             /* beq target: skip GPR+FPR+VR writes */
-            insn_d(14, 4, 4, 1),
-            insn_a(63, 1, 1, 0, 2, 21, 0),       /* fadd f1,f1,f2 */
-            insn_v(1, 1, 2, 0x00A, 0),           /* vaddfp v1,v1,v2 */
-            insn_d(14, 5, 4, 10),
-            insn_a(63, 3, 1, 0, 2, 21, 0),
-            insn_v(3, 1, 2, 0x00A, 0),
-    };
-    for (g_phase11b_skip_taken = 0; g_phase11b_skip_taken < 2; g_phase11b_skip_taken++) {
-        run_diff(g_phase11b_skip_taken ? "phase11b_super_dirty_taken" : "phase11b_super_dirty_fall",
-                 dirty, sizeof dirty / sizeof dirty[0], setup_phase11b_super, 1);
-    }
-
-    const uint32_t dsi[] = {
-            insn_x(31, 20, 0, 0, 83, 0),         /* mfmsr */
-            insn_d(24, 20, 20, MSR_IR | MSR_DR),
-            insn_x(31, 20, 0, 0, 146, 0),
-            insn_xl(0, 0, 150, 0),
-            insn_d(11, 0, 10, 0),
-            insn_bc(12, 2, 8, 0, 0),             /* beq target, false */
-            insn_d(36, 5, 4, 0),                 /* protected store: DSI inside skipped arm */
-            insn_d(14, 6, 6, 1),
-    };
-    run_diff("phase11b_super_mid_skip_dsi", dsi, sizeof dsi / sizeof dsi[0], setup_phase11b_super_dsi, 1);
-    assert(g_ref->gpr[24] == 1 && g_ref->gpr[6] == 1);
-}
-
 enum {
     P11C_PREFETCH_PA = 0x00400000u,
     P11C_PREFETCH_EA = 0x90000000u,
@@ -4545,7 +4488,7 @@ static void test_phase11c_pf_prefetch(void) {
     if (g_use_hvf) {
         pt_x64_hvf_pool_counts(&fills, &evictions, &resets);
         uint64_t read_four_fills = fills - read_before - read_one_fills;
-        assert(read_one_fills > 0 && read_four_fills <= read_one_fills);
+        assert(read_one_fills == 1 && read_four_fills == 2);
     }
 
     g_p11c_exec_chain = 1;
@@ -4713,6 +4656,75 @@ static void run_bench_mode(int mode) {
             (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), c->gpr[4]);
     if (mode != 0)
         pt_hv_stats();
+
+    /* 2b. 16 MiB sequential stream (4096 4 KiB pages = 8 MiB a[] + 8 MiB b[]) under MSR_DR=1 + HPT (R|C set) */
+    {
+        enum { STREAM_PAGES = 4096u, STREAM_N = 2097152u };
+        uint32_t stream_vsid = 0x000235u;
+        memset(ram + HTAB_PA, 0, 512u * 1024u);
+        for (uint32_t p = 0; p < STREAM_PAGES; p++) {
+            uint32_t ea = ARRAY_EA + p * 4096u;
+            uint32_t pa = ARRAY_PA + p * 4096u;
+            uint32_t hash = (stream_vsid ^ ((ea >> 12) & 0xFFFFu)) & 0x1FFFu;
+            uint32_t pteg_pa = HTAB_PA + hash * 64u;
+            uint32_t api = (ea >> 22) & 0x3Fu;
+            wbe32(ram + pteg_pa + 0, (1u << 31) | (stream_vsid << 7) | api);
+            wbe32(ram + pteg_pa + 4, (pa & ~0xFFFu) | 0x182u); /* R=1, C=1, PP=2 RW */
+        }
+        for (uint32_t i = 0; i < STREAM_N; i++) {
+            wbe32(ram + ARRAY_PA + 4u * i, i ^ 0x5A5A5A5Au);
+            wbe32(ram + ARRAY_PA + 0x800000u + 4u * i, (i * 3u) + 1u);
+        }
+        /* 2 passes over 16 MiB: b[i] = a[i] + 3 * b[i] */
+        const uint32_t stream_prog[] = {
+                insn_d(14, 9, 0, 2),                            /* outer: li r9, 2 */
+                insn_d(15, 3, 0, (ARRAY_EA - 4u) >> 16),        /* pass: lis r3 */
+                insn_d(24, 3, 3, (ARRAY_EA - 4u) & 0xFFFFu),
+                insn_d(15, 4, 0, (ARRAY_EA + 0x800000u - 4u) >> 16),
+                insn_d(24, 4, 4, (ARRAY_EA + 0x800000u - 4u) & 0xFFFFu),
+                insn_d(15, 5, 0, STREAM_N >> 16),               /* ctr = STREAM_N */
+                insn_mtspr(9, 5),
+                insn_d(33, 6, 3, 4),                            /* inner: lwzu r6, 4(r3) */
+                insn_d(32, 7, 4, 4),                            /* lwz r7, 4(r4) */
+                insn_xo(8, 7, 7, 0, 266, 0),                    /* add r8, r7, r7 */
+                insn_xo(8, 8, 7, 0, 266, 0),                    /* add r8, r8, r7 */
+                insn_xo(8, 8, 6, 0, 266, 0),                    /* add r8, r8, r6 */
+                insn_d(37, 8, 4, 4),                            /* stwu r8, 4(r4) */
+                insn_bc(16, 0, -24, 0, 0),                      /* bdnz inner */
+                insn_d(13, 9, 9, -1),                           /* addic. r9, r9, -1 */
+                insn_bc(4, 2, -56, 0, 0),                       /* bne pass */
+        };
+        memset(c, 0, sizeof *c);
+        c->mem = ram;
+        c->preg[0] = (PRegion){0, BENCH_RAM, ram, 0};
+        c->npreg = 1;
+        c->sys = 1;
+        c->spr[287] = 0x80030102u;
+        c->msr = MSR_FP | MSR_DR;
+        c->spr[SPR_SDR1] = HTAB_PA | 0x7u;
+        for (int i = 0; i < 16; i++)
+            c->sr[i] = stream_vsid;
+        c->xgen++;
+        c->pc = 0x10000u;
+        write_insns_halt(ram, 0x10000u, stream_prog, sizeof stream_prog / sizeof stream_prog[0]);
+        if (mode != 0)
+            pt_x64_jit_flush();
+        t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (mode == 0) {
+            while (!c->halted)
+                interp_step(c);
+        } else {
+            jit_run(c);
+        }
+        t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dt = (double)(t_end - t_start) / 1e9;
+        uint32_t last = be32(ram + ARRAY_PA + 0x800000u + 4u * (STREAM_N - 1u));
+        fprintf(stderr, "BENCH 16MiB-stream [%s]: insns=%llu time=%.4fs mips=%.1f last=%08x\n",
+                mode == 0 ? "interp" : (mode == 1 ? "no-hvf" : "hvf"),
+                (unsigned long long)c->icount, dt, (double)c->icount / (dt * 1e6), last);
+        if (mode != 0)
+            pt_hv_stats();
+    }
 
     /* 3 & 4. Double-precision FMA loop (XX=0 and XX=1) mirroring cpu-matrix */
     const uint32_t fp_prog[] = {
@@ -5460,7 +5472,6 @@ int main(int argc, char **argv) {
     test_shadow_pool();
     test_phase11a_vex3();
     test_phase11b_ras();
-    test_phase11b_superblock();
     test_phase11c_pf_prefetch();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
