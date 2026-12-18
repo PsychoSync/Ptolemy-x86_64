@@ -666,9 +666,11 @@ static void attach_vcpu(int idx) {
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_DR7, 0x400ULL);
     hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_GUEST_IA32_DEBUGCTL, 0);
     hv_vcpu_write_register(vs->vcpu, HV_X86_RFLAGS, 0x2ULL);
+    uint64_t tsc_off = 0, proc1 = 0;
     (void)hv_vmx_vcpu_write_vmcs(vs->vcpu, VMCS_CTRL_TSC_OFFSET, 0);
-    uint64_t tsc_off = 0;
-    if (hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_CTRL_TSC_OFFSET, &tsc_off) == HV_SUCCESS)
+    if (hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_CTRL_CPU_BASED, &proc1) == HV_SUCCESS &&
+        (proc1 & CPU_BASED_TSC_OFFSET) &&
+        hv_vmx_vcpu_read_vmcs(vs->vcpu, VMCS_CTRL_TSC_OFFSET, &tsc_off) == HV_SUCCESS)
         vs->tsc_offset = tsc_off;
 
     uint8_t fpbuf[4096];
@@ -681,7 +683,14 @@ static void attach_vcpu(int idx) {
 
     vs->current_cr3 = slot_guest_cr3(&vs->real_root);
     shared_for_idx(vs->idx)->cur_cr3 = vs->current_cr3;
-    sync_tsc_cal();
+    if (vs->idx == 0) {
+        sync_tsc_cal();
+    } else if (eng_host) {
+        X64SharedArea *sh_me = shared_for_idx(vs->idx);
+        sh_me->tsc_base = atomic_load_explicit(&g_tsc_base, memory_order_relaxed) + vs->tsc_offset;
+        sh_me->mat_base = atomic_load_explicit(&g_mat_base, memory_order_relaxed);
+        sh_me->tsc_to_mat_mul = g_tsc_to_mat_mul;
+    }
     atomic_store_explicit(&vs->attached, 1, memory_order_release);
     cur_vcpu = vs;
     pthread_mutex_unlock(&attach_lock);
@@ -1089,8 +1098,11 @@ void pt_x64_hvf_queue_tlbie(const CPU *sender, uint32_t set, int all) {
 void pt_x64_hvf_tlbsync(CPU *c) {
     if (!hvf_active || !c || pt_smp_cpus() <= 1)
         return;
+    static _Atomic uint32_t stall_logs;
     X64VcpuState *me = vcpu_for_cpu(c);
     drain_hvf_pending_tlbie(me);
+    uint64_t t0 = mach_absolute_time();
+    uint32_t max_spins = 0;
     for (int i = 0; i < PT_SMP_MAX; i++) {
         if (i == me->idx)
             continue;
@@ -1108,7 +1120,12 @@ void pt_x64_hvf_tlbsync(CPU *c) {
             if ((spins & 255u) == 0u)
                 sched_yield();
         }
+        if (spins > max_spins)
+            max_spins = spins;
     }
+    uint64_t dt_ns = prof_ticks_to_ns(mach_absolute_time() - t0);
+    if (dt_ns > 50000000ULL && atomic_fetch_add_explicit(&stall_logs, 1, memory_order_relaxed) < 32u)
+        fprintf(stderr, "ptolemy: x86_64 tlbsync stall %.1f ms (cpu=%d spins=%u)\n", dt_ns / 1e6, me->idx, max_spins);
 }
 
 void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
@@ -1123,10 +1140,13 @@ void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
         return;
     }
     X64VcpuState *vs = vcpu_for_cpu(c);
+    X64SharedArea *sh = shared_for_idx(vs->idx);
     if (tlbie_only && c->tlbie_n > 0) {
         uint64_t cleared = 0;
         if (c->tlbie_n > 64) {
             pt_x64_hvf_queue_tlbie(c, 0, 1);
+            if (pt_smp_cpus() > 1)
+                sh->tlbie_sync_needed = 1;
             invalidate_all_dr1_slots(vs);
             cleared = X64_GFLUSH_ALL;
         } else {
@@ -1142,6 +1162,8 @@ void pt_x64_hvf_notify_mmu(CPU *c, int flush_all_cr3, int tlbie_only) {
                     uint32_t set = (entry >> 12) & 63u;
                     cleared |= tlbie_set_all_slots(vs, set);
                     pt_x64_hvf_queue_tlbie(c, set, 0);
+                    if (pt_smp_cpus() > 1)
+                        sh->tlbie_sync_needed = 1;
                 }
             }
         }
@@ -1787,6 +1809,24 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
             fprintf(stderr, "hvf_x86_64: hv_vcpu_run_until failed: 0x%x\n", r);
             exit(1);
         }
+        /* Preemptions / external interrupts: never exit mid-block or contend on smp_lock unless a peer
+         * queued a pending TLB invalidation; the next block prologue polls c->irq coherently in memory. */
+        if (reason == VMX_REASON_IRQ || reason == VMX_REASON_VMX_TIMER_EXPIRED) {
+            atomic_fetch_add(&st_vm_exits, 1);
+            if (prof)
+                prof_record(reason == VMX_REASON_IRQ ? PROF_IRQ : PROF_TIMER, t_exit0);
+            if (!atomic_load_explicit(&vs->pending_tlbie_all, memory_order_acquire) &&
+                !atomic_load_explicit(&vs->pending_tlbie_mask, memory_order_acquire) &&
+                !atomic_load_explicit(&vs->gflush_mask, memory_order_relaxed)) {
+                atomic_store_explicit(&vs->running, 1, memory_order_seq_cst);
+                if (!atomic_load_explicit(&vs->pending_tlbie_all, memory_order_seq_cst) &&
+                    !atomic_load_explicit(&vs->pending_tlbie_mask, memory_order_seq_cst))
+                    goto fast_reenter;
+                atomic_store_explicit(&vs->running, 0, memory_order_seq_cst);
+            }
+            pt_smp_run_end(0);
+            continue;
+        }
         /* Fast CPU-private VMCALLs (touch only caller's own CPU struct): handle without acquiring global smp_lock. */
         if (reason == VMX_REASON_VMCALL &&
             (id_r11 == X64_VMCALL_FP_HELPER || id_r11 == X64_VMCALL_SGL2DBL || id_r11 == X64_VMCALL_DBL2SGL)) {
@@ -2265,13 +2305,6 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
             hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ms->insn_len);
             if (prof)
                 prof_record(PROF_EPT_MMIO, t_exit0);
-            continue;
-        }
-
-        if (reason == VMX_REASON_IRQ || reason == VMX_REASON_VMX_TIMER_EXPIRED) {
-            /* Never exit mid-block while guest GPR/XMM state lives in host registers; the next block prologue polls c->irq. */
-            if (prof)
-                prof_record(reason == VMX_REASON_IRQ ? PROF_IRQ : PROF_TIMER, t_exit0);
             continue;
         }
 

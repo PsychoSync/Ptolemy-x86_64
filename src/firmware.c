@@ -437,7 +437,9 @@ static int ram_before(void *opaque, uint32_t at, size_t n, int write) {
     } /* locks against the CP thread */
     if (write) {
         CPU *c = opaque;
-        c->reserve = 0;
+        __atomic_store_n(&c->reserve, 0, __ATOMIC_RELAXED);
+        if (cpu1)
+            __atomic_store_n(&cpu1->reserve, 0, __ATOMIC_RELAXED);
 #ifdef PT_ENABLE_970
         if (c->is970 && ppc970_owner_write(c->bus970, at, n))
             return EIO;
@@ -854,9 +856,6 @@ static void schedule_alarm(void) {
 static void kick(void *opaque) {
     CPU *c = opaque;
     atomic_store_explicit(&c->irq, 1, memory_order_release);
-#if PT_EXEC_HAS_X86_64_JIT
-    pt_x64_hvf_kick(c);
-#endif
     pt_event_signal(c == cpu1 ? &wake1 : &wake);
 }
 /* Two CPUs: MacRISC2CPU registers each of them without nap (supports_nap = !flush-on-lock, and it sets flush-on-lock
@@ -886,9 +885,6 @@ static void nap_boot_arg(int on) {
 static void smp_boundary(int n) { /* epicycle/smp.c: that CPU leaves its block at its next interrupt check */
     CPU *target = n ? cpu1 : cpu0;
     atomic_store_explicit(&target->irq, 1, memory_order_release);
-#if PT_EXEC_HAS_X86_64_JIT
-    pt_x64_hvf_kick(target);
-#endif
 }
 int sys_call(CPU *c) {
     ppc_exception(c, 0xc00, c->pc, 0);
@@ -2386,6 +2382,8 @@ static void radeon_ram_written(void *opaque, uint64_t pa, size_t n) {
     }
 #endif
     __atomic_store_n(&c->reserve, 0, __ATOMIC_RELAXED);
+    if (cpu1)
+        __atomic_store_n(&cpu1->reserve, 0, __ATOMIC_RELAXED);
 }
 #ifdef PT_ENABLE_970
 /* 970 bring-up: tells Optics before a CPU access to guest RAM that the GPU may also use. */
@@ -3479,6 +3477,9 @@ static int machine(void) {
     }
     if (ppc_has_vec(c))
         ppc_altivec_stats();
+#if PT_EXEC_HAS_X86_64_JIT
+    pt_x64_fp_stats();
+#endif
     fprintf(stderr, "\nStopped: pc=%08x; %s; disk=%s\n", c->pc,
             devices_enabled ? "experimental peripherals" : "firmware baseline",
             disk      ? "read-only raw"

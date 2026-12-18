@@ -52,6 +52,8 @@ static int pt_input_builtin(uint32_t token, uint32_t job, char **argv, unsigned 
         name = "U.S.";
     else if (!strcmp(name, "RussianWin"))
         name = "Russian - PC";
+    else if (!strcmp(name, "Canadian-CSA"))
+        name = "Canadian - CSA";
     CFStringRef wanted = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8),
                 language = CFStringCreateWithCString(NULL, argv[3], kCFStringEncodingUTF8);
     CFIndex count = 0;

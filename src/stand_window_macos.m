@@ -692,12 +692,15 @@ static uint64_t clip_gen;
         return;
     pending = YES;
     NSString *sock = @(config->agent_socket);
+    NSString *wireSource = [source isEqualToString:@"com.apple.keylayout.Canadian-CSA"]
+            ? @"com.apple.keylayout.Canadian - CSA"
+            : source;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *out = nil;
-        int rc = agent_request(sock, 1, argv_body(@[ @"/Ptolemy/input", @"layout", source, language ]), 5, &out);
+        int rc = agent_request(sock, 1, argv_body(@[ @"/Ptolemy/input", @"layout", wireSource, language ]), 5, &out);
         dispatch_async(dispatch_get_main_queue(), ^{
             pending = NO;
-            if (!rc && owner == session)
+            if ((rc == 0 || rc == 2) && owner == session)
                 sent = source;
         });
     });

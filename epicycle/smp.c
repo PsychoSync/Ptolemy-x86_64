@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <time.h>
 
 enum { SMP_HOST, SMP_RUN, SMP_IDLE };
@@ -142,9 +143,12 @@ void pt_smp_checkpoint(void) {
 void pt_smp_stop_world(void) {
     if (smp_n == 1)
         return;
+    static _Atomic uint32_t stall_logs;
     atomic_store(&smp_cpu[smp_me].boundary, 1);
     smp_wait_stop();
     atomic_store(&smp_stopper, smp_me);
+    uint64_t t0 = smp_now();
+    uint64_t iters = 0;
     for (;;) {
         int running = 0, held = 0; /* inside a block: running it, or held by an exit in its middle (it needs the lock) */
         for (int i = 0; i < smp_n; i++) {
@@ -157,8 +161,14 @@ void pt_smp_stop_world(void) {
             else
                 held = 1;
         }
-        if (!running && !held)
+        if (!running && !held) {
+            uint64_t dt_ns = smp_now() - t0;
+            if (dt_ns > 50000000ULL && atomic_fetch_add_explicit(&stall_logs, 1, memory_order_relaxed) < 32u)
+                fprintf(stderr, "ptolemy: smp_stop_world stall %.1f ms (stopper=%d iters=%llu)\n", dt_ns / 1e6,
+                        smp_me, (unsigned long long)iters);
             return;
+        }
+        iters++;
         if (held) {
             smp_unlock();
             sched_yield();

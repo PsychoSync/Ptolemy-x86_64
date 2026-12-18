@@ -30,9 +30,6 @@ static void smp_boundary(int n) {
     if (!target)
         return;
     atomic_store_explicit(&target->irq, 1, memory_order_release);
-#if PT_EXEC_HAS_X86_64_JIT
-    pt_x64_hvf_kick(target);
-#endif
 }
 
 int sys_call(CPU *c) {
@@ -646,6 +643,45 @@ static void test_invpcid_lazy_flush(void) {
     printf("  smp-invpcid-lazy-flush (hvf): remap and peer invalidation PASS\n");
 }
 
+static void test_stop_world_stress(void) {
+    enum { ITERS = 500000, STOPS = 200 };
+    memset(g_ram, 0, SMP_RAM_BYTES);
+    /* CPU1 runs a busy arithmetic/FP loop while CPU0 repeatedly stops/starts the world. */
+    const uint32_t prog1[] = {
+            insn_d(14, 3, 0, 0),            /* r3 = 0 */
+            insn_d(14, 3, 3, 1),            /* addi r3, r3, 1 */
+            insn_bc(16, 0, -4, 0, 0),       /* bdnz -4 */
+    };
+    init_cpu_slot(g_cpus[0], 0, CODE0_BASE);
+    init_cpu_slot(g_cpus[1], 1, CODE1_BASE);
+    g_cpus[1]->ctr = ITERS;
+    write_halt(CODE1_BASE, prog1, sizeof prog1 / sizeof prog1[0]);
+    pt_x64_jit_flush();
+
+    pthread_mutex_lock(&g_run_mtx);
+    g_cpu1_busy = 1;
+    g_cpu1_req = 1;
+    pthread_cond_broadcast(&g_run_cv);
+    pthread_mutex_unlock(&g_run_mtx);
+
+    for (int s = 0; s < STOPS; s++) {
+        pt_smp_stop_world();
+        pt_smp_start_world();
+        sched_yield();
+    }
+
+    pt_smp_sleep_begin();
+    pthread_mutex_lock(&g_run_mtx);
+    while (g_cpu1_busy)
+        pthread_cond_wait(&g_run_cv, &g_run_mtx);
+    pthread_mutex_unlock(&g_run_mtx);
+    pt_smp_sleep_end();
+
+    assert(g_cpus[1]->gpr[3] == ITERS);
+    printf("  smp-stop-world-stress (%s): %d stops completed cleanly (r3=%u)\n",
+           g_use_hvf ? "hvf" : "no-hvf", STOPS, g_cpus[1]->gpr[3]);
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-hvf"))
@@ -671,6 +707,7 @@ int main(int argc, char **argv) {
     test_smp_tlbie_tlbsync();
     test_smp_tlbie_multi_asid();
     test_invpcid_lazy_flush();
+    test_stop_world_stress();
 
     pt_smp_sleep_begin();
     pthread_mutex_lock(&g_run_mtx);

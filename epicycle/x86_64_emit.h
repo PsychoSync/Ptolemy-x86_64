@@ -1230,6 +1230,9 @@ static inline void x64_ldmxcsr_sib(X64Buf *b, int base, int idx, int scale, int3
 static inline void x64_andpd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x54, d, s); }
 static inline void x64_orpd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x56, d, s); }
 static inline void x64_xorpd_xx(X64Buf *b, int d, int s) { x64_sse_xx(b, 0x66, 0x57, d, s); }
+static inline void x64_andpd_xm(X64Buf *b, int d, int p, int32_t o) { x64_sse_xm(b, 0x66, 0x54, d, p, o); }
+static inline void x64_orpd_xm(X64Buf *b, int d, int p, int32_t o) { x64_sse_xm(b, 0x66, 0x56, d, p, o); }
+static inline void x64_xorpd_xm(X64Buf *b, int d, int p, int32_t o) { x64_sse_xm(b, 0x66, 0x57, d, p, o); }
 
 static inline void x64_movq_xr(X64Buf *b, int xmm, int gpr64) {
     x64_emit8(b, 0x66);

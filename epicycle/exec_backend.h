@@ -107,6 +107,8 @@ typedef struct {
     _Alignas(16) uint8_t two31_f32[16];
     _Alignas(16) uint8_t two32_f32[16];
     _Alignas(16) uint8_t one_f32[16];
+    _Alignas(16) uint8_t sign64[16];
+    _Alignas(16) uint8_t abs64[16];
 } X64VmxConsts;
 
 static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
@@ -160,6 +162,11 @@ static inline void pt_x64_init_vmx_consts(X64VmxConsts *v) {
     for (int i = 0; i < 16; i++) {
         v->lvsl_base[i] = (uint8_t)i;
         v->lvsr_base[i] = (uint8_t)(16 + i);
+    }
+    for (int i = 0; i < 2; i++) {
+        uint64_t s64 = UINT64_C(0x8000000000000000), a64 = UINT64_C(0x7FFFFFFFFFFFFFFF);
+        memcpy(v->sign64 + 8 * i, &s64, 8);
+        memcpy(v->abs64 + 8 * i, &a64, 8);
     }
 }
 
@@ -256,6 +263,7 @@ int pt_x64_jit_apply_mtdbat(CPU *c, uint32_t spr, uint32_t s, uint32_t *b0, uint
                             uint32_t *n1);
 
 void pt_x64_jit_stats(void);
+void pt_x64_fp_stats(void);
 void pt_x64_jit_flush(void);
 void pt_x64_jit_get_icbi_stats(uint64_t *flushes, uint64_t *kept, uint64_t *killed);
 #endif

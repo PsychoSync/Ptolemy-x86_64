@@ -65,6 +65,8 @@ _Static_assert(offsetof(X64Tlb, sh) == 0, "X64SharedArea must lead X64Tlb");
 _Static_assert(offsetof(X64Tlb, sh) == 0 && sizeof(X64SharedArea) <= 0x40000u, "X64SharedArea > 256 KiB");
 _Static_assert(offsetof(X64SharedArea, vmx) == 32, "X64SharedArea vmx offset mismatch");
 _Static_assert((offsetof(X64SharedArea, vs_sr) & 15u) == 0, "X64SharedArea vs_sr must be 16-byte aligned");
+_Static_assert((offsetof(X64SharedArea, vmx) + offsetof(X64VmxConsts, sign64)) % 16 == 0,
+               "X64VmxConsts.sign64 must be 16-byte aligned");
 
 #define TLB_OFF(f) ((int32_t)offsetof(X64Tlb, f))
 #define SHARED_OFF(f) ((int32_t)offsetof(X64SharedArea, f))
@@ -123,6 +125,7 @@ enum {
     STUB_FP_SGL_LOAD_NAN,
     STUB_FP_SGL_STORE_DENORM,
     STUB_FP_HELPER_SIDE,
+    STUB_FP_ARITH_COLD,
     STUB_SRAW_GT31,
     STUB_VMX_HELPER,
     STUB_VEC_SLOW_LD,
@@ -149,6 +152,10 @@ typedef struct {
     int l1_kind;
     int exit_why;
     uint8_t keep_rdi;
+    int8_t fp_xa, fp_xb, fp_xc, fp_xd;
+    uint8_t fp_next_mode, fp_had_en_chk, fp_n_sgl_dbl;
+    uint8_t *fp_hot_commit;
+    size_t fp_j_cold_fpscr, fp_j_hot_zero, fp_j_hot_range, fp_j_sgl_dbl[6];
     uint8_t snap_guest[6];
     uint8_t snap_dirty[6];
     int8_t snap_vr_guest[X64_VR_CACHE_SLOTS];
@@ -1978,7 +1985,13 @@ int pt_x64_jit_stswx(CPU *c, uint32_t ea, uint32_t d) {
     return stswx_run(c, NULL, ea, d);
 }
 
+static _Atomic uint64_t st_fp_helper, st_fp_sgl2dbl, st_fp_dbl2sgl;
+static _Atomic uint64_t st_fp_helper_op[64];
+
 static void x64_fp_helper(CPU *c, uint32_t in) {
+    atomic_fetch_add_explicit(&st_fp_helper, 1, memory_order_relaxed);
+    unsigned idx = ((in >> 26) == 59 ? 32u : 0u) | ((in >> 1) & 31u);
+    atomic_fetch_add_explicit(&st_fp_helper_op[idx], 1, memory_order_relaxed);
     ppc_fp_settle(c);
     ppc_fp_execute(c, in);
 }
@@ -1992,11 +2005,35 @@ void pt_x64_jit_fp_helper(CPU *c, uint32_t in) {
 }
 
 uint64_t pt_x64_jit_sgl2dbl(uint32_t w) {
+    atomic_fetch_add_explicit(&st_fp_sgl2dbl, 1, memory_order_relaxed);
     return host_sgl2dbl(w);
 }
 
 uint32_t pt_x64_jit_dbl2sgl(const CPU *c, uint64_t b) {
+    atomic_fetch_add_explicit(&st_fp_dbl2sgl, 1, memory_order_relaxed);
     return host_dbl2sgl(c, b);
+}
+
+void pt_x64_fp_stats(void) {
+    uint64_t h = atomic_load_explicit(&st_fp_helper, memory_order_relaxed);
+    uint64_t s = atomic_load_explicit(&st_fp_sgl2dbl, memory_order_relaxed);
+    uint64_t d = atomic_load_explicit(&st_fp_dbl2sgl, memory_order_relaxed);
+    uint64_t top_n = 0;
+    unsigned top_k = 0;
+    for (unsigned k = 0; k < 64; k++) {
+        uint64_t n = atomic_load_explicit(&st_fp_helper_op[k], memory_order_relaxed);
+        if (n > top_n) {
+            top_n = n;
+            top_k = k;
+        }
+    }
+    if (h)
+        fprintf(stderr, "FP helper exits: fp_helper=%llu (top op=%u xo5=%u n=%llu) sgl2dbl=%llu dbl2sgl=%llu\n",
+                (unsigned long long)h, top_k >= 32 ? 59u : 63u, top_k & 31u, (unsigned long long)top_n,
+                (unsigned long long)s, (unsigned long long)d);
+    else
+        fprintf(stderr, "FP helper exits: fp_helper=0 sgl2dbl=%llu dbl2sgl=%llu\n",
+                (unsigned long long)s, (unsigned long long)d);
 }
 
 static int cmp_mem_site(const void *k, const void *elem) {
@@ -2966,10 +3003,283 @@ static int emit_guest_store(X64Ctx *ctx, int bytes, int byte_rev, int is_fp, int
 }
 
 /* --- Emit queued cold stubs after main block --- */
+static void emit_fp_rc1(X64Buf *b);
+static void emit_fp_commit_rn_nonzero(X64Buf *b, int xd, int allow_fr);
+static void emit_fp_arith_op(X64Buf *b, int sgl, int xo5, int xa, int xb, int xc);
+
 static void emit_stubs(X64Ctx *ctx) {
     X64Buf *b = &ctx->b;
     for (int i = 0; i < ctx->nstubs; i++) {
         X64Stub *st = &ctx->stubs[i];
+        if (st->kind == STUB_FP_ARITH_COLD) {
+            uint32_t in = st->insn;
+            int op = in >> 26, sgl = (op == 59), xo5 = (in >> 1) & 31, rc = in & 1;
+            int is_fma = (xo5 >= 28 && xo5 <= 31), is_neg = (xo5 == 30 || xo5 == 31);
+            int xa = st->fp_xa, xb = st->fp_xb, xc = st->fp_xc, xd = st->fp_xd;
+            int addsub = (xo5 == 20 || xo5 == 21);
+            int lo_exp = sgl ? (addsub ? 897 : 898) : (addsub ? 1 : 2);
+            int hi_exp = sgl ? 1150 : 2046;
+            size_t jf[16];
+            int n_jf = 0;
+            size_t jok_list[4];
+            int n_jok = 0;
+
+            /* 1. Hot zero path (from hot XX==1 && RN==0 path): validate exact 0.0 -> jmp fp_hot_commit */
+            x64_patch_rel32(b, st->fp_j_hot_zero, b->p);
+            if (xo5 == 18) {
+                x64_movq_rx(b, X64_RSI, xa);
+                x64_shl_ri64(b, X64_RSI, 1);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+                x64_jmp_to(b, st->fp_hot_commit);
+            } else if (xo5 == 25) {
+                x64_movq_rx(b, X64_RSI, xa);
+                x64_shl_ri64(b, X64_RSI, 1);
+                size_t z1 = x64_jcc_rel32(b, X64_CC_Z);
+                x64_movq_rx(b, X64_RSI, xc);
+                x64_shl_ri64(b, X64_RSI, 1);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+                x64_patch_rel32(b, z1, b->p);
+                x64_jmp_to(b, st->fp_hot_commit);
+            } else if (is_fma) {
+                x64_movq_rx(b, X64_RSI, xa);
+                x64_shl_ri64(b, X64_RSI, 1);
+                size_t z1 = x64_jcc_rel32(b, X64_CC_Z);
+                x64_movq_rx(b, X64_RSI, xc);
+                x64_shl_ri64(b, X64_RSI, 1);
+                size_t z2 = x64_jcc_rel32(b, X64_CC_Z);
+                x64_movq_rx(b, X64_RSI, xb);
+                x64_shr_ri64(b, X64_RSI, 52);
+                x64_and_ri32(b, X64_RSI, 0x7FF);
+                x64_cmp_ri32(b, X64_RSI, sgl ? 947 : 109);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_B);
+                x64_patch_rel32(b, z1, b->p);
+                x64_patch_rel32(b, z2, b->p);
+                x64_jmp_to(b, st->fp_hot_commit);
+            } else {
+                x64_jmp_to(b, st->fp_hot_commit);
+            }
+
+            /* 2. Cold FPSCR path (XX==0 || RN!=0; EAX holds fpscr & 0x02000003) */
+            x64_patch_rel32(b, st->fp_j_cold_fpscr, b->p);
+            x64_and_ri32(b, X64_RAX, 3);
+            x64_ldmxcsr_sib(b, X64_R12, X64_RAX, 2, SHARED_OFF(mxcsr_rm));
+            emit_fp_arith_op(b, sgl, xo5, xa, xb, xc);
+            x64_stmxcsr_m(b, X64_RBP, CPU_OFF(jit_tmp));
+            x64_test_rr32(b, X64_RAX, X64_RAX);
+            size_t j_c_rn0 = x64_jcc_rel32(b, X64_CC_Z);
+            x64_ldmxcsr_m(b, X64_R12, SHARED_OFF(mxcsr_rm));
+            x64_patch_rel32(b, j_c_rn0, b->p);
+
+            if (sgl)
+                x64_cvtss2sd_xx(b, X64_XMM0, X64_XMM0);
+            x64_movq_rx(b, X64_RCX, X64_XMM0);
+            x64_mov_rr64(b, X64_R11, X64_RCX);
+            x64_shr_ri64(b, X64_R11, 63); /* pre-negation sign bit for FR under RN=2/3 */
+            if (is_neg) {
+                x64_mov_ri64(b, X64_RDX, UINT64_C(0x8000000000000000));
+                x64_xor_rr64(b, X64_RCX, X64_RDX);
+            }
+            x64_mov_rr64(b, X64_RSI, X64_RCX);
+            x64_shl_ri64(b, X64_RSI, 1);
+            size_t j_cold_zero = x64_jcc_rel32(b, X64_CC_Z);
+            x64_shr_ri64(b, X64_RSI, 53);
+            x64_sub_ri32(b, X64_RSI, lo_exp);
+            x64_cmp_ri32(b, X64_RSI, hi_exp - lo_exp);
+            size_t j_cold_range = x64_jcc_rel32(b, X64_CC_A);
+            size_t j_cold_ok = x64_jmp_rel32(b);
+
+            x64_patch_rel32(b, j_cold_zero, b->p);
+            if (xo5 == 18) {
+                x64_movq_rx(b, X64_RSI, xa);
+                x64_shl_ri64(b, X64_RSI, 1);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+            } else if (xo5 == 25) {
+                x64_movq_rx(b, X64_RSI, xa);
+                x64_shl_ri64(b, X64_RSI, 1);
+                size_t z1 = x64_jcc_rel32(b, X64_CC_Z);
+                x64_movq_rx(b, X64_RSI, xc);
+                x64_shl_ri64(b, X64_RSI, 1);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+                x64_patch_rel32(b, z1, b->p);
+            } else if (is_fma) {
+                x64_movq_rx(b, X64_RSI, xa);
+                x64_shl_ri64(b, X64_RSI, 1);
+                size_t z1 = x64_jcc_rel32(b, X64_CC_Z);
+                x64_movq_rx(b, X64_RSI, xc);
+                x64_shl_ri64(b, X64_RSI, 1);
+                size_t z2 = x64_jcc_rel32(b, X64_CC_Z);
+                x64_movq_rx(b, X64_RSI, xb);
+                x64_shr_ri64(b, X64_RSI, 52);
+                x64_and_ri32(b, X64_RSI, 0x7FF);
+                x64_cmp_ri32(b, X64_RSI, sgl ? 947 : 109);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_B);
+                x64_patch_rel32(b, z1, b->p);
+                x64_patch_rel32(b, z2, b->p);
+            }
+
+            x64_patch_rel32(b, j_cold_ok, b->p);
+            x64_test_rr32(b, X64_RAX, X64_RAX);
+            size_t j_rn_nz = x64_jcc_rel32(b, X64_CC_NZ);
+            /* XX==0 && RN==0: latch XX|FX if PE set in jit_tmp, put post-neg RCX in XMM0, and reuse hot commit */
+            x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x20);
+            size_t j_exact = x64_jcc_rel32(b, X64_CC_Z);
+            x64_or_mi32(b, X64_RBP, CPU_OFF(fpscr), (int32_t)0x82000000u);
+            x64_patch_rel32(b, j_exact, b->p);
+            if (is_neg)
+                x64_movq_xr(b, X64_XMM0, X64_RCX);
+            x64_jmp_to(b, st->fp_hot_commit);
+
+            x64_patch_rel32(b, j_rn_nz, b->p);
+            x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x1F);
+            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+            emit_fp_commit_rn_nonzero(b, xd, 1);
+            if (rc)
+                emit_fp_rc1(b);
+            jok_list[n_jok++] = x64_jmp_rel32(b);
+
+            if (sgl) {
+                jf[n_jf++] = st->fp_j_hot_range;
+                jf[n_jf++] = j_cold_range;
+                if (st->fp_n_sgl_dbl > 0) {
+                    for (uint8_t k = 0; k < st->fp_n_sgl_dbl; k++)
+                        x64_patch_rel32(b, st->fp_j_sgl_dbl[k], b->p);
+                    x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 0xFB); /* RN != 0 or any FP enable set -> helper */
+                    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+                    emit_fp_arith_op(b, 0, xo5, xa, xb, xc);
+                    x64_movq_rx(b, X64_RDX, X64_XMM0);
+                    if (is_neg) {
+                        x64_mov_ri64(b, X64_RSI, UINT64_C(0x8000000000000000));
+                        x64_xor_rr64(b, X64_RDX, X64_RSI);
+                    }
+                    x64_mov_rr32(b, X64_RSI, X64_RDX);
+                    x64_and_ri32(b, X64_RSI, 0x1FFFFFFF);
+                    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_Z);
+                    x64_cmp_ri32(b, X64_RSI, 0x10000000);
+                    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_E);
+                    x64_mov_rr64(b, X64_RCX, X64_RDX);
+                    x64_shr_ri64(b, X64_RCX, 52);
+                    x64_and_ri32(b, X64_RCX, 0x7FF);
+                    x64_sub_ri32(b, X64_RCX, 898);
+                    x64_cmp_ri32(b, X64_RCX, 1150 - 898);
+                    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+                    x64_movq_xr(b, X64_XMM0, X64_RDX);
+                    x64_cvtsd2ss_xx(b, X64_XMM0, X64_XMM0);
+                    x64_cvtss2sd_xx(b, X64_XMM0, X64_XMM0);
+                    x64_movq_rx(b, X64_RCX, X64_XMM0);
+                    x64_mov_rr64(b, X64_R11, X64_RCX);
+                    x64_shr_ri64(b, X64_R11, 52);
+                    x64_and_ri32(b, X64_R11, 0x7FF);
+                    x64_cmp_ri32(b, X64_R11, 1150);
+                    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+                    x64_mov_ri32(b, X64_R11, 0x00024000);
+                    x64_mov_ri32(b, X64_RAX, 0x00028000);
+                    x64_test_rr64(b, X64_RCX, X64_RCX);
+                    x64_cmovcc_rr32(b, X64_CC_S, X64_R11, X64_RAX);
+                    x64_cmp_ri32(b, X64_RSI, 0x10000000);
+                    size_t j_sgl_no_fr = x64_jcc_rel32(b, X64_CC_B);
+                    x64_or_ri32(b, X64_R11, 0x00040000);
+                    x64_patch_rel32(b, j_sgl_no_fr, b->p);
+                    x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+                    x64_test_ri32(b, X64_RAX, 0x02000000);
+                    size_t j_sgl_xx1 = x64_jcc_rel32(b, X64_CC_NZ);
+                    x64_or_ri32(b, X64_R11, (int32_t)0x82000000u);
+                    x64_patch_rel32(b, j_sgl_xx1, b->p);
+                    x64_and_ri32(b, X64_RAX, ~0x0007F000);
+                    x64_or_rr32(b, X64_RAX, X64_R11);
+                    x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
+                    x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
+                    x64_movq_xr(b, xd, X64_RCX);
+                    if (rc)
+                        emit_fp_rc1(b);
+                    jok_list[n_jok++] = x64_jmp_rel32(b);
+                }
+            } else {
+                x64_patch_rel32(b, st->fp_j_hot_range, b->p);
+                x64_patch_rel32(b, j_cold_range, b->p);
+                x64_mov_rr64(b, X64_RSI, X64_RCX);
+                x64_shl_ri64(b, X64_RSI, 1);
+                x64_mov_ri64(b, X64_RDX, UINT64_C(0xFFE0000000000000));
+                x64_cmp_rr64(b, X64_RSI, X64_RDX);
+                jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
+                size_t j_res_inf = x64_jcc_rel32(b, X64_CC_E);
+                size_t j_commit_cls = 0;
+                if (is_fma) {
+                    x64_movq_rx(b, X64_RSI, xa);
+                    x64_shl_ri64(b, X64_RSI, 1);
+                    size_t j_za = x64_jcc_rel32(b, X64_CC_Z);
+                    x64_movq_rx(b, X64_RSI, xc);
+                    x64_shl_ri64(b, X64_RSI, 1);
+                    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
+                    x64_patch_rel32(b, j_za, b->p);
+                    x64_mov_rr64(b, X64_RDX, X64_RCX);
+                    x64_shr_ri64(b, X64_RDX, 52);
+                    x64_and_ri32(b, X64_RDX, 0x7FF);
+                    x64_mov_ri32(b, X64_RSI, 0x04000);
+                    x64_mov_ri32(b, X64_R11, 0x08000);
+                    x64_test_rr32(b, X64_RDX, X64_RDX);
+                    size_t j_norm = x64_jcc_rel32(b, X64_CC_NZ);
+                    x64_mov_ri32(b, X64_RSI, 0x14000);
+                    x64_mov_ri32(b, X64_R11, 0x18000);
+                    x64_patch_rel32(b, j_norm, b->p);
+                    j_commit_cls = x64_jmp_rel32(b);
+                } else {
+                    jf[n_jf++] = x64_jmp_rel32(b);
+                }
+                x64_patch_rel32(b, j_res_inf, b->p);
+                int src_xmms[3] = {xa, xb, xc};
+                size_t j_inf_op[3];
+                int n_inf_op = 0;
+                for (int k = 0; k < 3; k++) {
+                    if (src_xmms[k] < 0)
+                        continue;
+                    x64_movq_rx(b, X64_RSI, src_xmms[k]);
+                    x64_shl_ri64(b, X64_RSI, 1);
+                    x64_cmp_rr64(b, X64_RSI, X64_RDX);
+                    j_inf_op[n_inf_op++] = x64_jcc_rel32(b, X64_CC_E);
+                }
+                jf[n_jf++] = x64_jmp_rel32(b);
+                for (int k = 0; k < n_inf_op; k++)
+                    x64_patch_rel32(b, j_inf_op[k], b->p);
+                x64_mov_ri32(b, X64_RSI, 0x05000);
+                x64_mov_ri32(b, X64_R11, 0x09000);
+                if (is_fma)
+                    x64_patch_rel32(b, j_commit_cls, b->p);
+                x64_test_rr64(b, X64_RCX, X64_RCX);
+                x64_cmovcc_rr32(b, X64_CC_S, X64_RSI, X64_R11);
+                x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+                x64_and_ri32(b, X64_RAX, ~0x0007F000);
+                x64_or_rr32(b, X64_RAX, X64_RSI);
+                x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
+                x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
+                x64_movq_xr(b, xd, X64_RCX);
+                if (rc)
+                    emit_fp_rc1(b);
+                jok_list[n_jok++] = x64_jmp_rel32(b);
+            }
+
+            uint8_t *slow_bridge = b->p;
+            if (st->fp_had_en_chk)
+                x64_patch_rel32(b, st->jcc1, slow_bridge);
+            for (int k = 0; k < n_jf; k++)
+                x64_patch_rel32(b, jf[k], slow_bridge);
+            emit_flush_snapshot(b, st->snap_guest, st->snap_dirty);
+            emit_vr_flush_snapshot(b, st->snap_vr_guest, st->snap_vr_dirty, st->snap_xmm_is_fpr);
+            x64_mov_ri32(b, X64_RSI, st->insn);
+            if (hvf_mode) {
+                x64_mov_ri32(b, X64_R11, X64_VMCALL_FP_HELPER);
+                x64_vmcall(b);
+            } else {
+                x64_mov_rr64(b, X64_RDI, X64_RBP);
+                x64_mov_ri64(b, X64_R11, (uint64_t)(uintptr_t)x64_fp_helper);
+                x64_call_r64(b, X64_R11);
+            }
+            emit_reload_snapshot(b, st->snap_guest);
+            emit_vr_reload_snapshot(b, st->snap_vr_guest, st->snap_xmm_is_fpr);
+            for (int k = 0; k < n_jok; k++)
+                x64_patch_rel32(b, jok_list[k], b->p);
+            x64_jmp_to(b, st->resume);
+            continue;
+        }
         x64_patch_rel32(b, st->jcc1, b->p);
         if (st->has_jcc2)
             x64_patch_rel32(b, st->jcc2, b->p);
@@ -3401,34 +3711,65 @@ static void emit_fp_arith_op(X64Buf *b, int sgl, int xo5, int xa, int xb, int xc
     }
 }
 
-/* Classify next instruction at cur_pc + 4 for lazy fs_kind elision:
+/* Classify upcoming instructions within the same page/block for lazy fs_kind elision:
  * 1 = guaranteed fast-path FP op that unconditionally overwrites FR|FI|FPRF (skip fs_x & fs_kind),
  * 2 = fctiw/fctiwz (inline 5-bit FPRF directly and clear fs_kind = 0 so fctiw skips settling),
  * 0 = default (record fs_x + fs_kind). */
 static int fp_next_fs_mode(const X64Ctx *ctx, const uint8_t *page_host, int rem) {
-    if (rem <= 1 || ((ctx->cur_pc + 4u) >> 12) != (ctx->cur_pc >> 12) || ctx->nstubs + 2 >= X64_MAX_STUBS)
+    if (rem <= 1 || ctx->nstubs + 2 >= X64_MAX_STUBS)
         return 0;
-    uint32_t nin = x64_be32(page_host + ((ctx->cur_pc + 4u) & 0xFFFu));
-    int nop = nin >> 26;
-    if (nop == 59) {
-        int nxo5 = (nin >> 1) & 31;
-        if (nxo5 == 18 || nxo5 == 20 || nxo5 == 21 || nxo5 == 24 || nxo5 == 25 ||
-            (ctx->b.has_fma3 && nxo5 >= 28 && nxo5 <= 31))
-            return 1;
-    } else if (nop == 63) {
-        int nxo5 = (nin >> 1) & 31;
-        int nxo = (nin >> 1) & 0x3FF;
-        if (nxo5 == 18 || nxo5 == 20 || nxo5 == 21 || nxo5 == 25 || nxo5 == 26 ||
-            (ctx->b.has_fma3 && nxo5 >= 28 && nxo5 <= 31) || nxo == 12)
-            return 1;
-        if (nxo == 14 || nxo == 15)
-            return 2;
+    int max_ahead = rem - 1;
+    if (max_ahead > 8)
+        max_ahead = 8;
+    for (int step = 1; step <= max_ahead; step++) {
+        uint32_t npc = ctx->cur_pc + (uint32_t)step * 4u;
+        if ((npc >> 12) != (ctx->cur_pc >> 12))
+            return 0;
+        uint32_t nin = x64_be32(page_host + (npc & 0xFFFu));
+        int nop = nin >> 26;
+        if (nop == 59) {
+            int nxo5 = (nin >> 1) & 31;
+            if (nxo5 == 18 || nxo5 == 20 || nxo5 == 21 || nxo5 == 24 || nxo5 == 25 ||
+                (ctx->b.has_fma3 && nxo5 >= 28 && nxo5 <= 31))
+                return 1;
+            return 0;
+        }
+        if (nop == 63) {
+            int nxo5 = (nin >> 1) & 31;
+            int nxo = (nin >> 1) & 0x3FF;
+            if (nxo5 == 18 || nxo5 == 20 || nxo5 == 21 || nxo5 == 25 || nxo5 == 26 ||
+                (ctx->b.has_fma3 && nxo5 >= 28 && nxo5 <= 31) || nxo == 12)
+                return 1;
+            if (nxo == 14 || nxo == 15)
+                return 2;
+            if (!(nin & 1) && (nxo == 72 || nxo == 40 || nxo == 264 || nxo == 136 || nxo5 == 23))
+                continue; /* pure FP move/fsel with Rc=0 does not inspect FPSCR */
+            return 0;
+        }
+        /* Pure non-faulting, non-branching, non-FPSCR integer ALU/compare/rotate ops: keep scanning. */
+        if (nop == 7 || nop == 8 || nop == 10 || nop == 11 || nop == 12 || nop == 13 || nop == 14 || nop == 15 ||
+            nop == 20 || nop == 21 || nop == 23 || (nop >= 24 && nop <= 29))
+            continue;
+        if (nop == 31) {
+            int nxo = (nin >> 1) & 0x3FF;
+            switch (nxo) {
+            case 0: case 8: case 10: case 11: case 24: case 26: case 28: case 32: case 40: case 60: case 75:
+            case 104: case 124: case 136: case 138: case 200: case 202: case 232: case 234: case 235: case 266:
+            case 284: case 316: case 412: case 444: case 476: case 536: case 792: case 824: case 922: case 954:
+                continue;
+            default:
+                return 0;
+            }
+        }
+        return 0;
     }
     return 0;
 }
 
 /* Emits fast SSE2/FMA3 double or single arithmetic (+,-,*,/,fmadd,fmsub,fnmadd,fnmsub)
- * when (fpscr & 0xF8) == 0 (enables=0; NI ignored per interp.c) across RN=0..3, XX=0/1, Rc=0/1. */
+ * when (fpscr & 0xF8) == 0 (enables=0; NI ignored per interp.c) across RN=0..3, XX=0/1, Rc=0/1.
+ * Cold handlers (XX==0 || RN!=0, subnormal/overflow/Inf, sgl-with-double operands, slow VM-exit)
+ * are emitted out-of-line in STUB_FP_ARITH_COLD to keep the hot loop compact and XMM-resident. */
 static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int rem) {
     X64Buf *b = &ctx->b;
     int op = in >> 26, sgl = (op == 59);
@@ -3451,27 +3792,26 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
     int d_slot = -1;
     int xd = fpr_write_nodirty(ctx, d, &d_slot);
 
-    X64Stub *st = add_stub(ctx, STUB_FP_HELPER_SIDE);
+    X64Stub *st = add_stub(ctx, STUB_FP_ARITH_COLD);
     if (!st)
         return -1;
     st->insn = in;
+    st->fp_xa = (int8_t)xa;
+    st->fp_xb = (int8_t)xb;
+    st->fp_xc = (int8_t)xc;
+    st->fp_xd = (int8_t)xd;
+    st->fp_next_mode = (uint8_t)next_mode;
 
     int had_enables_check = !ctx->fp_enables_ok;
+    st->fp_had_en_chk = (uint8_t)had_enables_check;
     if (had_enables_check) {
         x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 0xF8);
         st->jcc1 = x64_jcc_rel32(b, X64_CC_NZ);
         ctx->fp_enables_ok = 1;
     }
 
-    size_t jf[16];
-    int n_jf = 0;
-
-    /* Validate used operands directly from cached FPR XMM registers. Double operands need no check: a NaN operand
-     * makes a NaN result, which the result range check below sends to the helper (the op runs in XMM0..2, so the
-     * operands stay intact), and +-Inf operands stay inline (exact +-Inf results commit in the cold path below). */
     int src_xmms[3] = {xa, xb, xc};
-    size_t j_sgl_dbl[6];
-    int n_sgl_dbl = 0;
+    uint8_t n_sgl_dbl = 0;
     for (int k = 0; sgl && k < 3; k++) {
         if (src_xmms[k] < 0)
             continue;
@@ -3480,43 +3820,27 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
         x64_shl_ri64(b, X64_RCX, 1);
         size_t jz = x64_jcc_rel32(b, X64_CC_Z);
         x64_test_ri32(b, X64_RDX, 0x1FFFFFFF);
-        j_sgl_dbl[n_sgl_dbl++] = x64_jcc_rel32(b, X64_CC_NZ);
+        st->fp_j_sgl_dbl[n_sgl_dbl++] = x64_jcc_rel32(b, X64_CC_NZ);
         x64_shr_ri64(b, X64_RCX, 53);
         x64_sub_ri32(b, X64_RCX, 897);
         x64_cmp_ri32(b, X64_RCX, 1150 - 897);
-        j_sgl_dbl[n_sgl_dbl++] = x64_jcc_rel32(b, X64_CC_A);
+        st->fp_j_sgl_dbl[n_sgl_dbl++] = x64_jcc_rel32(b, X64_CC_A);
         x64_patch_rel32(b, jz, b->p);
     }
+    st->fp_n_sgl_dbl = n_sgl_dbl;
 
-    /* Single FPSCR load: fast path for XX==1 && RN==0 (EAX=0x02000000), cold path for XX==0 || RN!=0 (EAX=RN) */
+    /* Fast path for XX==1 && RN==0 (EAX==0x02000000); cold path out-of-line handles XX==0 || RN!=0. */
     x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
     x64_and_ri32(b, X64_RAX, 0x02000003);
     x64_cmp_ri32(b, X64_RAX, 0x02000000);
-    size_t j_cold_fpscr = x64_jcc_rel32(b, X64_CC_NE);
+    st->fp_j_cold_fpscr = x64_jcc_rel32(b, X64_CC_NE);
 
     emit_fp_arith_op(b, sgl, xo5, xa, xb, xc);
-    size_t j_after_op = x64_jmp_rel32(b);
-
-    x64_patch_rel32(b, j_cold_fpscr, b->p);
-    x64_and_ri32(b, X64_RAX, 3);
-    x64_ldmxcsr_sib(b, X64_R12, X64_RAX, 2, SHARED_OFF(mxcsr_rm));
-    emit_fp_arith_op(b, sgl, xo5, xa, xb, xc);
-    x64_stmxcsr_m(b, X64_RBP, CPU_OFF(jit_tmp));
-    x64_test_rr32(b, X64_RAX, X64_RAX);
-    size_t j_c_rn0 = x64_jcc_rel32(b, X64_CC_Z);
-    x64_ldmxcsr_m(b, X64_R12, SHARED_OFF(mxcsr_rm));
-    x64_patch_rel32(b, j_c_rn0, b->p);
-
-    x64_patch_rel32(b, j_after_op, b->p);
     if (sgl)
         x64_cvtss2sd_xx(b, X64_XMM0, X64_XMM0);
+    if (is_neg)
+        x64_xorpd_xm(b, X64_XMM0, X64_R12, SHARED_OFF(vmx) + (int32_t)offsetof(X64VmxConsts, sign64));
     x64_movq_rx(b, X64_RCX, X64_XMM0);
-    x64_mov_rr64(b, X64_R11, X64_RCX);
-    x64_shr_ri64(b, X64_R11, 63); /* pre-negation sign bit for FR under RN=2/3 */
-    if (is_neg) {
-        x64_mov_ri64(b, X64_RDX, UINT64_C(0x8000000000000000));
-        x64_xor_rr64(b, X64_RCX, X64_RDX);
-    }
 
     int addsub = (xo5 == 20 || xo5 == 21);
     int lo_exp = sgl ? (addsub ? 897 : 898) : (addsub ? 1 : 2);
@@ -3524,52 +3848,13 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
 
     x64_mov_rr64(b, X64_RSI, X64_RCX);
     x64_shl_ri64(b, X64_RSI, 1);
-    size_t j_res_zero = x64_jcc_rel32(b, X64_CC_Z);
+    st->fp_j_hot_zero = x64_jcc_rel32(b, X64_CC_Z);
     x64_shr_ri64(b, X64_RSI, 53);
     x64_sub_ri32(b, X64_RSI, lo_exp);
     x64_cmp_ri32(b, X64_RSI, hi_exp - lo_exp);
-    size_t j_res_range = 0;
-    if (sgl)
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
-    else
-        j_res_range = x64_jcc_rel32(b, X64_CC_A);
-    size_t j_res_ok = x64_jmp_rel32(b);
+    st->fp_j_hot_range = x64_jcc_rel32(b, X64_CC_A);
 
-    x64_patch_rel32(b, j_res_zero, b->p);
-    if (xo5 == 18) {
-        x64_movq_rx(b, X64_RSI, xa);
-        x64_shl_ri64(b, X64_RSI, 1);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
-    } else if (xo5 == 25) {
-        x64_movq_rx(b, X64_RSI, xa);
-        x64_shl_ri64(b, X64_RSI, 1);
-        size_t z1 = x64_jcc_rel32(b, X64_CC_Z);
-        x64_movq_rx(b, X64_RSI, xc);
-        x64_shl_ri64(b, X64_RSI, 1);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
-        x64_patch_rel32(b, z1, b->p);
-    } else if (is_fma) {
-        /* FMA exact cancellation: if fa==0 || fc==0 || exp(fb) >= (sgl ? 947 : 109), result is exact +-0.0 */
-        x64_movq_rx(b, X64_RSI, xa);
-        x64_shl_ri64(b, X64_RSI, 1);
-        size_t z1 = x64_jcc_rel32(b, X64_CC_Z);
-        x64_movq_rx(b, X64_RSI, xc);
-        x64_shl_ri64(b, X64_RSI, 1);
-        size_t z2 = x64_jcc_rel32(b, X64_CC_Z);
-        x64_movq_rx(b, X64_RSI, xb);
-        x64_shr_ri64(b, X64_RSI, 52);
-        x64_and_ri32(b, X64_RSI, 0x7FF);
-        x64_cmp_ri32(b, X64_RSI, sgl ? 947 : 109);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_B);
-        x64_patch_rel32(b, z1, b->p);
-        x64_patch_rel32(b, z2, b->p);
-    }
-
-    x64_patch_rel32(b, j_res_ok, b->p);
-    x64_cmp_ri32(b, X64_RAX, 0x02000000);
-    size_t j_commit_cold = x64_jcc_rel32(b, X64_CC_NE);
-
-    uint8_t *rn0_commit = b->p;
+    st->fp_hot_commit = b->p;
     if (next_mode == 0) {
         x64_movsd_mx(b, X64_RBP, CPU_OFF(fs_x) + 0, xa);
         if (use_b)
@@ -3599,165 +3884,9 @@ static int emit_fp_arith_fast(X64Ctx *ctx, uint32_t in, const uint8_t *page_host
         x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RDX);
         x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
     }
-    x64_movq_xr(b, xd, X64_RCX);
+    x64_movsd_xx(b, xd, X64_XMM0);
     if (rc)
         emit_fp_rc1(b);
-    size_t jok1 = x64_jmp_rel32(b);
-
-    x64_patch_rel32(b, j_commit_cold, b->p);
-    x64_test_rr32(b, X64_RAX, X64_RAX);
-    size_t j_rn_nz = x64_jcc_rel32(b, X64_CC_NZ);
-    /* XX==0 && RN==0: latch XX|FX if PE set in jit_tmp, then join rn0_commit */
-    x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x20);
-    size_t j_exact = x64_jcc_rel32(b, X64_CC_Z);
-    x64_or_mi32(b, X64_RBP, CPU_OFF(fpscr), (int32_t)0x82000000u);
-    x64_patch_rel32(b, j_exact, b->p);
-    x64_jmp_to(b, rn0_commit);
-
-    x64_patch_rel32(b, j_rn_nz, b->p);
-    x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x1F);
-    jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
-    emit_fp_commit_rn_nonzero(b, xd, 1);
-    if (rc)
-        emit_fp_rc1(b);
-    size_t jok2 = x64_jmp_rel32(b);
-
-    size_t jok3 = 0;
-    if (sgl) {
-        /* Cold inline path for op==59 with double-precision (non-float32) operands under RN==0:
-         * compute exact double result; whenever (r_dbl & 0x1FFFFFFF) is neither 0 nor 0x10000000 (the exact
-         * float32 midpoint) and exp is in [898, 1150] without rounding overflow, cvtsd2ss is mathematically
-         * free of double rounding and gives exact FR, FI=1, XX=1, FX, and FPRF without leaving the guest. */
-        for (int k = 0; k < n_sgl_dbl; k++)
-            x64_patch_rel32(b, j_sgl_dbl[k], b->p);
-        x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 0xFB); /* RN != 0 or any FP enable set -> helper */
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
-        emit_fp_arith_op(b, 0, xo5, xa, xb, xc);
-        x64_movq_rx(b, X64_RDX, X64_XMM0);
-        if (is_neg) {
-            x64_mov_ri64(b, X64_RSI, UINT64_C(0x8000000000000000));
-            x64_xor_rr64(b, X64_RDX, X64_RSI);
-        }
-        x64_mov_rr32(b, X64_RSI, X64_RDX);
-        x64_and_ri32(b, X64_RSI, 0x1FFFFFFF);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_Z);
-        x64_cmp_ri32(b, X64_RSI, 0x10000000);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_E);
-        x64_mov_rr64(b, X64_RCX, X64_RDX);
-        x64_shr_ri64(b, X64_RCX, 52);
-        x64_and_ri32(b, X64_RCX, 0x7FF);
-        x64_sub_ri32(b, X64_RCX, 898);
-        x64_cmp_ri32(b, X64_RCX, 1150 - 898);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
-        x64_movq_xr(b, X64_XMM0, X64_RDX);
-        x64_cvtsd2ss_xx(b, X64_XMM0, X64_XMM0);
-        x64_cvtss2sd_xx(b, X64_XMM0, X64_XMM0);
-        x64_movq_rx(b, X64_RCX, X64_XMM0);
-        x64_mov_rr64(b, X64_R11, X64_RCX);
-        x64_shr_ri64(b, X64_R11, 52);
-        x64_and_ri32(b, X64_R11, 0x7FF);
-        x64_cmp_ri32(b, X64_R11, 1150);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
-        /* Build FPSCR bits: FPRF (+norm 0x04000 / -norm 0x08000), FI (0x20000), FR (0x40000 if tail > midpoint) */
-        x64_mov_ri32(b, X64_R11, 0x00024000);
-        x64_mov_ri32(b, X64_RAX, 0x00028000);
-        x64_test_rr64(b, X64_RCX, X64_RCX);
-        x64_cmovcc_rr32(b, X64_CC_S, X64_R11, X64_RAX);
-        x64_cmp_ri32(b, X64_RSI, 0x10000000);
-        size_t j_sgl_no_fr = x64_jcc_rel32(b, X64_CC_B);
-        x64_or_ri32(b, X64_R11, 0x00040000);
-        x64_patch_rel32(b, j_sgl_no_fr, b->p);
-        x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
-        x64_test_ri32(b, X64_RAX, 0x02000000);
-        size_t j_sgl_xx1 = x64_jcc_rel32(b, X64_CC_NZ);
-        x64_or_ri32(b, X64_R11, (int32_t)0x82000000u);
-        x64_patch_rel32(b, j_sgl_xx1, b->p);
-        x64_and_ri32(b, X64_RAX, ~0x0007F000);
-        x64_or_rr32(b, X64_RAX, X64_R11);
-        x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
-        x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
-        x64_movq_xr(b, xd, X64_RCX);
-        if (rc)
-            emit_fp_rc1(b);
-        jok3 = x64_jmp_rel32(b);
-    } else {
-        /* Out-of-range double result without exceptions, committed as interp.c does (FR = FI = 0, sticky bits
-         * unchanged, FPRF from the result): an exact +-Inf from an +-Inf operand (the NaN and invalid cases
-         * already produced a NaN), and an FMA with a zero factor, exactly +-frB even when denormal or at the
-         * smallest normal exponent. Overflow, divide-by-zero and rounded tiny results take the helper. */
-        x64_patch_rel32(b, j_res_range, b->p);
-        x64_mov_rr64(b, X64_RSI, X64_RCX);
-        x64_shl_ri64(b, X64_RSI, 1);
-        x64_mov_ri64(b, X64_RDX, UINT64_C(0xFFE0000000000000));
-        x64_cmp_rr64(b, X64_RSI, X64_RDX);
-        jf[n_jf++] = x64_jcc_rel32(b, X64_CC_A);
-        size_t j_res_inf = x64_jcc_rel32(b, X64_CC_E);
-        size_t j_commit_cls = 0;
-        if (is_fma) {
-            x64_movq_rx(b, X64_RSI, xa);
-            x64_shl_ri64(b, X64_RSI, 1);
-            size_t j_za = x64_jcc_rel32(b, X64_CC_Z);
-            x64_movq_rx(b, X64_RSI, xc);
-            x64_shl_ri64(b, X64_RSI, 1);
-            jf[n_jf++] = x64_jcc_rel32(b, X64_CC_NZ);
-            x64_patch_rel32(b, j_za, b->p);
-            x64_mov_rr64(b, X64_RDX, X64_RCX);
-            x64_shr_ri64(b, X64_RDX, 52);
-            x64_and_ri32(b, X64_RDX, 0x7FF);
-            x64_mov_ri32(b, X64_RSI, 0x04000);
-            x64_mov_ri32(b, X64_R11, 0x08000);
-            x64_test_rr32(b, X64_RDX, X64_RDX);
-            size_t j_norm = x64_jcc_rel32(b, X64_CC_NZ);
-            x64_mov_ri32(b, X64_RSI, 0x14000);
-            x64_mov_ri32(b, X64_R11, 0x18000);
-            x64_patch_rel32(b, j_norm, b->p);
-            j_commit_cls = x64_jmp_rel32(b);
-        } else {
-            jf[n_jf++] = x64_jmp_rel32(b);
-        }
-        x64_patch_rel32(b, j_res_inf, b->p);
-        size_t j_inf_op[3];
-        int n_inf_op = 0;
-        for (int k = 0; k < 3; k++) {
-            if (src_xmms[k] < 0)
-                continue;
-            x64_movq_rx(b, X64_RSI, src_xmms[k]);
-            x64_shl_ri64(b, X64_RSI, 1);
-            x64_cmp_rr64(b, X64_RSI, X64_RDX);
-            j_inf_op[n_inf_op++] = x64_jcc_rel32(b, X64_CC_E);
-        }
-        jf[n_jf++] = x64_jmp_rel32(b);
-        for (int k = 0; k < n_inf_op; k++)
-            x64_patch_rel32(b, j_inf_op[k], b->p);
-        x64_mov_ri32(b, X64_RSI, 0x05000);
-        x64_mov_ri32(b, X64_R11, 0x09000);
-        if (is_fma)
-            x64_patch_rel32(b, j_commit_cls, b->p);
-        x64_test_rr64(b, X64_RCX, X64_RCX);
-        x64_cmovcc_rr32(b, X64_CC_S, X64_RSI, X64_R11);
-        x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
-        x64_and_ri32(b, X64_RAX, ~0x0007F000);
-        x64_or_rr32(b, X64_RAX, X64_RSI);
-        x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
-        x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
-        x64_movq_xr(b, xd, X64_RCX);
-        if (rc)
-            emit_fp_rc1(b);
-        jok3 = x64_jmp_rel32(b);
-    }
-
-    uint8_t *slow_bridge = b->p;
-    for (int k = 0; k < n_jf; k++)
-        x64_patch_rel32(b, jf[k], slow_bridge);
-    if (had_enables_check) {
-        st->has_jcc2 = 1;
-        st->jcc2 = x64_jmp_rel32(b);
-    } else {
-        st->jcc1 = x64_jmp_rel32(b);
-    }
-    x64_patch_rel32(b, jok1, b->p);
-    x64_patch_rel32(b, jok2, b->p);
-    x64_patch_rel32(b, jok3, b->p);
     st->resume = b->p;
     ctx->vr_slot_dirty[d_slot] = 1;
     return 1;
@@ -5954,26 +6083,18 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
         int xo = (in >> 1) & 0x3FF;
         int C = (in >> 6) & 31;
 
-        /* Bit-preserving moves (Rc=0/1) */
+        /* Bit-preserving moves (Rc=0/1), staying in XMM to avoid GPR domain crossing */
         if (op == 63 && (xo == 72 || xo == 40 || xo == 264 || xo == 136)) {
             int xb = fpr_read(ctx, breg);
             int xd = fpr_write(ctx, d);
-            if (xo == 72) { /* fmr */
+            if (xd != xb)
                 x64_movsd_xx(b, xd, xb);
-            } else {
-                x64_movq_rx(b, X64_RAX, xb);
-                if (xo == 40) { /* fneg */
-                    x64_mov_ri64(b, X64_RDX, UINT64_C(0x8000000000000000));
-                    x64_xor_rr64(b, X64_RAX, X64_RDX);
-                } else if (xo == 264) { /* fabs */
-                    x64_mov_ri64(b, X64_RDX, UINT64_C(0x7FFFFFFFFFFFFFFF));
-                    x64_and_rr64(b, X64_RAX, X64_RDX);
-                } else { /* fnabs */
-                    x64_mov_ri64(b, X64_RDX, UINT64_C(0x8000000000000000));
-                    x64_or_rr64(b, X64_RAX, X64_RDX);
-                }
-                x64_movq_xr(b, xd, X64_RAX);
-            }
+            if (xo == 40) /* fneg */
+                x64_xorpd_xm(b, xd, X64_R12, SHARED_OFF(vmx) + (int32_t)offsetof(X64VmxConsts, sign64));
+            else if (xo == 264) /* fabs */
+                x64_andpd_xm(b, xd, X64_R12, SHARED_OFF(vmx) + (int32_t)offsetof(X64VmxConsts, abs64));
+            else if (xo == 136) /* fnabs */
+                x64_orpd_xm(b, xd, X64_R12, SHARED_OFF(vmx) + (int32_t)offsetof(X64VmxConsts, sign64));
             if (rc)
                 emit_fp_rc1(b);
             ctx->insns++;
@@ -6441,12 +6562,28 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             x64_sub_ri32(b, X64_RCX, 897);
             x64_cmp_ri32(b, X64_RCX, 1150 - 897);
             size_t j_special = x64_jcc_rel32(b, X64_CC_A);
-            emit_fp_prep_mxcsr(b);
+            if (ctx->target_7447a) {
+                x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
+                size_t j_rn0_a = x64_jcc_rel32(b, X64_CC_Z);
+                x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+                x64_and_ri32(b, X64_RAX, 3);
+                x64_ldmxcsr_sib(b, X64_R12, X64_RAX, 2, SHARED_OFF(mxcsr_rm));
+                x64_patch_rel32(b, j_rn0_a, b->p);
+            } else {
+                emit_fp_prep_mxcsr(b);
+            }
             x64_cvtsd2ss_xx(b, X64_XMM1, xb);
             x64_mov_ri32(b, X64_RAX, 0x3F800000u);
             x64_movd_xr(b, X64_XMM0, X64_RAX);
             x64_divss_xx(b, X64_XMM0, X64_XMM1);
-            emit_fp_finish_mxcsr(b);
+            if (ctx->target_7447a) {
+                x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
+                size_t j_rn0_b = x64_jcc_rel32(b, X64_CC_Z);
+                x64_ldmxcsr_m(b, X64_R12, SHARED_OFF(mxcsr_rm));
+                x64_patch_rel32(b, j_rn0_b, b->p);
+            } else {
+                emit_fp_finish_mxcsr(b);
+            }
             x64_cvtss2sd_xx(b, X64_XMM0, X64_XMM0);
             x64_movq_rx(b, X64_RCX, X64_XMM0);
             x64_mov_rr64(b, X64_RSI, X64_RCX);
@@ -6467,7 +6604,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_or_rr32(b, X64_RAX, X64_RSI);
                 x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
                 x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
-                x64_movq_xr(b, xd, X64_RCX);
+                x64_movsd_xx(b, xd, X64_XMM0);
                 jok1 = x64_jmp_rel32(b);
             } else {
                 x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
@@ -6565,12 +6702,28 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             x64_sub_ri32(b, X64_RAX, 1);
             x64_cmp_ri32(b, X64_RAX, 2045);
             size_t j_special = x64_jcc_rel32(b, X64_CC_A);
-            emit_fp_prep_mxcsr(b);
+            if (ctx->target_7447a) {
+                x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
+                size_t j_rn0_a = x64_jcc_rel32(b, X64_CC_Z);
+                x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+                x64_and_ri32(b, X64_RAX, 3);
+                x64_ldmxcsr_sib(b, X64_R12, X64_RAX, 2, SHARED_OFF(mxcsr_rm));
+                x64_patch_rel32(b, j_rn0_a, b->p);
+            } else {
+                emit_fp_prep_mxcsr(b);
+            }
             x64_sqrtsd_xx(b, X64_XMM1, xb);
             x64_mov_ri64(b, X64_RAX, UINT64_C(0x3FF0000000000000));
             x64_movq_xr(b, X64_XMM0, X64_RAX);
             x64_divsd_xx(b, X64_XMM0, X64_XMM1);
-            emit_fp_finish_mxcsr(b); /* captures double PE and restores host RN=0 before float cast */
+            if (ctx->target_7447a) {
+                x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
+                size_t j_rn0_b = x64_jcc_rel32(b, X64_CC_Z);
+                x64_ldmxcsr_m(b, X64_R12, SHARED_OFF(mxcsr_rm));
+                x64_patch_rel32(b, j_rn0_b, b->p);
+            } else {
+                emit_fp_finish_mxcsr(b); /* captures double PE and restores host RN=0 before float cast */
+            }
             x64_cvtsd2ss_xx(b, X64_XMM0, X64_XMM0);
             x64_cvtss2sd_xx(b, X64_XMM0, X64_XMM0);
             x64_movq_rx(b, X64_RCX, X64_XMM0);
@@ -6588,7 +6741,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_or_ri32(b, X64_RAX, 0x04000);
                 x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
                 x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
-                x64_movq_xr(b, xd, X64_RCX);
+                x64_movsd_xx(b, xd, X64_XMM0);
                 jok1 = x64_jmp_rel32(b);
             } else {
                 x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);

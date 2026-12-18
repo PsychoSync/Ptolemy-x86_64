@@ -5976,6 +5976,54 @@ static void test_ptolemy_1_0_parity(void) {
     printf("  [PASS] test_ptolemy_1_0_parity\n");
 }
 
+static void setup_fp_cold_xx(CPU *c, uint8_t *ram) {
+    setup_ptolemy_1_0(c, ram);
+    static const uint64_t vals[8] = {
+            UINT64_C(0x3FF0000000000000), /* f11 = 1.0 */
+            UINT64_C(0x4000000000000000), /* f12 = 2.0 */
+            UINT64_C(0x3FD5555555555555), /* f13 = 1/3 (double) */
+            UINT64_C(0x400921FB54442D18), /* f14 = pi */
+            UINT64_C(0x8000000000000000), /* f15 = -0.0 */
+            UINT64_C(0x0000000000000000), /* f16 = +0.0 */
+            UINT64_C(0xFFF0000000000000), /* f17 = -Inf */
+            UINT64_C(0x7FF8000000000001), /* f18 = QNaN */
+    };
+    for (int i = 0; i < 8; i++)
+        memcpy(&c->fpr[11 + i], &vals[i], 8);
+}
+
+static void test_fp_arith_cold_and_lookahead(void) {
+    for (int rn = 0; rn < 4; rn++) {
+        for (int xx = 0; xx <= 1; xx++) {
+            g_p10_is_7447a = 1;
+            g_p10_fpscr = (uint32_t)(rn | (xx ? 0x82000000u : 0u));
+            const uint32_t prog[] = {
+                    /* Chain with pure integer ALU + fneg/fabs/fnabs lookahead between FP ops */
+                    insn_a(63, 19, 11, 12, 0, 21, 0),  /* fadd f19, f11(1.0), f12(2.0) -> exact */
+                    insn_d(14, 20, 3, 4),              /* addi r20, r3, 4 */
+                    insn_x(63, 20, 0, 19, 40, 0),      /* fneg f20, f19 */
+                    insn_a(63, 21, 20, 13, 14, 30, 0), /* fnmsub f21, f20, f14, f13 (XX=0->1, neg) */
+                    insn_d(14, 21, 20, 8),             /* addi r21, r20, 8 */
+                    insn_x(63, 22, 0, 21, 264, 1),     /* fabs. f22, f21 */
+                    insn_a(59, 23, 11, 12, 13, 28, 0), /* fmsubs f23, f11, f13, f12 (sgl with dbl f13) */
+                    insn_x(63, 24, 0, 22, 136, 0),     /* fnabs f24, f22 */
+                    insn_a(63, 25, 11, 12, 0, 18, 0),  /* fdiv f25, f11, f12 (exact 0.5) */
+                    insn_x(63, 26, 0, 11, 26, 0),      /* frsqrte f26, f11 (7447A no-MXCSR path) */
+                    insn_a(59, 27, 0, 12, 0, 24, 0),   /* fress f27, f12 */
+                    insn_a(63, 28, 15, 16, 0, 25, 0),  /* fmul f28, -0.0, +0.0 */
+                    insn_d(14, 22, 21, 12),            /* addi r22, r21, 12 */
+                    insn_x(63, 29, 0, 24, 15, 0),      /* fctiwz f29, f24 (lookahead fctiw path) */
+                    insn_a(63, 30, 17, 11, 0, 21, 0),  /* fadd f30, -Inf, 1.0 */
+                    insn_x(63, 31, 0, 0, 583, 0),      /* mffs f31 */
+            };
+            char lbl[48];
+            snprintf(lbl, sizeof lbl, "fp_cold_rn%d_xx%d", rn, xx);
+            run_diff(lbl, prog, sizeof prog / sizeof prog[0], setup_fp_cold_xx, 1);
+        }
+    }
+    printf("  [PASS] test_fp_arith_cold_and_lookahead\n");
+}
+
 int main(int argc, char **argv) {
     int bench_mode = -1;
     for (int i = 1; i < argc; i++) {
@@ -6054,6 +6102,7 @@ int main(int argc, char **argv) {
     test_phase12_mtmsr_and_l2();
     test_phase13_vmx_fp_mtdbat();
     test_ptolemy_1_0_parity();
+    test_fp_arith_cold_and_lookahead();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }
