@@ -65,12 +65,21 @@ typedef struct PtVsaGpuStats {
 } PtVsaGpuStats;
 /* Turns the path on for a card; a NULL backend draws the batches on the CPU. 0: no memory. */
 int pt_vsa100_gpu_attach(PtVsa100 *, const PtVsaGpuBackend *);
+/* AA with two passes a chip (aaCtrl bit 28: 3dfx's 4 samples on two chips): the second pass's triangles and fills are
+ * batches of their own, drawn by a backend of their own - make gives it (pt_vsa100_metal; NULL: on the CPU) when the
+ * first such triangle comes. Without this call, or when make fails, both passes are walked on the CPU. */
+void pt_vsa100_gpu_second(PtVsa100 *, int (*make)(PtVsaGpuBackend *));
 /* Back to the walk on the CPU, the open batch drawn first. */
 void pt_vsa100_gpu_detach(PtVsa100 *);
 /* The batch into the card's memory and counters (why: PT_VSA_FLUSH_*; a full batch and a swap may stay in the copies
  * until a sync - with the CPU's walk and a backend that submits). */
 void pt_vsa100_gpu_flush(PtVsa100 *);
 void pt_vsa100_gpu_flush_for(PtVsa100 *, unsigned why);
+/* A 2D fill that only stores a word of n bytes in every pixel of columns x0..x1 of rows y0..y1 of a surface (base;
+ * stride as the 3D registers have it, bit 15: tiled): 1 when the surface is a buffer the 3D registers name and the
+ * fill went among the batch's records, drawn with them in its turn; 0: it is the caller's to do. */
+int pt_vsa100_gpu_words(PtVsa100 *, uint32_t base, uint32_t stride, unsigned n, int x0, int y0, int x1, int y1,
+                        uint32_t word);
 /* The same when the bytes at an address of the card's memory are among those the batch draws or the texels it reads. */
 void pt_vsa100_gpu_touch(PtVsa100 *, uint32_t address, unsigned bytes);
 /* As pt_vsa100_gpu_touch, counted under `why` (PT_VSA_FLUSH_*). */

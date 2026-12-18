@@ -100,6 +100,11 @@ operations other than the three above, vertex programs with relative addressing,
 or parameters past c200, and a partial plane mask. Mac OS X's driver for this card offers no float textures, point
 sprites or fragment programs (`ATI_texture_float`, `ARB_point_sprite`, `ARB_fragment_program`).
 
+In Mac OS 9, ATI's RAVE and OpenGL drive the card with the drivers an eMac shipped with (ATI Graphics Accelerator
+5.6.5), which Ptolemy puts into a new Mac OS 9: the sets on Mac OS 9.2.2's CDs leave the Radeon 9000 to software. Its
+2D engine draws QuickDraw for ATI's drivers at 8, 16 and 32 bits a pixel (`src/optics/gui2d.c`); a few small icons, some
+in the Apple menu, come out on a white box.
+
 ## Radeon 7500 and the first Radeon (R100)
 
 Mac OS X 10.0 and 10.1 have 3D drivers only for these cards. `src/optics/r100.c` rewrites their register file as the
@@ -125,6 +130,14 @@ some forms of the board's picture with scan-line interleave. 3dfx's OpenGL in a 
 card. With the Radeon 9000 beside it, the Voodoo's screen is a second monitor without a menu bar, where the pointer may
 not work properly; for full stability a Mac OS 9 machine uses one card or the other.
 
+3dfx MacTools chooses how the two chips share the work: Single Chip Only, scan-line interleave (Fastest Performance) or
+2× and 4× antialiasing. All of them draw on the Mac's GPU, but here one chip is not the limit: scan-line interleave and
+antialiasing run at half the speed of one chip or less, and Single Chip Only, which new machines start with, is the
+fastest. Two approximations, both described where the code makes them (`include/pt_vsa100_pipe.h`,
+`src/vsa100_3d.c`): a 24-bit W depth keeps 16 bits of precision, since the card's own layout of it is not in our
+documents; and Z keeps 12 fraction bits at 32 bits a pixel, where the card's registers take 4, because 3dfx's OpenGL
+offsets Quake 3's marks by 3 units of the 24-bit depth and with 4 bits the marks broke into pieces.
+
 ## The original Voodoo Graphics (SST-1)
 
 `src/voodoo1.c` models the first Voodoo: one FBI and one TREX, 2 MB of frame buffer and 2 MB of texture memory. It is an
@@ -140,7 +153,7 @@ LOD bias, border colours, 3D, float, mipmapped and copied textures, every textur
 at the same place or one pixel away. It runs on either Radeon the driver accepts, at the guest's own resolution
 (`OPTICS_INTERNAL=1`).
 
-In the last regression runs before the release of Ptolemy 1.0 beta 6 (10 December 2026):
+In the last regression runs before the release of Ptolemy 1.0 (16 December 2026):
 
 - **Radeon 9700:** all 102 compared cases match. The 4 DXT format cases are skipped: the software renderer has no S3TC
   to compare with (the DXT mip cases give it the same colours uncompressed).

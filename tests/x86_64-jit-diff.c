@@ -5867,6 +5867,115 @@ static void run_bench_mode(int mode) {
     munmap(ram, BENCH_RAM);
 }
 
+static int g_p10_is_7447a;
+static uint32_t g_p10_fpscr;
+
+static void setup_ptolemy_1_0(CPU *c, uint8_t *ram) {
+    c->msr = MSR_FP | MSR_VEC;
+    c->spr[287] = g_p10_is_7447a ? 0x80030101u : 0x80010303u;
+    c->fpscr = g_p10_fpscr;
+    c->gpr[3] = 0x20000u;
+    c->gpr[4] = 0xE000AB00u; /* SO=1, OV=1, CA=1, XER[16:23]=0xAB, BC=0 */
+    c->gpr[5] = 0x6000CD05u; /* SO=0, OV=1, CA=1, XER[16:23]=0xCD, BC=5 */
+    c->gpr[6] = 0u;
+    c->gpr[7] = 0x11223344u;
+    c->gpr[8] = 0x55667788u;
+    c->gpr[10] = 0x20040u;
+    for (int i = 0; i < 64; i++)
+        ram[0x20000u + i] = (uint8_t)(0x90 + i);
+    for (int i = 0; i < 64; i++)
+        ram[0x20040u + i] = 0xAAu;
+    uint64_t fvals[10] = {
+            UINT64_C(0x8000000000000000), /* f0 = -0.0 */
+            UINT64_C(0xBFD0000000000000), /* f1 = -0.25 */
+            UINT64_C(0x3FD0000000000000), /* f2 = +0.25 */
+            UINT64_C(0x1F456789ABCDE000), /* f3 = e=500 (<874) positive */
+            UINT64_C(0x8000000012345678), /* f4 = e=0 (<874) negative subnormal */
+            UINT64_C(0x4008000000000000), /* f5 = 3.0 (inexact reciprocal/rsqrt) */
+            UINT64_C(0xC01C000000000000), /* f6 = -7.0 */
+            UINT64_C(0x0000000000000000), /* f7 = +0.0 */
+            UINT64_C(0x7FF0000000000000), /* f8 = +Inf */
+            UINT64_C(0x7FF0000000000001), /* f9 = SNaN */
+    };
+    for (int i = 0; i < 10; i++)
+        memcpy(&c->fpr[i], &fvals[i], 8);
+    uint64_t f10 = UINT64_C(0xFFF80000FFFFFFFF); /* for mtfsf 0xFF */
+    memcpy(&c->fpr[10], &f10, 8);
+}
+
+static void test_ptolemy_1_0_parity(void) {
+    /* 1. 7447A vs 7455: XER[16:23] + lswx/stswx & 127 + FPSCR bit 20 + dbl2sgl e<874 + fctiw -0 + 0*Inf+SNaN */
+    for (int is47 = 0; is47 <= 1; is47++) {
+        g_p10_is_7447a = is47;
+        g_p10_fpscr = 0u;
+        const uint32_t prog[] = {
+                insn_x(31, 4, 1, 0, 467, 0),    /* mtxer r4 (0xE000AB00: BC=0, bits[16:23]=0xAB) */
+                insn_x(31, 11, 1, 0, 339, 0),   /* mfxer r11 */
+                insn_x(31, 12, 0, 3, 533, 0),   /* lswx r12, 0, r3 -> BC=0 must load 0 bytes! */
+                insn_x(31, 7, 0, 10, 661, 0),   /* stswx r7, 0, r10 -> BC=0 must store 0 bytes! */
+                insn_x(31, 5, 1, 0, 467, 0),    /* mtxer r5 (0x6000CD05: BC=5, bits[16:23]=0xCD) */
+                insn_x(31, 13, 1, 0, 339, 0),   /* mfxer r13 */
+                insn_x(31, 14, 0, 3, 533, 0),   /* lswx r14, 0, r3 -> loads 5 bytes into r14, r15 */
+                insn_x(31, 7, 0, 10, 661, 0),   /* stswx r7, 0, r10 -> stores 5 bytes to [r10] */
+                /* FPSCR bit 20 (0x800) reserved on 7447A */
+                (63u << 26) | (0xFFu << 17) | (10u << 11) | (711u << 1), /* mtfsf 0xFF, f10 */
+                insn_x(63, 20, 0, 0, 38, 0),                             /* mtfsb1 20 (bit 0x800) */
+                (63u << 26) | (20u << 21) | (0xFu << 12) | (134u << 1),  /* mtfsfi 5, 0xF */
+                insn_x(63, 20, 0, 0, 583, 0),                            /* mffs f20 */
+                /* Reset FPSCR to 0 before FP arithmetic checks */
+                (63u << 26) | (0xFFu << 17) | (7u << 11) | (711u << 1),  /* mtfsf 0xFF, f7 (0.0) */
+                /* stfs (dbl2sgl) for e < 874 (e=500 and e=0 subnormal) */
+                insn_d(52, 3, 10, 16),          /* stfs f3, 16(r10) */
+                insn_d(52, 4, 10, 20),          /* stfs f4, 20(r10) */
+                insn_d(32, 16, 10, 16),         /* lwz r16, 16(r10) */
+                insn_d(32, 17, 10, 20),         /* lwz r17, 20(r10) */
+                /* fctiw / fctiwz negative input rounded to 0 */
+                insn_x(63, 21, 0, 0, 14, 0),    /* fctiw f21, f0 (-0.0) */
+                insn_x(63, 22, 0, 1, 14, 0),    /* fctiw f22, f1 (-0.25 -> 0) */
+                insn_x(63, 23, 0, 1, 15, 0),    /* fctiwz f23, f1 (-0.25 -> 0) */
+                insn_x(63, 24, 0, 2, 15, 0),    /* fctiwz f24, f2 (+0.25 -> 0) */
+                /* Book I 4.4: 0 * Inf + SNaN sets VXSNAN | VXIMZ */
+                insn_a(63, 25, 7, 9, 8, 29, 0), /* fmadd f25, f7(0), f8(Inf), f9(SNaN) */
+                insn_x(63, 26, 0, 0, 583, 0),   /* mffs f26 */
+        };
+        char lbl[48];
+        snprintf(lbl, sizeof lbl, "p10_7447a_%d_core", is47);
+        run_diff(lbl, prog, sizeof prog / sizeof prog[0], setup_ptolemy_1_0, 1);
+
+        /* 2. fres / frsqrte regular estimate sticky flags across all 4 rounding modes */
+        for (int rn = 0; rn < 4; rn++) {
+            g_p10_fpscr = (uint32_t)rn;
+            const uint32_t est_prog[] = {
+                    insn_a(59, 27, 0, 5, 0, 24, 0),  /* fres f27, f5 (3.0) */
+                    insn_x(63, 28, 0, 0, 583, 0),    /* mffs f28 */
+                    insn_a(59, 29, 0, 6, 0, 24, 1),  /* fres. f29, f6 (-7.0) */
+                    insn_a(63, 30, 0, 5, 0, 26, 1),  /* frsqrte. f30, f5 (3.0) */
+                    insn_x(63, 31, 0, 0, 583, 0),    /* mffs f31 */
+            };
+            snprintf(lbl, sizeof lbl, "p10_7447a_%d_fres_frsqrte_rn%d", is47, rn);
+            run_diff(lbl, est_prog, sizeof est_prog / sizeof est_prog[0], setup_ptolemy_1_0, 1);
+        }
+    }
+    /* 3. Combined CTR+CR bclr (bdnzlr eq / ne) */
+    g_p10_is_7447a = 1;
+    g_p10_fpscr = 0u;
+    const uint32_t bclr_prog[] = {
+            insn_d(14, 3, 0, 0),                       /* li r3, 0 */
+            insn_d(14, 4, 0, 5),                       /* li r4, 5 */
+            insn_x(31, 4, 9, 0, 467, 0),               /* mtctr r4 */
+            (18u << 26) | (12u) | 1u,                  /* bl +12 -> target at +12, LR = +4 */
+            insn_d(14, 5, 0, 99),                      /* li r5, 99 (reached after bclr!) */
+            (18u << 26) | (20u),                       /* b +20 (skip to halt) */
+            /* target (+24): loop incrementing r3 until r3==3 or CTR==0 via bclr BO=8 (dec CTR, !=0 AND CR bit=0) */
+            insn_d(14, 3, 3, 1),                       /* addi r3, r3, 1 */
+            insn_d(11, 0, 3, 3),                       /* cmpwi cr0, r3, 3 */
+            (19u << 26) | (0u << 21) | (2u << 16) | (16u << 1), /* bdnzlr- cr0, eq (BO=0: dec CTR, !=0 && eq==0 -> return!) */
+            insn_d(14, 6, 0, 77),                      /* li r6, 77 */
+    };
+    run_diff("p10_bclr_ctr_cr", bclr_prog, sizeof bclr_prog / sizeof bclr_prog[0], setup_ptolemy_1_0, 1);
+    printf("  [PASS] test_ptolemy_1_0_parity\n");
+}
+
 int main(int argc, char **argv) {
     int bench_mode = -1;
     for (int i = 1; i < argc; i++) {
@@ -5944,6 +6053,7 @@ int main(int argc, char **argv) {
     test_phase11c_pf_prefetch();
     test_phase12_mtmsr_and_l2();
     test_phase13_vmx_fp_mtdbat();
+    test_ptolemy_1_0_parity();
     printf("x86_64-jit-diff (%s): ALL PASSED\n", g_use_hvf ? "HVF" : "userspace");
     return 0;
 }

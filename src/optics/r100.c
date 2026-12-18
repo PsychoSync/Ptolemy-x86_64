@@ -42,11 +42,14 @@ OpticsR100 *optics_r100_create(OpticsR200 *sink) {
     OpticsR100 *r = sink ? calloc(1, sizeof *r) : NULL;
     if (r) {
         r->sink = sink;
+        optics_r200_r100_fog(sink, 1);
         r->format = UINT32_MAX;
     }
     return r;
 }
 void optics_r100_destroy(OpticsR100 *r) {
+    if (r)
+        optics_r200_r100_fog(r->sink, 0);
     free(r);
 }
 /* A vector's index as the R200's (RADEON_VS_* -> R200_VS_*): the matrices 0-63 at 0x80, the lights' vectors 64-111

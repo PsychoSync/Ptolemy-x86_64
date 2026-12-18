@@ -4,7 +4,51 @@
 #include <assert.h>
 #include <stdio.h>
 #include "r300-test.h"
+/* Index order is a permutation, starting above zero. The diagonal is not a polygon edge. */
+static int square(void *ctx, uint64_t off, void *out, size_t n) {
+    static const float xyzw[6][4] = {{0}, {0}, {0, 30, 0, 1}, {30, 0, 0, 1}, {0, 0, 0, 1}, {30, 30, 0, 1}};
+    (void)ctx;
+    if (off > sizeof xyzw || n > sizeof xyzw - off)
+        return 0;
+    memcpy(out, (const uint8_t *)xyzw + off, n);
+    return 1;
+}
+static void edge_flags(void) {
+    OpticsR300State *s = optics_r300_state_create(1);
+    assert(s);
+    triangle_state(s);
+    passthrough(s);
+    wr(s, 0x4e38, 6u << 21 | 64);
+    wr(s, 0x20b0, 0x300);
+    const uint8_t flags[] = {0, 0, 1, 0, 1, 0};
+    const uint32_t want[] = {2, 1, 1, 3, 3, 0, 0, 2}, subset[] = {2, 1, 0, 2};
+    const uint32_t narrow[] = {4u << 16 | 0x1d, 4 | 3u << 16, 5 | 2u << 16};
+    const uint32_t wide[] = {4u << 16 | 0x81d, 4, 3, 5, 2};
+    for (unsigned wide_index = 0; wide_index < 2; wide_index++)
+        for (unsigned mode = 0; mode < 4; mode++) {
+            OpticsAos aos = {.count = 1, .array = {{4, 4, 0}}, .edge = mode ? flags : NULL};
+            OpticsDraw d;
+            const char *why = NULL;
+            wr(s, 0x4288, mode == 2 ? 1 : 0x91);
+            wr(s, 0x42b8, mode == 3 ? 2 : 0);
+            assert(optics_draw_build(&d, regs, s, 0x36, wide_index ? wide : narrow, wide_index ? 5 : 3,
+                                     &aos, square, NULL, &why));
+            if (mode == 2)
+                assert(d.sprite && d.vertices == 8 && d.indices == 12);
+            else if (mode == 3)
+                assert(d.lines && !d.indices);
+            else {
+                size_t bytes = mode ? sizeof subset : sizeof want;
+                assert(d.lines && d.indices * 4 == bytes && !memcmp(d.index, mode ? subset : want, bytes));
+            }
+            optics_draw_free(&d);
+        }
+    optics_r300_state_destroy(s);
+    memset(regs, 0, sizeof regs);
+    puts("PASS: indexed wireframe boundary, edge masks, points, culling (16/32)");
+}
 int main(void) {
+    edge_flags();
     float r[4];
     uint32_t w[4] = {0x80ff4000, 0x00017fff, 0, 0};
     decode_stream(4 | 1u << 15, 0, w, r); /* BYTE, NORMALIZE: x = bits 7:0 */

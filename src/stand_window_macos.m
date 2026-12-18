@@ -2,6 +2,7 @@
  * Window for the standalone board. AppKit owns the main thread; the machine (HVF vCPU,
  * devices) runs on its own thread. The frame is drawn by Metal straight from VRAM (no CPU copy): a fragment
  * shader decodes the VBE mode (8 bpp via DAC palette, 15/16/24/32 bpp, either byte order). */
+#import "pt_localization.h"
 #import "guest_window_macos.h"
 #import "../guest/agent/about.h" /* About Ptolemy, with its puzzle; shared with the launcher and Ptolemy Tools */
 #import <Metal/Metal.h>
@@ -21,6 +22,7 @@
 #include <mach-o/ldsyms.h>
 #import <Carbon/Carbon.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
 
 static NSString *const shader =
         @"#include <metal_stdlib>\n"
@@ -76,8 +78,8 @@ static NSString *const shader =
          "    } else if (p.bpp == 16 || p.bpp == 15) {\n"
          "        a += x * 2;\n"
          "        uint v = p.be ? (uint(m[a]) << 8 | uint(m[a + 1])) : (uint(m[a + 1]) << 8 | uint(m[a]));\n"
-         "        c = p.bpp == 15 ? float3((v >> 10 & 31) << 3, (v >> 5 & 31) << 3, (v & 31) << 3)\n"
-         "                : float3((v >> 11 & 31) << 3, (v >> 5 & 63) << 2, (v & 31) << 3);\n"
+         "        uint r = (v >> (p.bpp == 15 ? 10 : 11)) & 31, levels = p.bpp == 15 ? 31 : 63;\n"
+         "        c = float3(r * 255 / 31, ((v >> 5) & levels) * 255 / levels, (v & 31) * 255 / 31);\n"
          "    } else {\n"
          "        uchar4 q = pal[m[a + x]];\n"
          "        c = float3(q.x, q.y, q.z);\n"
@@ -296,14 +298,14 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
         NSError *e = nil;
         if (![tar launchAndReturnError:&e]) {
             NSLog(@"Drop: tar failed: %@", e);
-            *out = @"the folder could not be packed";
+            *out = PTL(@"the folder could not be packed");
             return -1;
         }
         [tar waitUntilExit];
         if (tar.terminationStatus) {
             NSLog(@"Drop: tar status %d for %@", tar.terminationStatus, src);
             unlink(tmp.fileSystemRepresentation);
-            *out = @"the folder could not be packed";
+            *out = PTL(@"the folder could not be packed");
             return -1;
         }
         src = tmp;
@@ -334,6 +336,20 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
     return rc;
 }
 
+/* The layer carries encoded RGB. Do not apply a second power curve to a calibrated guest. */
+static void tag_srgb(CAMetalLayer *layer) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    layer.colorspace = space;
+    CGColorSpaceRelease(space);
+    layer.wantsExtendedDynamicRangeContent = NO;
+}
+static BOOL leopard_srgb(NSString *profile) {
+    if (getenv("PT_COLOR_SRGB") || ![PTGuestName() isEqualToString:@"Leopard"])
+        return NO;
+    NSString *name = [profile stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return [name isEqualToString:@"sRGB IEC61966-2.1"] || [name isEqualToString:@"sRGB Profile"];
+}
+
 @interface PTStandActions : NSObject <PTGuestWindowActions, NSApplicationDelegate>
 @property(atomic) unsigned scaling; /* 0 fit, 1 integer, 2 stretch */
 @property(atomic) BOOL upscale; /* View > MetalFX Upscaling (PT_UPSCALE=1 at the start) */
@@ -344,10 +360,17 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
 /* Once a start, when the agent is up: a guest older than the last update of its version (combos above) is offered it in
  * a Finder dialog - Download, Later, or Do Not Ask Again (PT_UPDATE_OFFER=0: never). */
 - (void)offerSystemUpdate;
+- (void)checkClassicWatch;
+@property(nonatomic) unsigned watchEvent;
+@property(nonatomic) NSAlert *watchAlert;
 - (void)useSRGBProfile;
 @property(nonatomic, weak) PTGuestWindow *window;
+@property(nonatomic, weak) CAMetalLayer *displayLayer;
 @end
 @implementation PTStandActions
+- (unsigned)guestCPUSpeed:(unsigned)percent {
+    return self.stopped || !config->cpu_speed ? 100 : config->cpu_speed(percent);
+}
 - (void)pauseGuest:(BOOL)pause { /* the CPU owner pauses at its next service (virtual time stops) */
     if (self.stopped)
         return;
@@ -369,6 +392,46 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
     PtInputEvent release = {.type = PT_INPUT_RELEASE};
     pt_input_send(config->input, &release);
 }
+/* The guest continues to run. A recovered episode cannot authorize a later restart. */
+- (void)checkClassicWatch {
+    if (self.stopped || !config->watch)
+        return;
+    unsigned event = atomic_load(config->watch);
+    if (event == self.watchEvent)
+        return;
+    NSWindow *w = self.window.window;
+    if (self.watchAlert) {
+        if (w.attachedSheet == self.watchAlert.window)
+            [w endSheet:self.watchAlert.window returnCode:NSModalResponseCancel];
+        return;
+    }
+    if (!event) {
+        self.watchEvent = 0;
+        return;
+    }
+    if (!w || w.attachedSheet || self.asked || atomic_load(config->pause) || getenv("PT_HIDE"))
+        return;
+    self.watchEvent = event;
+    NSAlert *a = [NSAlert new];
+    self.watchAlert = a;
+    a.alertStyle = NSAlertStyleWarning;
+    a.messageText = PTL(@"Mac OS 9 may have stopped responding");
+    NSString *detail = (event & 3) == PT_WATCH_FIFO ?
+        PTL(@"The graphics driver has waited over 10 seconds for the Voodoo 5 command queue to advance.") :
+        PTL(@"Mac OS 9 has left a timer interrupt pending for over 10 seconds.");
+    a.informativeText = [detail stringByAppendingString:
+        PTL(@" Waiting leaves Mac OS 9 running. Forcing a restart or quitting now can lose unsaved work and damage open files.")];
+    [a addButtonWithTitle:PTL(@"Wait")];
+    [a addButtonWithTitle:PTL(@"Force Restart")].hasDestructiveAction = YES;
+    [a addButtonWithTitle:PTL(@"Force Quit")].hasDestructiveAction = YES;
+    [a beginSheetModalForWindow:w completionHandler:^(NSModalResponse response) {
+        self.watchAlert = nil;
+        if (self.stopped || atomic_load(config->watch) != event)
+            return;
+        if (response == NSAlertSecondButtonReturn || response == NSAlertThirdButtonReturn)
+            [self forceStopGuest:response == NSAlertSecondButtonReturn];
+    }];
+}
 - (void)resetGuest {
     [self askGuest:YES];
 }
@@ -381,14 +444,14 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
     if (self.asked || !config->agent_socket) {
         [self offerForce:restart
                   detail:self.asked
-                                 ? [NSString stringWithFormat:@"%@ was asked and is still running: an application may be waiting for you, or the request was cancelled in %@.", PTGuestName(), PTGuestName()]
+                                 ? [NSString stringWithFormat:PTL(@"%@ was asked and is still running: an application may be waiting for you, or the request was cancelled in %@."), PTGuestName(), PTGuestName()]
                                  : nil];
         return;
     }
     if (atomic_load(config->pause))
         [self pauseGuest:NO]; /* a paused guest cannot answer */
     self.asked = YES;
-    [self.window setGuestActivity:restart ? @"Restarting…" : @"Shutting Down…"];
+    [self.window setGuestActivity:restart ? PTL(@"Restarting…") : PTL(@"Shutting Down…")];
     NSString *path = @(config->agent_socket), *verb = restart ? @"restart" : @"shut down";
     /* Measured: Tiger restarted in 4 s and shut down in 5 s this way, with the Ptolemy Agent running; files written just
      * before were intact after both, while an immediate stop lost 2 of 73. */
@@ -417,7 +480,7 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
                 self.asked = NO;
                 [self.window setGuestActivity:nil];
                 [self offerForce:restart
-                          detail:rc > 0 ? [NSString stringWithFormat:@"%@ did not accept the request (%@).", PTGuestName(), text]
+                          detail:rc > 0 ? [NSString stringWithFormat:PTL(@"%@ did not accept the request (%@)."), PTGuestName(), text]
                                         : nil];
             }
         });
@@ -429,15 +492,15 @@ static int drop_to_guest(NSString *sock, NSURL *url, PTAgentCancellation *operat
     NSAlert *a = [NSAlert new];
     a.alertStyle = NSAlertStyleWarning;
     NSString *guest = PTGuestName();
-    a.messageText = restart ? [NSString stringWithFormat:@"Force %@ to restart?", guest]
-                            : [NSString stringWithFormat:@"Force %@ to shut down?", guest];
+    a.messageText = restart ? [NSString stringWithFormat:PTL(@"Force %@ to restart?"), guest]
+                            : [NSString stringWithFormat:PTL(@"Force %@ to shut down?"), guest];
     a.informativeText = [NSString
-            stringWithFormat:@"%@ Forcing stops %@ at once: what it has not yet written to its disk is lost. "
-                              "You can also choose %@ in %@’s Apple menu.",
-                             detail ?: [NSString stringWithFormat:@"%@ cannot be asked: Ptolemy Tools are not running in it.", guest],
-                             guest, restart ? @"Restart" : @"Shut Down", guest];
-    [a addButtonWithTitle:@"Cancel"];
-    [a addButtonWithTitle:restart ? @"Force Restart" : @"Force Shut Down"].hasDestructiveAction = YES;
+            stringWithFormat:PTL(@"%@ Forcing stops %@ at once: what it has not yet written to its disk is lost. "
+                              "You can also choose %@ in %@’s Apple menu."),
+                             detail ?: [NSString stringWithFormat:PTL(@"%@ cannot be asked: Ptolemy Tools are not running in it."), guest],
+                             guest, restart ? PTL(@"Restart") : PTL(@"Shut Down"), guest];
+    [a addButtonWithTitle:PTL(@"Cancel")];
+    [a addButtonWithTitle:restart ? PTL(@"Force Restart") : PTL(@"Force Shut Down")].hasDestructiveAction = YES;
     [a beginSheetModalForWindow:self.window.window
               completionHandler:^(NSModalResponse response) {
                   if (response == NSAlertSecondButtonReturn)
@@ -514,9 +577,9 @@ static NSString *PTSaveScreenshot(NSString *ppm) {
         [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!self.stopped)
-                [self.window showHint:saved ? [@"Screenshot on the Desktop: " stringByAppendingString:saved]
-                                      : done ? @"No picture to save yet"
-                                             : @"Paused: resume the machine to take a screenshot"];
+                [self.window showHint:saved ? [PTL(@"Screenshot on the Desktop: ") stringByAppendingString:saved]
+                                      : done ? PTL(@"No picture to save yet")
+                                             : PTL(@"Paused: resume the machine to take a screenshot")];
         });
     });
 }
@@ -659,7 +722,7 @@ static uint64_t clip_gen;
                 if (self.stopped)
                     return;
                 NSAlert *a = [NSAlert new];
-                a.messageText = [NSString stringWithFormat:@"%@ could not use this image", PTGuestName()];
+                a.messageText = [NSString stringWithFormat:PTL(@"%@ could not use this image"), PTGuestName()];
                 a.informativeText = [NSString stringWithFormat:@"%@: %s.", path.lastPathComponent, strerror(e)];
                 [a beginSheetModalForWindow:self.window.window completionHandler:nil];
             });
@@ -670,9 +733,9 @@ static uint64_t clip_gen;
     if (!config->media || self.stopped)
         return;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.prompt = @"Insert";
+    panel.prompt = PTL(@"Insert");
     panel.message = [NSString
-            stringWithFormat:@"Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive to give to %@.", PTGuestName()];
+            stringWithFormat:PTL(@"Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive to give to %@."), PTGuestName()];
     [panel beginSheetModalForWindow:self.window.window
                   completionHandler:^(NSModalResponse response) {
                       if (response == NSModalResponseOK && panel.URL)
@@ -720,22 +783,22 @@ static uint64_t clip_gen;
                                                                           stringFromByteCount:[disk[@"Size"] longLongValue]
                                                                                    countStyle:NSByteCountFormatterCountStyleFile],
                                                                   volumes.count ? [volumes componentsJoinedByString:@", "]
-                                                                                : @"no volumes this Mac can name"]];
+                                                                                : PTL(@"no volumes this Mac can name")]];
             }
-            a.messageText = devices.count ? @"Insert an External Disk (Experimental)" : @"No External Disk Found";
+            a.messageText = devices.count ? PTL(@"Insert an External Disk (Experimental)") : PTL(@"No External Disk Found");
             a.informativeText =
                     devices.count
-                            ? [NSString stringWithFormat:@"The disk is unmounted from this Mac and given to %@ as a read-only "
+                            ? [NSString stringWithFormat:PTL(@"The disk is unmounted from this Mac and given to %@ as a read-only "
                                                           "disk: nothing is written to it. macOS asks for an administrator’s "
                                                           "password to read the disk. Eject it with Media > Eject Disk Image; "
-                                                          "this Mac then mounts it again.",
+                                                          "this Mac then mounts it again."),
                                                          PTGuestName()]
-                            : @"Connect a USB or FireWire disk to this Mac and choose this command again.";
+                            : PTL(@"Connect a USB or FireWire disk to this Mac and choose this command again.");
             if (devices.count) {
                 a.accessoryView = choice;
-                [a addButtonWithTitle:@"Insert"];
+                [a addButtonWithTitle:PTL(@"Insert")];
             }
-            [a addButtonWithTitle:@"Cancel"];
+            [a addButtonWithTitle:PTL(@"Cancel")];
             [a beginSheetModalForWindow:self.window.window
                       completionHandler:^(NSModalResponse response) {
                           if (devices.count && response == NSAlertFirstButtonReturn)
@@ -759,13 +822,13 @@ static uint64_t clip_gen;
         return;
     }
     NSAlert *a = [NSAlert new];
-    a.messageText = [NSString stringWithFormat:@"Insert “%@” as a disk?", path.lastPathComponent];
-    a.informativeText = [NSString stringWithFormat:@"%@ gets it as a read-only disk, and the image is not changed. Or "
-                                                    "copy the file itself to %@’s desktop.",
+    a.messageText = [NSString stringWithFormat:PTL(@"Insert “%@” as a disk?"), path.lastPathComponent];
+    a.informativeText = [NSString stringWithFormat:PTL(@"%@ gets it as a read-only disk, and the image is not changed. Or "
+                                                    "copy the file itself to %@’s desktop."),
                                                    PTGuestName(), PTGuestName()];
-    [a addButtonWithTitle:@"Insert"];
-    [a addButtonWithTitle:@"Copy File"];
-    [a addButtonWithTitle:@"Cancel"];
+    [a addButtonWithTitle:PTL(@"Insert")];
+    [a addButtonWithTitle:PTL(@"Copy File")];
+    [a addButtonWithTitle:PTL(@"Cancel")];
     [a beginSheetModalForWindow:self.window.window
               completionHandler:^(NSModalResponse response) {
                   if (response == NSAlertFirstButtonReturn)
@@ -779,27 +842,27 @@ static uint64_t clip_gen;
         if (self.stopped)
             return;
         NSAlert *a = [NSAlert new];
-        a.messageText = [NSString stringWithFormat:@"%@ is using the disc in the CD/DVD drive", PTGuestName()];
-        a.informativeText = [NSString stringWithFormat:@"Eject it in %@ first (drag its icon to the Trash), then try again.", PTGuestName()];
+        a.messageText = [NSString stringWithFormat:PTL(@"%@ is using the disc in the CD/DVD drive"), PTGuestName()];
+        a.informativeText = [NSString stringWithFormat:PTL(@"Eject it in %@ first (drag its icon to the Trash), then try again."), PTGuestName()];
         [a beginSheetModalForWindow:self.window.window completionHandler:nil];
     });
 }
 - (void)about:(id)sender {
     (void)sender;
     const char *v = getenv("PT_PRODUCT_VERSION"); /* the launcher's version and build label */
-    [PTAboutView showPtolemy:v ? @(v) : @"(development build)"];
+    [PTAboutView showPtolemy:v ? @(v) : PTL(@"(development build)")];
 }
 /* Explains to the user what the web gateway (web_macos.m) does for the guest's browsers. */
 - (void)aboutWeb:(id)sender {
     (void)sender;
     NSAlert *a = [NSAlert new];
     NSString *guest = PTGuestName();
-    a.messageText = [NSString stringWithFormat:@"Web pages in %@", guest];
+    a.messageText = [NSString stringWithFormat:PTL(@"Web pages in %@"), guest];
     a.informativeText = [NSString
-            stringWithFormat:@"%@'s own browsers can no longer open most of today's secure sites. To help them, your Mac fetches http:// pages "
+            stringWithFormat:PTL(@"%@'s own browsers can no longer open most of today's secure sites. To help them, your Mac fetches http:// pages "
                               "for %@ over a secure HTTPS connection whenever the site offers one, and adjusts them a little (links, newer picture formats) "
                               "so %@ can show them. All of this happens on this Mac and nothing is sent anywhere else: the sites are reached the same way "
-                              "as when you browse on your Mac. Browsers that handle https:// themselves, such as PowerFox, connect directly.",
+                              "as when you browse on your Mac. Browsers that handle https:// themselves, such as PowerFox, connect directly."),
                              guest, guest, guest];
     if (self.window.window)
         [a beginSheetModalForWindow:self.window.window completionHandler:nil];
@@ -929,12 +992,17 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     }
     state = 1;
     NSString *sock = @(config->agent_socket);
+    /* Calibrator can also save named profiles under Profiles:Displays. Keep those. */
+    NSString *policy = @"if (location of display profile of display 1 as string) contains \":ColorSync:Profiles:Displays:\" then set display profile of display 1 to (first profile whose name contains \"sRGB\")";
+    if ([PTGuestName() isEqualToString:@"Leopard"])
+        policy = [@"if (name of display profile of display 1 as string) is in {\"Display\", \"VGA Display\"} then\n"
+                stringByAppendingFormat:@"%@\nend if", policy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *out = nil;
         int rc = agent_request_soon(sock, 1,
                                     argv_body(@[
                                         @"/usr/bin/osascript", @"-e", @"tell application \"ColorSyncScripting\"", @"-e",
-                                        @"if (location of display profile of display 1 as string) contains \":ColorSync:Profiles:Displays:\" then set display profile of display 1 to (first profile whose name contains \"sRGB\")",
+                                        policy,
                                         @"-e", @"get name of display profile of display 1", @"-e", @"end tell"
                                     ]),
                                     60, &out);
@@ -942,6 +1010,10 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
             fprintf(stderr, "display profile: %s\n", out.UTF8String ?: "");
         dispatch_async(dispatch_get_main_queue(), ^{
             state = rc ? 0 : 2;
+            if (!rc && !self.stopped && self.displayLayer && leopard_srgb(out)) {
+                tag_srgb(self.displayLayer);
+                fprintf(stderr, "display: Leopard sRGB profile confirmed, layer tagged sRGB\n");
+            }
         });
     });
 }
@@ -960,9 +1032,9 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
         return;
     }
     NSAlert *sheet = [NSAlert new];
-    sheet.messageText = [NSString stringWithFormat:@"Downloading the Mac OS X %s Update from Apple…", c->last];
-    sheet.informativeText = [NSString stringWithFormat:@"%d MB. It goes to %@’s desktop when it is here.", c->mb, PTGuestName()];
-    [sheet addButtonWithTitle:@"Cancel"];
+    sheet.messageText = [NSString stringWithFormat:PTL(@"Downloading the Mac OS X %s Update from Apple…"), c->last];
+    sheet.informativeText = [NSString stringWithFormat:PTL(@"%d MB. It goes to %@’s desktop when it is here."), c->mb, PTGuestName()];
+    [sheet addButtonWithTitle:PTL(@"Cancel")];
     NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 320, 20)];
     bar.indeterminate = NO;
     bar.maxValue = 1;
@@ -988,9 +1060,9 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                           [self exchangeFiles:@[ file ]];
                       else if (error.code != NSURLErrorCancelled) {
                           NSAlert *a = [NSAlert new];
-                          a.messageText = @"The update could not be downloaded";
+                          a.messageText = PTL(@"The update could not be downloaded");
                           a.informativeText = e ? e.localizedDescription
-                                                : @"Apple's server answered with an error, or the file differs from the one Apple published.";
+                                                : PTL(@"Apple's server answered with an error, or the file differs from the one Apple published.");
                           [a beginSheetModalForWindow:self.window.window completionHandler:nil];
                       }
                   });
@@ -1025,9 +1097,9 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     NSMutableArray<NSURL *> *queue = [files mutableCopy];
     self.sendQueue = queue;
     NSAlert *sheet = [NSAlert new];
-    sheet.messageText = [NSString stringWithFormat:@"Copying to %@…", PTGuestName()];
-    sheet.informativeText = [NSString stringWithFormat:@"Each file appears on %@’s desktop when it is complete.", PTGuestName()];
-    [sheet addButtonWithTitle:@"Stop"];
+    sheet.messageText = [NSString stringWithFormat:PTL(@"Copying to %@…"), PTGuestName()];
+    sheet.informativeText = [NSString stringWithFormat:PTL(@"Each file appears on %@’s desktop when it is complete."), PTGuestName()];
+    [sheet addButtonWithTitle:PTL(@"Stop")];
     NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 40)];
     NSTextField *label = [NSTextField labelWithString:@""];
     label.frame = NSMakeRect(0, 22, 320, 18);
@@ -1071,7 +1143,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                                          label.stringValue =
                                                  on ? [NSString
                                                               stringWithFormat:
-                                                                      @"%@ — %@ of %@", current,
+                                                                      PTL(@"%@ — %@ of %@"), current,
                                                                       [NSByteCountFormatter
                                                                               stringFromByteCount:(long long)done
                                                                                        countStyle:
@@ -1104,7 +1176,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                     [failed addObject:[NSString stringWithFormat:@"%@: %@", url.lastPathComponent,
                                                                  why.length
                                                                          ? why
-                                                                         : @"Ptolemy Tools did not answer"]];
+                                                                         : PTL(@"Ptolemy Tools did not answer")]];
                 }
             }
         }
@@ -1123,8 +1195,8 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                 return;
             NSAlert *a = [NSAlert new];
             a.messageText =
-                    list.count == 1 ? [NSString stringWithFormat:@"A File Was Not Copied to %@", PTGuestName()]
-                                    : [NSString stringWithFormat:@"Some Files Were Not Copied to %@", PTGuestName()];
+                    list.count == 1 ? [NSString stringWithFormat:PTL(@"A File Was Not Copied to %@"), PTGuestName()]
+                                    : [NSString stringWithFormat:PTL(@"Some Files Were Not Copied to %@"), PTGuestName()];
             a.informativeText = [list componentsJoinedByString:@"\n"];
             [a beginSheetModalForWindow:self.window.window completionHandler:nil];
         });
@@ -1135,16 +1207,16 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     if (!sock || self.stopped)
         return;
     NSAlert *a = [NSAlert new];
-    a.messageText = [NSString stringWithFormat:@"Get Files from %@", PTGuestName()];
+    a.messageText = [NSString stringWithFormat:PTL(@"Get Files from %@"), PTGuestName()];
     a.informativeText = [NSString
-            stringWithFormat:@"Enter the path of a file or folder in %@ (~ is your home folder there). A folder arrives as a "
-                              "ZIP archive (from Mac OS X 10.2, a .tar.gz). Nothing on the Mac is replaced.",
+            stringWithFormat:PTL(@"Enter the path of a file or folder in %@ (~ is your home folder there). A folder arrives as a "
+                              "ZIP archive (from Mac OS X 10.2, a .tar.gz). Nothing on the Mac is replaced."),
                              PTGuestName()];
     NSTextField *path = [NSTextField textFieldWithString:@"~/Desktop/"];
     path.frame = NSMakeRect(0, 0, 420, 24);
     a.accessoryView = path;
-    [a addButtonWithTitle:@"Choose Destination…"];
-    [a addButtonWithTitle:@"Cancel"];
+    [a addButtonWithTitle:PTL(@"Choose Destination…")];
+    [a addButtonWithTitle:PTL(@"Cancel")];
     NSString *socket = @(sock);
     [a beginSheetModalForWindow:self.window.window
               completionHandler:^(NSModalResponse response) {
@@ -1156,7 +1228,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                   NSOpenPanel *panel = [NSOpenPanel openPanel];
                   panel.canChooseDirectories = YES;
                   panel.canChooseFiles = NO;
-                  panel.prompt = @"Receive File";
+                  panel.prompt = PTL(@"Receive File");
                   [panel beginSheetModalForWindow:self.window.window
                                 completionHandler:^(NSModalResponse result) {
                                     if (result != NSModalResponseOK)
@@ -1165,9 +1237,9 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                                             dataUsingEncoding:NSUTF8StringEncoding];
                                     PTAgentCancellation *operation = [PTAgentCancellation new];
                                     NSAlert *progress = [NSAlert new];
-                                    progress.messageText = @"Receiving File…";
+                                    progress.messageText = PTL(@"Receiving File…");
                                     progress.informativeText = guest;
-                                    [progress addButtonWithTitle:@"Cancel Transfer"];
+                                    [progress addButtonWithTitle:PTL(@"Cancel Transfer")];
                                     [progress beginSheetModalForWindow:self.window.window
                                                      completionHandler:^(NSModalResponse response) {
                                                          if (response == NSAlertFirstButtonReturn)
@@ -1196,7 +1268,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                                         if (![file hasPrefix:@"/"]) {
                                             status = status ?: -1;
                                             if (!output.length)
-                                                output = @"the path is not a file or folder in the guest";
+                                                output = PTL(@"the path is not a file or folder in the guest");
                                         } else if (!operation.cancelled) {
                                             NSData *source = [file dataUsingEncoding:NSUTF8StringEncoding];
                                             NSMutableData *body = [NSMutableData data];
@@ -1219,19 +1291,19 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                                             [self.window.window endSheet:progress.window returnCode:NSModalResponseOK];
                                             NSAlert *done = [NSAlert new];
                                             BOOL cancelled = operation.cancelled;
-                                            done.messageText = cancelled ? @"Transfer Cancelled"
-                                                               : status  ? @"File Was Not Received"
-                                                                         : @"File Received";
+                                            done.messageText = cancelled ? PTL(@"Transfer Cancelled")
+                                                               : status  ? PTL(@"File Was Not Received")
+                                                                         : PTL(@"File Received");
                                             done.informativeText =
                                                     cancelled
-                                                            ? @"No partial file is published. A file that completed before cancellation may remain."
+                                                            ? PTL(@"No partial file is published. A file that completed before cancellation may remain.")
                                                     : status
-                                                            ? [NSString stringWithFormat:@"%@\nCheck the path, available space, and Ptolemy "
-                                                                                          "Tools. Existing files were preserved.",
+                                                            ? [NSString stringWithFormat:PTL(@"%@\nCheck the path, available space, and Ptolemy "
+                                                                                          "Tools. Existing files were preserved."),
                                                                                          [output stringByTrimmingCharactersInSet:
                                                                                                          NSCharacterSet.whitespaceAndNewlineCharacterSet]
                                                                                                  ?: @""]
-                                                            : [NSString stringWithFormat:@"%@ was saved to %@.",
+                                                            : [NSString stringWithFormat:PTL(@"%@ was saved to %@."),
                                                                                          file.lastPathComponent,
                                                                                          panel.URL.path];
                                             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1299,12 +1371,9 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     _dev = MTLCreateSystemDefaultDevice();
     _caps = optics_gpu_caps(_dev);
     _queue = [_dev newCommandQueue];
-    if (pt_env_flag("PT_COLOR_SRGB")) {
-        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        view.metalLayer.colorspace = space;
-        CGColorSpaceRelease(space);
-        view.metalLayer.wantsExtendedDynamicRangeContent = NO;
-    }
+    actions.displayLayer = view.metalLayer;
+    if (pt_env_flag("PT_COLOR_SRGB"))
+        tag_srgb(view.metalLayer);
     view.metalLayer.device = _dev;
     view.metalLayer.framebufferOnly = YES;
     NSError *e = nil;
@@ -1399,6 +1468,7 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
     }
     [_actions.window updateCaptureSuggestion];
     [_actions syncInputSource];
+    [_actions checkClassicWatch];
     [_actions offerSystemUpdate];
     [_actions useSRGBProfile];
     [_view pollPointer];
@@ -1523,6 +1593,13 @@ static BOOL update_file_ok(NSURL *file, const char *sha1) {
                                                    : 1; /* pointer maps through the drawn image */
     _view.guestRasterSize = NSMakeSize(m.width, m.height);
     _view.guestRect = m.enabled ? NSMakeRect(p.ox / k, p.oy / k, m.width * p.sx / k, m.height * p.sy / k) : NSZeroRect;
+    { /* A window resized by hand keeps the guest's shape, without bars (GitHub #25); full screen is the screen's */
+        NSWindow *win = _view.window;
+        NSSize shape = NSMakeSize(m.width, m.height);
+        if (m.enabled && m.width && m.height && !(win.styleMask & NSWindowStyleMaskFullScreen) &&
+            !NSEqualSizes(win.contentAspectRatio, shape))
+            win.contentAspectRatio = shape;
+    }
     _view.pointerSuspended = NO;
     /* Nothing new since the last presentation: the layer keeps showing it (no redraw and composite at 60 Hz). */
     if (_last && rf.ticket.epoch == _shownTicket.epoch && rf.ticket.seq == _shownTicket.seq &&
@@ -1626,12 +1703,31 @@ static void pt_engine_icon(void) {
         NSApp.applicationIconImage = icon;
 }
 
+/* The machine's own name in place of "Ptolemy Engine" - the Dock's tooltip, the menu bar, Activity Monitor (GitHub #46,
+ * adespoton): PT_MACHINE_NAME, from the launcher. A bare executable can change the name LaunchServices shows for it only
+ * through LaunchServices' unpublished calls; they are looked up, not linked, so a macOS without them keeps the name. */
+static void pt_set_machine_name(void) {
+    const char *name = getenv("PT_MACHINE_NAME");
+    NSString *s = name && *name ? [NSString stringWithUTF8String:name] : nil;
+    if (!s.length)
+        return;
+    [[NSProcessInfo processInfo] setProcessName:s];
+    CFTypeRef (*asn)(void) = (CFTypeRef(*)(void))dlsym(RTLD_DEFAULT, "_LSGetCurrentApplicationASN");
+    OSStatus (*set)(int, CFTypeRef, CFStringRef, CFStringRef, CFDictionaryRef *) =
+            (OSStatus(*)(int, CFTypeRef, CFStringRef, CFStringRef, CFDictionaryRef *))dlsym(
+                    RTLD_DEFAULT, "_LSSetApplicationInformationItem");
+    CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, "_kLSDisplayNameKey");
+    CFTypeRef me = asn ? asn() : NULL;
+    if (me && set && key && *key)
+        set(-2 /* kLSDefaultSessionID */, me, *key, (__bridge CFStringRef)s, NULL);
+}
 /* The engine is its own Dock item, separate from the launcher. Its icon follows the system the launcher boots:
  * PT_GUEST_SYSTEM names it ("Tiger", "Mac OS 9", ...); the emblem is guest-<slug>.png next to this executable
  * (Contents/Resources in the product bundle), the same file the launcher shows in its sidebar. The slug is the
  * system name lowercased with spaces turned to hyphens, so a new system needs only its guest-<slug>.png asset -
  * no engine or build change. An absent file (e.g. running the build tree directly) leaves the default icon alone. */
 static void pt_set_dock_icon(NSApplication *app) {
+    pt_set_machine_name(); /* the name with the icon */
     const char *system = getenv("PT_GUEST_SYSTEM");
     if (!system)
         return;
@@ -1646,9 +1742,17 @@ static void pt_set_dock_icon(NSApplication *app) {
     NSString *slug = [[NSString stringWithUTF8String:system] lowercaseString];
     slug = [slug stringByReplacingOccurrencesOfString:@" " withString:@"-"];
     NSString *file = [NSString stringWithFormat:@"%sguest-%@.png", path, slug];
-    NSImage *icon = [[NSImage alloc] initWithContentsOfFile:file];
-    if (!icon)
+    NSImage *art = [[NSImage alloc] initWithContentsOfFile:file];
+    if (!art)
         return;
+    /* The art fills about 92% of its canvas, a macOS app icon about 84%: drawn 9% smaller, the same size as its Dock
+     * neighbours (owner 15.12). */
+    NSImage *icon = [NSImage imageWithSize:art.size
+                                   flipped:NO
+                            drawingHandler:^BOOL(NSRect r) {
+                                [art drawInRect:NSInsetRect(r, r.size.width * 0.045, r.size.height * 0.045)];
+                                return YES;
+                            }];
     [app setApplicationIconImage:icon];
     NSLog(@"Dock icon: %@", file);
 }
@@ -1756,9 +1860,9 @@ int pt_stand_window_main(PtStandWindow *w) {
         NSMenuItem *appItem = [NSMenuItem new];
         [bar addItem:appItem];
         NSMenu *appMenu = [NSMenu new];
-        [appMenu addItemWithTitle:@"About Ptolemy" action:@selector(about:) keyEquivalent:@""].target = actions;
+        [appMenu addItemWithTitle:PTL(@"About Ptolemy") action:@selector(about:) keyEquivalent:@""].target = actions;
         [appMenu addItem:[NSMenuItem separatorItem]];
-        [appMenu addItemWithTitle:@"Quit Ptolemy"
+        [appMenu addItemWithTitle:PTL(@"Quit Ptolemy")
                            action:@selector(terminate:)
                     keyEquivalent:win.displayView.inputPolicyEnabled ? @"" : @"q"];
         appItem.submenu = appMenu;
@@ -1769,11 +1873,11 @@ int pt_stand_window_main(PtStandWindow *w) {
             [bar addItem:it];
         }
         NSMenuItem *helpItem = [NSMenuItem new];
-        NSMenu *help = [[NSMenu alloc] initWithTitle:@"Help"];
+        NSMenu *help = [[NSMenu alloc] initWithTitle:PTL(@"Help")];
         helpItem.submenu = help;
-        helpItem.title = @"Help";
+        helpItem.title = PTL(@"Help");
         [bar addItem:helpItem];
-        [help addItemWithTitle:[NSString stringWithFormat:@"Web Pages in %@", PTGuestName()]
+        [help addItemWithTitle:[NSString stringWithFormat:PTL(@"Web Pages in %@"), PTGuestName()]
                         action:@selector(aboutWeb:)
                  keyEquivalent:@""].target = actions;
         app.helpMenu = help;
@@ -1839,7 +1943,7 @@ int pt_stand_window_main(PtStandWindow *w) {
                                  : [[NSProcessInfo processInfo]
                                            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep |
                                                                     NSActivityLatencyCritical
-                                                             reason:@"Ptolemy guest machine"];
+                                                             reason:PTL(@"Ptolemy guest machine")];
         int64_t start_delay =
                 pt_env_flag("PT_PRODUCT_UI") ? 0 : 2 * NSEC_PER_SEC; /* tests give the window two seconds */
         if (getenv("PT_FULLSCREEN"))
@@ -1869,6 +1973,15 @@ int pt_stand_window_main(PtStandWindow *w) {
                 unsetenv("PT_FULLSCREEN");
                 setenv("PT_WINDOW_FRAME", NSStringFromRect(lastFrame).UTF8String, 1);
             }
+            /* ... and the guest's mode for it, as the product computed both (GitHub #17: a window made full screen and
+             * the guest restarted kept the window's mode, the screen's rest in bars) */
+            const char *mode = getenv(wasFullScreen ? "PT_FULLSCREEN_MODE" : "PT_WINDOW_MODE");
+            if (mode && *mode) /* firmware.c puts the first PT_EDID_MODE back before re-executing, then applies this */
+                setenv("PT_NEXT_EDID_MODE", mode, 1);
+        } else if (getenv("PT_WINDOW_STATE") && (wasFullScreen || !NSIsEmptyRect(lastFrame))) {
+            /* The window as it was left, for the product's next start (applyWindowState; GitHub #17, #25) */
+            NSString *state = wasFullScreen ? @"full" : NSStringFromRect(lastFrame);
+            [state writeToFile:@(getenv("PT_WINDOW_STATE")) atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         }
     }
     ready = nil;

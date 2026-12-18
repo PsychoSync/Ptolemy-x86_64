@@ -5,7 +5,8 @@
  * Tiger's fog programs), POWER_FUNC_FF and POWER_FUNC_FF_CLAMP_01 (base in the first source, exponent in the third), SIN and COS; FLT2FIX into A0 (floor and rounded) and constants addressed relative to
  * A0.x and A0.y, also in a math op, an index past 255 reading 0 (Halo's skinning form). A synthetic program (no guest
  * words): the CPU interpreter against expected values, then the emitted MSL on Metal against the interpreter. Operands
- * an op does not read (i30, i31 here) must not count against the one-input interface. */
+ * an op does not read (i30, i31, the power functions' second source here) must not count against the one-input
+ * interface. */
 #import <Metal/Metal.h>
 extern "C" {
 #include "shader_ir.h"
@@ -154,9 +155,9 @@ int main(void) {
                 S(R_IN, 29, ALL(2), 0),
                 S(R_IN, 29, ALL(2), 0),
                 S(R_IN, 0, ALL(2), 0),
-                /* o14 = POW_FF(i0.y, 2) */ D(ME_POW_FF, 1, D_OUT, 14, 0),
+                /* o14 = POW_FF(i0.y, 2); unread: input 33 with SPARE_0, as the driver leaves it */ D(ME_POW_FF, 1, D_OUT, 14, 0),
                 S(R_IN, 0, ALL(1), 0),
-                S(R_K, 0, ALL(0), 0),
+                S(R_IN, 33, XYZW, 0) | 4u,
                 S(R_K, 2, ALL(3), 0),
                 /* o15 = SIN(i0.z) */ D(ME_SIN, 1, D_OUT, 15, 0),
                 S(R_IN, 0, ALL(2), 0),
@@ -190,9 +191,9 @@ int main(void) {
                 REL(S(R_K, 1, ALL(3), 0), 0),
                 S(R_IN, 29, ALL(3), 0),
                 S(R_IN, 29, ALL(3), 0),
-                /* o21 = POW01_FF(i0.w, 2) */ D(ME_POW01_FF, 1, D_OUT, 21, 0),
+                /* o21 = POW01_FF(i0.w, 2); unread: input 25 with SPARE_0 */ D(ME_POW01_FF, 1, D_OUT, 21, 0),
                 S(R_IN, 0, ALL(3), 0),
-                S(R_K, 0, ALL(0), 0),
+                S(R_IN, 25, XYZW, 0) | 4u,
                 S(R_K, 2, ALL(3), 0)};
         { /* refused: relative addressing of a temporary, the loop-index mode, FLT2FIX into a temporary */
             static PtR2ShaderIR bad;

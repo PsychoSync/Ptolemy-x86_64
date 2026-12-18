@@ -146,7 +146,7 @@ typedef struct {
     uint8_t poly_front, poly_back; /* GA_POLY_MODE per face: 0 points, 1 lines, 2 filled (also when off); faces in
                                                     * different modes are drawn by the frontend in two passes, one per face */
     uint8_t polyline, poly_prim;
-    uint32_t poly_count; /* polygons of a non-indexed draw with a face in line mode (and none in point
+    uint32_t poly_count; /* polygons of a draw with a face in line mode (and none in point
                                                     * mode): classified on the CPU after the build (draw.c polyline), drawn as
                                                     * lines or kept filled; the primitive type and vertex count they came as */
     float line_width; /* GA_LINE_CNTL: line width in pixels */
@@ -186,7 +186,7 @@ typedef struct {
     uint32_t local; /* local: bit k, array k is in VRAM */
     const uint8_t *edge;
     uint8_t faces;
-} OpticsAos; /* edge: each vertex's edge flag (register-written vertices) or NULL; faces: polygon-mode
+} OpticsAos; /* edge: indexed by original vertex number or NULL; faces: polygon-mode
                                                        * faces to draw (draw.h polyline), 1 front, 2 back, 0 both */
 /* GPU-memory read for vertex/index fetch; returns nonzero on success. */
 typedef int (*OpticsFetch)(void *, uint64_t gpu, void *, size_t);

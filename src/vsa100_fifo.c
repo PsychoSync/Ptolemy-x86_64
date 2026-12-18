@@ -228,7 +228,7 @@ int pt_vsa100_fifo_counts(const PtVsa100 *v, uint32_t addr, uint32_t bytes) {
 int pt_vsa100_fifo_busy(const PtVsa100 *v) {
     for (unsigned id = 0; id < 2; id++) {
         const uint32_t *r = &v->cmd[8 + id * 12];
-        if (local(r) && !v->fifo[id].fault && (r[DEPTH] || v->fifo[id].call))
+        if (local(r) && (r[DEPTH] || v->fifo[id].call))
             return 1;
     }
     return 0;
@@ -309,8 +309,17 @@ static int send(Packet *p, unsigned bar, unsigned address, unsigned bytes, uint3
     p->v->fifo_dispatch = 1;
     int rc = pt_vsa100_mmio(p->v, bar, address, bytes, 1, &data);
     p->v->fifo_dispatch = 0;
+    /* A write the model refuses (pt_vsa100_reject counts it) is dropped and the FIFO goes on, as the card would take
+     * it. Stopped, the FIFO left the guest polling its read pointer for ever: Mac OS 9 hung in Unreal Tournament
+     * under 3dfx's 4-sample anti-aliasing (b6-135e). */
+    if (rc == PT_VSA_REJECT)
+        rc = PT_VSA_OK;
     if (rc == PT_VSA_OK)
         ++p->f->progress;
+    else if (rc == PT_VSA_WAIT) {
+        p->f->wait_bar = bar + 1;
+        p->f->wait_addr = address;
+    }
     return rc;
 }
 static unsigned regaddr(unsigned ident) {
@@ -473,30 +482,52 @@ static int execute(Packet *p, unsigned *next) {
     return PT_VSA_OK;
 }
 
+/* What the model cannot run is dropped, counted (PT_VSA_CMD), marked (fault, until the FIFO's reset) and said - the
+ * first few times - and the FIFO goes on. Stopped, it left the guest polling its read pointer for ever, and with the
+ * guest the whole of Mac OS 9 (b6-134u, b6-135e); the card stops for nothing. */
+static void dropped(Packet *p, unsigned id, const char *what) {
+    static unsigned shown;
+    p->f->fault = 1;
+    pt_vsa100_reject(p->v, PT_VSA_CMD, p->ptr, 0);
+    if (shown++ >= 8)
+        return;
+    fprintf(stderr, "voodoo5 fifo %u: %s at %05x, header %08x, words %u:", id, what, p->ptr, p->h, p->count);
+    for (unsigned i = 1; i < p->count && i < 24; i++)
+        fprintf(stderr, " %08x", get(p, i));
+    fputc('\n', stderr);
+}
 /* The next packet of FIFO id, if it is complete: executed, its words consumed, the read pointer and depth moved. 0:
  * nothing to run, or a WAIT to retry. */
 static int step(PtVsa100 *v, unsigned id) {
     uint32_t *r = bank(v, id);
     PtVsaFifo *f = &v->fifo[id];
-    if (!local(r) || f->fault || (!r[DEPTH] && !f->call))
+    if (!local(r) || (!r[DEPTH] && !f->call))
         return 0;
     Packet p = {.v = v, .r = r, .f = f, .ptr = r[RP]};
     unsigned sub = f->call, cap = capacity(r), start = base(r);
-    if (r[RPH] || (p.ptr & 3) || p.ptr > PT_VSA_RAM - 4 || (!sub && (p.ptr < start || p.ptr - start >= cap)))
-        goto invalid;
+    if (r[RPH] || (p.ptr & 3) || p.ptr > PT_VSA_RAM - 4 || (!sub && (p.ptr < start || p.ptr - start >= cap))) {
+        dropped(&p, id, "a read pointer outside the FIFO, its words dropped"); /* nothing there to run: it is empty */
+        r[DEPTH] = 0;
+        f->call = f->ready = 0;
+        f->words = f->progress = 0;
+        return 0;
+    }
     p.h = get(&p, 0);
     p.count = packet_words(p.h);
-    if (!p.count || (!sub && p.count > cap / 4) || (sub && p.count > (PT_VSA_RAM - p.ptr) / 4))
-        goto invalid;
-    if (!sub && p.count > r[DEPTH])
-        return 0;
+    int packet = p.count && (sub ? p.count <= (PT_VSA_RAM - p.ptr) / 4 : p.count <= cap / 4);
+    if (!packet)
+        p.count = 1; /* a word that is no header, or one of a packet the FIFO cannot hold: the word alone */
+    if (!sub && p.count > r[DEPTH]) {
+        f->wait_bar = 0;
+        goto blocked;
+    }
     unsigned next = sub ? p.ptr + 4 * p.count : ahead(r, p.ptr, 4 * p.count);
-    int rc = execute(&p, &next);
+    int rc = packet ? execute(&p, &next) : PT_VSA_REJECT;
     if (rc == PT_VSA_WAIT)
-        return 0;
-    if (rc != PT_VSA_OK)
-        goto invalid;
-    f->progress = 0;
+        goto blocked;
+    if (rc != PT_VSA_OK) /* execute refuses a packet before its first write: next is the word after it */
+        dropped(&p, id, packet ? "a packet dropped" : "a word that is no packet dropped");
+    f->words = f->progress = 0;
     if (!sub && counted(r))
         for (unsigned i = 0; i < p.count; i++) /* run: free for the next lap */
             pt_vsa100_view_store(v, ahead(r, p.ptr, 4 * i), pt_vsa100_fifo_mark(ahead(r, p.ptr, 4 * i)));
@@ -507,13 +538,10 @@ static int step(PtVsa100 *v, unsigned id) {
     if (r[DEPTH] || f->call)
         ready(v, id);
     return 1;
-invalid:
-    f->fault = 1;
-    fprintf(stderr, "voodoo5 fifo %u fault: at %05x header %08x words %u:", id, p.ptr, p.h, p.count);
-    for (unsigned i = 1; i < p.count && i < 24; i++)
-        fprintf(stderr, " %08x", get(&p, i));
-    fputc('\n', stderr);
-    pt_vsa100_reject(v, PT_VSA_CMD, p.ptr, 0);
+blocked:
+    f->blocked_at = p.ptr;
+    f->header = p.h;
+    f->words = p.count;
     return 0;
 }
 

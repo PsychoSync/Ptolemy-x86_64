@@ -122,8 +122,9 @@ fragment function runs the card's pixel pipeline, `include/pt_vsa100_pipe.h`, wh
 shader and into the CPU's reference path, so a pixel gives the same bits either way (the host tests compare them). The
 card's memory is a Metal buffer used in place, and the texture units read their texels straight from it. A batch is
 drawn while the next one is gathered, and its pixels stay in Metal's memory until anything else reads the card's
-memory: the CPU, the 2D engine, a texture download or the display. States the GPU path does not draw (a stipple that
-rotates as it masks, the second pass of antialiasing, scan-line interleave) are drawn by the CPU path.
+memory: the CPU, the 2D engine, a texture download or the display; a 2D fill that only stores a word becomes a record
+of the batch instead. Scan-line interleave and both passes of antialiasing are drawn in batches too. A state the GPU
+path does not draw (a stipple that rotates as it masks) is drawn by the CPU path.
 
 ## The window
 

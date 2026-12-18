@@ -94,6 +94,10 @@ enum {
     SRC_PITCH = 0x15b0,
     SRC_ENDIAN = 0x15d4, /* trace + reference comment: 2D source endian swap, 0 none / 1 16-bit / 2 32-bit */
     SCRATCH_REG0 = 0x15e0,
+    SC_LEFT = 0x1640,
+    SC_RIGHT = 0x1644,
+    SC_TOP = 0x1648,
+    SC_BOTTOM = 0x164c,
     DP_WRITE_MASK = 0x16cc,
     DEFAULT_PITCH_OFFSET = 0x16e0,
     DEFAULT_PITCH = 0x16e4,
@@ -194,7 +198,7 @@ struct PtRadeon {
      * SURFACE_CNTL to 0x00200001 after every mode switch whatever the depth: aperture 0 swaps 32-bit words, aperture 1
      * stays linear (at 16 bits aperture_xor keeps it swapping). Through aperture 0, 8-bit pixels would land mirrored in
      * groups of four. */
-    unsigned fb_ap;
+    unsigned fb_ap, classic_bytes;
     /* GPU completion ledger (timeline.c): one sequence per executed GPU job (issued), executor batches submitted and
      * completed against it; deferred guest completions (scratch / SW interrupt writes) wait on its fences, in order. */
     PtR2Timeline *tl;
@@ -877,6 +881,9 @@ int optics_frontend_gpu_write(PtRadeon *d, uint64_t gpu, const void *buf, size_t
 }
 /* CPU aperture byte lanes: 32-bit swap XORs the byte address with 3, 16-bit swap with 1. */
 static unsigned aperture_xor(const PtRadeon *d, int ap1) {
+    /* A fixed Classic framebuffer still needs its depth's lanes after an ATI reset. */
+    if (!ap1 && d->classic_bytes)
+        return d->classic_bytes - 1;
     if (!d->surface_written)
         return ap1 ? 0 : d->boot_swap;
     /* A 16-bit display through aperture 1 keeps the swap pt_radeon_display_mode gave it: Tiger's driver then writes
@@ -976,7 +983,7 @@ static void boot_mode(PtRadeon *d, unsigned w, unsigned h, unsigned bpp, unsigne
     d->reg[SURFACE_CNTL / 4] = (d->reg[SURFACE_CNTL / 4] & ~(3u << 20)) | (bpp == 32 ? 2u : d->boot_swap) << 20;
     if (d->direct && d->fb_ap)
         view_unmap(d);
-    d->fb_ap = 0;
+    d->fb_ap = d->classic_bytes = 0;
     direct_update(d);
 }
 /* Bochs VBE: an enabled mode with a size becomes the boot display mode. */
@@ -996,12 +1003,16 @@ static void vbe_mode(PtRadeon *d) {
 int pt_radeon_display_mode(PtRadeon *d, unsigned w, unsigned h, unsigned depth, uint32_t *fb_offset) {
     unsigned one = depth >> 8 & 1;
     depth &= 0xff;
-    if (!d)
+    if (!d || (depth != 8 && depth != 16 && depth != 32))
         return EINVAL;
+    const char *driver = getenv("PT_DISPLAY_NDRV"), *fixed = getenv("PT_OS9_FIXED_FB");
+    int keep = driver && !strcmp(driver, "classic") && fixed && !strcmp(fixed, "1") && d->r200 && !d->r100;
+    if (keep)
+        one = 1; /* open9 measures both addresses, so vpBaseOffset will be zero. */
     unsigned pitch = depth == 32 && w == d->config.width && h == d->config.height
                              ? w
                              : (w * (depth / 8) + 255) / 256 * 256 / (depth / 8); /* the boot mode keeps its pitch */
-    if ((depth != 8 && depth != 16 && depth != 32) || w < 320 || w > 4096 || w % 8 || h < 200 || h > 4096 ||
+    if (w < 320 || w > 4096 || w % 8 || h < 200 || h > 4096 ||
         SCREEN_AT + (uint64_t)pitch * (depth / 8) * h > d->vram_bytes)
         return EINVAL;
     enter(d);
@@ -1027,13 +1038,15 @@ int pt_radeon_display_mode(PtRadeon *d, unsigned w, unsigned h, unsigned depth, 
     if (d->direct && d->fb_ap != ap)
         view_unmap(d);
     d->fb_ap = ap;
+    d->classic_bytes = keep && depth != 32 ? depth / 8 : 0;
     direct_update(d);
     leave(d);
     if (fb_offset)
         *fb_offset = (ap ? (uint32_t)d->vram_bytes : 0) + SCREEN_AT;
     static unsigned shown;
     if (shown++ < 32)
-        fprintf(stderr, "optics-frontend: display mode %ux%u, %u bits, pitch %u\n", w, h, depth, pitch);
+        fprintf(stderr, "optics-frontend: display mode %ux%u, %u bits, pitch %u, AP%u fixed %d\n", w, h, depth,
+                pitch, ap, keep);
     return 0;
 }
 int pt_radeon_palette(PtRadeon *d, unsigned start, unsigned count, const uint32_t *rgb) { /* rgb: 0x00RRGGBB */
@@ -2011,6 +2024,24 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
         optics_r200_changed(d->r200);
     d->reg[a / 4] = v;
     switch (a) {
+    /* ATI RAVE sets a window clip in packed form and resets individual edges
+     * for a texture upload. HOST_DATA and the reference blitter share the clip. */
+    case SC_LEFT:
+    case SC_TOP:
+        d->reg[SC_TOP_LEFT / 4] = d->g2d.clip_tl;
+        break;
+    case SC_RIGHT:
+    case SC_BOTTOM:
+        d->reg[SC_BOTTOM_RIGHT / 4] = d->g2d.clip_br;
+        break;
+    case SC_TOP_LEFT:
+        d->reg[SC_LEFT / 4] = v & 0x3fff;
+        d->reg[SC_TOP / 4] = v >> 16 & 0x3fff;
+        break;
+    case SC_BOTTOM_RIGHT:
+        d->reg[SC_RIGHT / 4] = v & 0x3fff;
+        d->reg[SC_BOTTOM / 4] = v >> 16 & 0x3fff;
+        break;
     case MM_DATA:
         if (d->reg[MM_INDEX / 4] < REG_BYTES && (d->reg[MM_INDEX / 4] & ~3u) != MM_DATA)
             reg_write(d, d->reg[MM_INDEX / 4] & ~3u, v, from_cp);
@@ -2018,6 +2049,22 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
     case CLOCK_CNTL_DATA:
         if (d->reg[CLOCK_CNTL_INDEX / 4] & 0x80)
             d->pll[d->reg[CLOCK_CNTL_INDEX / 4] & 63] = v;
+        break;
+    case 0x00b4: /* PALETTE_DATA (0x00RRGGBB) and PALETTE_30_DATA (10 bits a component, the top 8 kept): the colour at
+                  * PALETTE_INDEX's write index, which then advances. Linux's radeonfb sets its console's colours here at
+                  * 8 bits a pixel; the Mac drivers use the VGA DAC ports or the display driver's call (pt_radeon_palette).
+                  * DAC_CNTL2 bit 5 selects CRTC2's palette, which no output of this card shows.
+                  * ponytail: writes only; a read of PALETTE_DATA returns the last value written. */
+    case 0x00b8:
+        if (!(d->reg[0x007c / 4] & 0x20)) {
+            uint8_t *p = d->dac[d->reg[0x00b0 / 4] & 255];
+            p[0] = (uint8_t)(a == 0x00b8 ? v >> 22 : v >> 16);
+            p[1] = (uint8_t)(a == 0x00b8 ? v >> 12 : v >> 8);
+            p[2] = (uint8_t)(a == 0x00b8 ? v >> 2 : v);
+            p[3] = 255;
+            d->vram_writes++; /* a new colour table republishes the frame */
+        }
+        d->reg[0x00b0 / 4] = (d->reg[0x00b0 / 4] & ~255u) | ((d->reg[0x00b0 / 4] + 1) & 255);
         break;
     case CP_RB_BASE:
     case CP_RB_CNTL:
@@ -2199,6 +2246,17 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
                   * offset (u719: refused "outside GPU memory" while this read 0 and the VRAM sat at a0000000), and ATI's
                   * Resource Manager puts the AGP window after the second aperture. */
     case 0x0104:
+        /* The first Radeons (R100): the CPU's addresses of the apertures as a Mac's firmware leaves them - at the PCI
+         * BAR, aperture 0 linear and aperture 1 (the frame buffer's) swapped. Ptolemy keeps its frame buffer view in
+         * aperture 0 (the ROM's SURFACE_CNTL swaps 32-bit words there; cpu_xor's R100 rule reads a region's INFO 23:22
+         * for it for the same reason), so the Mac's linear aperture 0 is Ptolemy's aperture 1: APER_0 names BAR + VRAM,
+         * APER_1 the BAR. Mac OS X 10.0.3's ATIRadeon maps all of its VRAM with withPhysicalAddress(CONFIG_APER_0_BASE,
+         * CONFIG_MEMSIZE) (set_display_mode_and_vram, disassembly): at the GPU's 0 its surfaces were guest RAM - a
+         * 400x304 YUV frame went over the kernel's BSS at 0x31a000 and Cheetah panicked (b6-133j, b6-133m); through the
+         * swapping aperture the Setup Assistant movie's yuvs frames reached the GPU as 2vuy, green and magenta
+         * (b6-133t); through the linear one its colours are right (b6-133w). 10.1's driver does not read these. */
+        if (d->r100)
+            return (rd32le(d->pci + 0x10) & ~0xfu) + ((a & 4) ? 0 : (uint32_t)d->vram_bytes);
         return (d->reg[MC_FB_LOCATION / 4] << 16) + ((a & 4) ? (uint32_t)d->vram_bytes : 0);
     case CONFIG_APER_SIZE: /* each of the two CPU apertures holds all of the VRAM. Linux's radeon takes its visible VRAM
                             * from this (r100_get_accessible_vram); 0 left it none: "Fatal error during GPU init", -12 */
@@ -2404,7 +2462,7 @@ static int paint_multi(PtRadeon *d, const PtR2Pm4Packet *p) {
     return ok;
 }
 /* Mac OS 9's ATI Graphics Accelerator (Radeon 9000, u718) draws QuickDraw with three more CNTL packets, executed here
- * on the CPU, 32 bits per pixel only, a row at a time through gpu_copy:
+ * on the CPU, a row at a time through gpu_copy:
  * - 91h CNTL_PAINT: GMC, [DST_PITCH_OFFSET], [SC_TOP_LEFT, SC_BOTTOM_RIGHT], the brush, then the corners y << 16 | x,
  *   the bottom-right one exclusive (its low half reaches 1024: it is x). The brush is a colour (datatype 13) or an
  *   8x8 pattern of one bit: the background and the foreground (datatype 0) or the foreground alone, the destination
@@ -2439,28 +2497,32 @@ static uint32_t cntl_rop(unsigned rop, uint32_t p, uint32_t d) {
 static uint32_t cntl_rop_sd(unsigned rop, uint32_t s, uint32_t d) {
     return (rop & 1 ? ~s & ~d : 0) | (rop & 2 ? ~s & d : 0) | (rop & 4 ? s & ~d : 0) | (rop & 8 ? s & d : 0);
 }
-static uint32_t px_rd(const uint8_t *q, unsigned bpp) { /* a pixel of 4 or 2 bytes, little-endian in VRAM */
-    return bpp == 4 ? rd32le(q) : (uint32_t)(q[0] | q[1] << 8);
+static uint32_t px_rd(const uint8_t *q, unsigned bpp) { /* a pixel of 4, 2 or 1 bytes, little-endian in VRAM */
+    return bpp == 4 ? rd32le(q) : bpp == 2 ? (uint32_t)(q[0] | q[1] << 8) : q[0];
 }
-/* A pixel of 4 or 2 bytes, little-endian in VRAM (px_rd's other half). */
+/* A pixel of 4, 2 or 1 bytes, little-endian in VRAM (px_rd's other half). */
 static void px_wr(uint8_t *q, unsigned bpp, uint32_t v) {
     if (bpp == 4)
         wr32le(q, v);
-    else
+    else if (bpp == 2)
         q[0] = (uint8_t)v, q[1] = (uint8_t)(v >> 8);
+    else
+        q[0] = (uint8_t)v;
 }
 /* CNTL_PAINT (91h), CNTL_HOSTDATA_BLT (94h) and CNTL_TRANS_BITBLT (9Ch) - the 2D packets of Mac OS 9's ATI Graphics
- * Accelerator - in the forms that driver sends, at 32 or 16 bits a pixel. 0: another form; the caller handles the
+ * Accelerator - in the forms that driver sends, at 32, 16 or 8 bits a pixel. 0: another form; the caller handles the
  * packet as before. */
 static int cntl_2d(PtRadeon *d, const PtR2Pm4Packet *p) {
     uint32_t g, src = d->reg[DEFAULT_PITCH_OFFSET / 4], dst = src, tl = 0, br = 0, a, b, c;
-    unsigned k = 1, op = p->opcode, dt, bpp = 4; /* 91h, 94h also at 16 bits (ARGB1555, RGB565: UT on ATI RAVE) */
+    unsigned k = 1, op = p->opcode, dt, bpp, type; /* also 16 bits (ARGB1555, RGB565: UT on ATI RAVE) and 8 bits */
     if (!pt_r2_pm4_word(p, 0, &g) || (g & 0x08004004u) || (g >> 31 && op != 0x91))
         return 0;
-    if ((g >> 8 & 15) != 6 && (g >> 8 & 15) != 3 && (g >> 8 & 15) != 4)
+    /* 8 bits: Mac OS 9 in 256 colours (b6-125i: every fill and upload of the screen was refused, 1127 packets in a
+     * minute, and the windows lost their pictures) */
+    type = g >> 8 & 15;
+    if (type != 6 && type != 4 && type != 3 && type != 2)
         return 0;
-    if ((g >> 8 & 15) != 6)
-        bpp = 2;
+    bpp = dst_bytes(type);
     dt = g >> 12 & 3;
     if (op == 0x91 ? (((g >> 4 & 15) != 13 && (g >> 4 & 15) > 1) || (g >> 18 & 0x33) != (g >> 16 & 0x33) || (g & 1))
         : op == 0x94 ? ((g >> 4 & 15) != 15 || ((g >> 16 ^ g >> 20) & 15) || (g >> 24 & 7) != 3 || dt == 2 || (g & 1))
@@ -2477,7 +2539,7 @@ static int cntl_2d(PtRadeon *d, const PtR2Pm4Packet *p) {
         if ((br >> 16 & 0x3fff) > (tl >> 16 & 0x3fff))
             ct = tl >> 16 & 0x3fff, cb = br >> 16 & 0x3fff;
     }
-    uint32_t full = bpp == 4 ? 0xffffffffu : 0xffffu, mask = (g & (1u << 30)) ? full : d->reg[DP_WRITE_MASK / 4] & full;
+    uint32_t full = bpp == 4 ? 0xffffffffu : (1u << 8 * bpp) - 1, mask = (g & (1u << 30)) ? full : d->reg[DP_WRITE_MASK / 4] & full;
     uint8_t *row = NULL, *srcbuf = NULL;
     int ok = 0;
     if (!dp)
@@ -2519,7 +2581,7 @@ static int cntl_2d(PtRadeon *d, const PtR2Pm4Packet *p) {
             !cntl_word(p, &k, &n))
             return 0;
         unsigned dx = a & 0x3fff, dy = a >> 16 & 0x3fff, w = b & 0x3fff, h = b >> 16 & 0x3fff;
-        /* colour data: a pixel a word at 32 bits, two at 16 (the first in the high half), as one stream */
+        /* colour data: a pixel a word at 32 bits, two at 16, four at 8 (the first in the high part), as one stream */
         uint64_t need = dt == 3 ? ((uint64_t)w * h * bpp + 3) / 4 : ((uint64_t)w * h + 31) / 32;
         if (!w || !h || n != need || k + n != p->words)
             return 0;
@@ -2540,7 +2602,7 @@ static int cntl_2d(PtRadeon *d, const PtR2Pm4Packet *p) {
                 uint32_t v, px, old = m != full || dt == 1 || rop != 12 ? px_rd(q, bpp) : 0;
                 pt_r2_pm4_word(p, k + (unsigned)(dt == 3 ? i * bpp / 4 : i / 32), &v);
                 if (dt == 3)
-                    px = bpp == 4 ? __builtin_bswap32(v) : __builtin_bswap32(v) >> (i & 1 ? 0 : 16) & 0xffff;
+                    px = __builtin_bswap32(v) >> (32 - 8 * bpp * (1 + i % (4 / bpp))) & full; /* the first the highest */
                 else if (__builtin_bswap32(v) >> (31 - i % 32) & 1)
                     px = fg;
                 else if (dt == 0)
@@ -3389,6 +3451,8 @@ static int execute(PtRadeon *d, const PtR2Pm4Packet *p) {
          * for formats 1801, 1803 and 5803). Run as IMMD_2. */
         unsigned skip = d->r200 && p->opcode == 0x29 && p->words > 2 && payload ? 1 : 0;
         unsigned words = p->words - skip;
+        if (d->r200 && !d->r100 && payload && p->opcode == 0x35)
+            optics_r200_rect_copy(d->reg, payload, words);
         if (d->r200 && payload && (skip || p->opcode == 0x35) && words > 1)
             words = optics_r200_primitive(payload + skip, words); /* three-vertex lines as a line list */
         int r = run_draw(d, skip ? 0x35 : p->opcode, payload ? payload + skip : NULL, words, NULL, 1);

@@ -9,6 +9,9 @@ static BOOL fail(NSError **error, NSString *message) {
         *error = [NSError errorWithDomain:@"Ptolemy.Radeon2" code:1 userInfo:@{NSLocalizedDescriptionKey : message}];
     return NO;
 }
+@interface PtR2MetalSurface ()
+@property(nonatomic, readonly) unsigned resolveCount;
+@end
 @implementation PtR2MetalSurface {
     BOOL _positions;
 }
@@ -29,10 +32,7 @@ static BOOL fail(NSError **error, NSString *message) {
     input.programmable_positions = device.areProgrammableSamplePositionsSupported;
     PtR2MsaaPlan p = pt_r2_msaa_plan(input);
     uint64_t estimate = 0;
-    /* Approximations: Metal has 2 and 4 samples, not the R300's 3 and 6 (the next count of the two), and the R300's
-     * positions only where they land on Metal's 1/16 grid and the device takes programmable positions (else Metal's
-     * standard positions for the count). */
-    BOOL positions = p.count > 1 && !p.issues;
+    unsigned requested = p.count;
     if (p.count > 1 && (p.issues & PT_R2_MSAA_COUNT)) {
         unsigned m = p.count <= 2 ? 2 : 4;
         if (!(input.metal_sample_counts >> m & 1))
@@ -44,6 +44,32 @@ static BOOL fail(NSError **error, NSString *message) {
         return nil;
     }
     PtR2MetalSurface *s = [PtR2MetalSurface new];
+    /* On a four-sample target place the three requested samples first. The spare
+     * contributes neither colour nor alpha to resolve. Six still needs two passes. */
+    unsigned used = requested == 3 && p.count == 4 ? 3 : p.count;
+    BOOL positions = requested > 1 && requested == used &&
+                     !(p.issues & (PT_R2_MSAA_POSITION_API | PT_R2_MSAA_POSITION_RANGE));
+    for (unsigned i = 0; positions && i < used; i++) {
+        PtR2Sample *a = &p.position[i];
+        /* Keep the GRID issue visible even when using the nearest 1/16. */
+        a->metal_x = (16 * a->x + p.denominator / 2) / p.denominator;
+        a->metal_y = (16 * a->y + p.denominator / 2) / p.denominator;
+        for (unsigned j = 0; j < i; j++)
+            if (a->metal_x == p.position[j].metal_x && a->metal_y == p.position[j].metal_y)
+                positions = NO;
+    }
+    if (positions && used < p.count) {
+        /* Reserve an unoccupied site next to the centre, keeping sample identities. */
+        unsigned occupied = 0;
+        for (unsigned i = 0; i < used; i++)
+            if (p.position[i].metal_y == 8)
+                occupied |= 1u << p.position[i].metal_x;
+        unsigned x = 6;
+        while (occupied & (1u << x))
+            x++;
+        p.position[used] = (PtR2Sample){.metal_x = x, .metal_y = 8};
+    }
+    s->_resolveCount = used;
     s->_samples = p;
     s->_positions = positions;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -109,7 +135,7 @@ static NSString *const source =
          "        constant float *dg [[buffer(1)]], constant uchar *rg [[buffer(2)]],\n"
          "        uint2 g [[thread_position_in_grid]]) {\n"
          "    if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;\n"
-         "    uint n = src.get_num_samples();\n"
+         "    uint n = min(src.get_num_samples(), ctl >> 8);\n"
          "    uint4 first = uint4(rint(saturate(src.read(g, 0)) * 255.0f));\n"
          "    uint4 result = first;\n"
          "    for (uint c = 0; c < 4; c++) {\n"
@@ -182,6 +208,7 @@ static NSString *const source =
     [e setComputePipelineState:_pipeline];
     [e setTexture:s.color atIndex:0];
     [e setTexture:s.resolved atIndex:1];
+    control |= s.resolveCount << 8;
     [e setBytes:&control length:sizeof control atIndex:0];
     [e setBuffer:_degamma offset:0 atIndex:1];
     [e setBuffer:_regamma offset:0 atIndex:2];

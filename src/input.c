@@ -91,11 +91,20 @@ int pt_classic_step(const uint8_t *low, uint32_t x, uint32_t y, int gain16, int3
     return pt_classic_step_by(ex, ey, gain16, dx, dy);
 }
 int pt_classic_move(const uint8_t *low, int from_target, int32_t dx, int32_t dy, uint32_t *x, uint32_t *y) {
+    return pt_classic_move_on(low, 0, 0, from_target, dx, dy, x, y);
+}
+int pt_classic_move_on(const uint8_t *low, unsigned width, unsigned height, int from_target, int32_t dx, int32_t dy,
+                       uint32_t *x, uint32_t *y) {
     int32_t ex, ey;
     if (pt_classic_step(low, 0, 0, 16, &ex, &ey) < 0 || pt_read_be(low + 0xd0, 2))
         return -1;
     int top = (int16_t)pt_read_be(low + 0x34, 2), left = (int16_t)pt_read_be(low + 0x36, 2);
     int h = (int16_t)pt_read_be(low + 0x38, 2) - top, w = (int16_t)pt_read_be(low + 0x3a, 2) - left;
+    if (width && height) {
+        left += w;
+        w = (int)width;
+        h = (int)height;
+    }
     int64_t px = (int64_t)dx + (from_target ? (int)(*x * (uint32_t)w / 32768) : (int16_t)pt_read_be(low + 0x32, 2) - left);
     int64_t py = (int64_t)dy + (from_target ? (int)(*y * (uint32_t)h / 32768) : (int16_t)pt_read_be(low + 0x30, 2) - top);
     px = px < 0 ? 0 : px >= w ? w - 1 : px;

@@ -41,8 +41,9 @@ typedef struct {
 } PtVsaDisplay;
 typedef struct {
     uint8_t seen[32768]; /* One bit per word in the largest 1 MiB command ring. */
-    uint8_t call, fault;
+    uint8_t call, fault; /* fault: something of the FIFO was dropped since its reset (it goes on) */
     uint32_t ret, progress;
+    uint32_t blocked_at, header, words, wait_bar, wait_addr; /* last incomplete step, wait_bar = BAR + 1 or 0 for data */
     uint64_t ready, hole_time;
     uint32_t stuck_at; /* a counted FIFO's: the marker the harvest stopped at, with a written word after it */
     unsigned stuck;
@@ -180,12 +181,18 @@ unsigned pt_vsa100_lfb3d_why(PtVsa100 *);
 /* The displayed pixel at x and a scan line (physical_y in memory, screen_y on the screen), overlay included; 0 outside
  * the picture or for an overlay mode not modelled. */
 int pt_vsa100_sample(const PtVsa100 *, unsigned x, unsigned physical_y, unsigned screen_y, unsigned rgb[3]);
+/* The first `width` pixels of a scan line, each as pt_vsa100_sample gives it; 0 when it gives none for one of them. */
+int pt_vsa100_line(const PtVsa100 *, unsigned physical_y, unsigned screen_y, unsigned width, unsigned (*rgb)[3]);
 /* The hardware cursor drawn over rgb (the pixel under it) at screen x, y; 0 only when its pattern is not in the
  * card's memory. */
 int pt_vsa100_cursor(const PtVsa100 *, unsigned x, unsigned y, unsigned rgb[3]);
 /* The whole displayed picture as RGBA rows of `pitch` bytes; 0 when the display is off or the buffer is too small. */
 int pt_vsa100_rgba(const PtVsa100 *, uint8_t *dst, size_t bytes, size_t pitch);
-/* Queued buffer swaps whose time has come take effect: a synchronized one after its interval of retraces. */
+/* Whether retraces come as the display's time passes (pt_vsa100_clock): the video processor on and out of reset, its
+ * vertical sync inside the frame. */
+int pt_vsa100_retracing(const PtVsa100 *);
+/* Queued buffer swaps whose time has come take effect: a synchronized one after its interval of retraces - at once
+ * when none will come: a swap that waits holds every command behind it, and the guest that waits for those. */
 void pt_vsa100_swap_tick(PtVsa100 *);
 /* An access to the 3D registers, or to the texture download aperture (pt_vsa100_texture_access). */
 int pt_vsa100_3d(PtVsa100 *, uint32_t offset, unsigned size, int write, uint32_t *value);

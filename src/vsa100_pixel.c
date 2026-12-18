@@ -11,11 +11,7 @@ int pt_vsa_addr(uint32_t base, uint32_t stride, unsigned n, uint32_t sli, int x,
     if (x < 0 || y < 0 || x >= 4096 || y >= 4096)
         return 0;
     unsigned bx = (unsigned)x * n;
-    uint64_t at = base & 0x3fffff0, line = (unsigned)y;
-    if (sli & (1u << 26)) {
-        unsigned m = (sli >> 24) & 3, scan = (sli >> 16) & 255;
-        line = ((line >> m) & ~(uint64_t)scan) + (line & scan);
-    }
+    uint64_t at = base & 0x3fffff0, line = pt_vsa_sli_row(sli, (unsigned)y);
     if (stride & 0x8000)
         at += ((line / 32) * (stride & 127) + bx / 128) * 4096 + (line % 32) * 128 + bx % 128;
     else
@@ -79,16 +75,12 @@ int pt_vsa_pixel_state(PtVsa100 *v, int raster) {
         return refuse(v, RENDER);
     if (!raster)
         return 1;
-    if ((r[RENDER] & (1u << 21)) && (r[CLIPX1] & 0x00010001))
-        return refuse(v, CLIPX1);
     if (rm != 2 && (r[FBZ] & (1u << 19)) && (r[FBZ] & 512) && (r[ALPHA] & 16)) {
         unsigned sf = (r[ALPHA] >> 8) & 15, df = (r[ALPHA] >> 12) & 15;
         /* Source factors 2 and 6 use destination RGB. Destination alpha is independent of dithering. */
         if (df || sf == 2 || sf == 6)
             return refuse(v, FBZ);
     }
-    if (rm == 2 && (r[FBZ] & 8))
-        return refuse(v, FBZ); /* 24-bit W packing awaits an independent VSA oracle. */
     if ((r[STENCIL] & (1u << 24)) && rm == 2 && (r[ST_OP] & 0x888))
         return refuse(v, ST_OP);
     if (((r[COMBINE] >> 14) & 3) == 3 || ((r[COMBINE] >> 26) & 3) == 3)
@@ -102,6 +94,8 @@ int pt_vsa_pixel_state(PtVsa100 *v, int raster) {
                 return refuse(v, ALPHA);
         }
     }
+    if (rm == 2 && (r[FBZ] & 8))
+        v->raster.w24_approx++;
     return 1;
 }
 int pt_vsa_fill(PtVsa100 *v, unsigned cmd) {
@@ -125,9 +119,13 @@ int pt_vsa_fill(PtVsa100 *v, unsigned cmd) {
     }
     /* Among the triangles of a batch when the batch takes it (pt_vsa_pipe_fill): drawn with them, in its turn - a
      * fill a frame ended the batch and went over the frame on the CPU, 5-10 % of the vCPU thread in UT (FROM-CLAUDE
-     * 6.12-6). A state a batch does not draw (AA with its second pass, SLI) has the batch drawn first. */
+     * 6.12-6). A state a batch does not draw (AA with its second pass) has the batch drawn first. */
     PtVsaTri fill = {.flags = PT_VSA_TRI_FILL | (dither ? PT_VSA_TRI_DITHER : 0) |
-                              (r[COLOR_BASE] == r[AUX_BASE] && r[COLOR_STRIDE] == r[AUX_STRIDE] ? PT_VSA_TRI_AUX : 0)};
+                              ((v->raster.secondary_pass ? v->raster.secondary[0] == v->raster.secondary[1]
+                                                         : r[COLOR_BASE] == r[AUX_BASE]) &&
+                                               r[COLOR_STRIDE] == r[AUX_STRIDE]
+                                       ? PT_VSA_TRI_AUX
+                                       : 0)};
     if (pt_vsa_gpu_triangle(v, &fill, &s))
         return 1;
     for (int y = (r[CLIPY] >> 16) & 4095; y < (int)(r[CLIPY] & 4095); y++)

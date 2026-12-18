@@ -16,6 +16,7 @@ swiftc -swift-version 5 -target "$TARGET" -O -module-cache-path "$PWD/build/prod
     product/main.swift build/product/about.o \
     -framework AppKit -framework CryptoKit -framework IOKit -framework DiskArbitration \
     -o build/Ptolemy.app/Contents/MacOS/Ptolemy
+cp -R product/Resources/*.lproj build/Ptolemy.app/Contents/Resources/
 cp product/Info.plist build/Ptolemy.app/Contents/Info.plist
 # The build's label in the launcher's title ("dev8", "rc1"), when given.
 if [ -n "${PT_PRODUCT_LABEL:-}" ]; then plutil -replace PtolemyBuildLabel -string "$PT_PRODUCT_LABEL" build/Ptolemy.app/Contents/Info.plist; fi
@@ -36,7 +37,7 @@ for f in launcher-metal.jpg guest-tiger.png guest-leopard.png guest-panther.png 
     if test -f "$icons/$f"; then cp -X "$icons/$f" build/Ptolemy.app/Contents/Resources/; fi
 done
 # Private build inputs only; release packets contain no firmware, guest binary or image.
-if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then cp -X "$PT_PRODUCT_ENGINE" build/Ptolemy.app/Contents/Resources/ptolemy-engine; fi
+if [ -n "${PT_PRODUCT_ENGINE:-}" ]; then cp -X "$PT_PRODUCT_ENGINE" "build/Ptolemy.app/Contents/Resources/Ptolemy Engine"; fi  # the name the Dock shows
 if [ -n "${PT_PRODUCT_ROM:-}" ]; then cp -X "$PT_PRODUCT_ROM" build/Ptolemy.app/Contents/Resources/openbios-ppc; fi
 if [ -n "${PT_PRODUCT_TOOLS:-}" ]; then cp -X "$PT_PRODUCT_TOOLS" build/Ptolemy.app/Contents/Resources/PtolemyTools.dmg; fi
 if [ -n "${PT_PRODUCT_TOOLS_LEGACY:-}" ]; then cp -X "$PT_PRODUCT_TOOLS_LEGACY" build/Ptolemy.app/Contents/Resources/PtolemyTools-legacy.dmg; fi
@@ -46,6 +47,12 @@ if [ -n "${PT_PRODUCT_TOOLS_CLASSIC:-}" ]; then
     python3 tools/pack-3dfx-classic.py "${PT_PRODUCT_V5_CD:?Set the Macintosh Voodoo 5 CD path}" \
         build/Ptolemy.app/Contents/Resources/3dfx-drivers.plist
 fi
+# ATI's Mac OS 9 drivers for the Radeon, from the eMac (ATI) driver image (emac-ati-drivers.img, unpacked from its .sit).
+if [ -n "${PT_PRODUCT_ATI_IMAGE:-}" ]; then
+    python3 tools/pack-ati-classic.py "$PT_PRODUCT_ATI_IMAGE" build/Ptolemy.app/Contents/Resources/ati-drivers.plist
+fi
+# Ptolemy Dock for Mac OS 9 (its own repository): MacBinary, offered once after Mac OS 9's installation.
+if [ -n "${PT_PRODUCT_DOCK:-}" ]; then cp -X "$PT_PRODUCT_DOCK" build/Ptolemy.app/Contents/Resources/PtolemyDock.bin; fi
 # The program store's seed (renderer.mm): the system's own Optics programs, compiled in the background at the first start.
 if [ -n "${PT_PRODUCT_SEED:-}" ]; then cp -X "$PT_PRODUCT_SEED" build/Ptolemy.app/Contents/Resources/optics-programs.bin; fi
 codesign --force --sign - build/Ptolemy.app

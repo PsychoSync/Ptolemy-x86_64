@@ -90,6 +90,7 @@ static uint8_t rfw[32];
  * 3 times slower (one code placement in 50; bridge VM, 1.12). */
 static uint32_t *lvsl_tab;
 static int dry;
+static int target_7447a; // fixed for the translated block
 static unsigned cnt[32];
 #define OFF(f) ((uint32_t)offsetof(CPU, f))
 #define OGPR(g) (OFF(gpr) + 4u * (g))
@@ -215,6 +216,7 @@ static struct {
     int32_t ppnext;
     uint32_t *dead;
     uint8_t isdead;
+    int32_t anchor; // first entry in this run of translations for the same key
     uint64_t sum; // code_sum of the PPC bytes the block was translated from (icbi keeps it while they are the same)
 } blk[MAXB];
 // ppnext: the next block of the same physical page ppg; dead: the exit that replaces a dropped block
@@ -263,7 +265,7 @@ static int code_keep = 1;
  * 68k emulator writes new code into its cache pages a few lines at a time, and each icbi ... isync dropped every block
  * of the page (7-48 thousand per 5 s at a program's start, translation 1.6-2.0 s of 5). PT_ICBI_KEEP=0: drop all. */
 static int icbi_keep = 1;
-static uint64_t st_pkept;
+static uint64_t st_pkept, st_relinks, st_shortcuts;
 static uint32_t code_len(uint32_t pc, uint32_t n) {
     uint32_t off = pc & 0xFFFu, len = 4 * n + 8;
     return len < 0x1000 - off ? len : 0x1000 - off;
@@ -326,6 +328,27 @@ static void prof_report(CPU *c) {
     }
     if (f)
         fclose(f);
+}
+/* Immutable, whole user pages. A block never spans a page. No translation means
+ * no direct link or jump-cache entry can ever target an interpreted page. */
+static uint32_t range_lo, range_hi;
+static PT_CPU_LOCAL uint64_t range_steps;
+static int range_parse(const char *s) {
+    uint32_t lo, hi;
+    char tail;
+    if (!s || !*s || !strcmp(s, "0"))
+        return 1;
+    size_t split = strcspn(s, "-");
+    if (!split || !s[split] || strchr(s+split+1, '-') ||
+        sscanf(s, "%8x-%8x%c", &lo, &hi, &tail) != 2 || lo >= hi || ((lo | hi) & 4095) ||
+        strspn(s, "0123456789abcdefABCDEF-") != strlen(s))
+        return 0;
+    range_lo = lo;
+    range_hi = hi;
+    return 1;
+}
+static int in_range(const CPU *c) {
+    return range_hi && (c->msr & MSR_PR) && c->pc >= range_lo && c->pc < range_hi;
 }
 static int maxblk = 128, check, nolink, nojc; // check: compare every instruction with the interpreter
 static int chk_arm;
@@ -554,7 +577,9 @@ static uint32_t *lookup(uint32_t pc, uint32_t pg) {
 /* Adds a translation to the block table (open addressing; a new gen empties the whole table at once). */
 static void insert(uint32_t pc, uint32_t pg, uint32_t *code) {
     uint32_t i = hix(pc, pg);
-    while (ht[i].epoch == gen)
+    /* kill_block leaves a tombstone. A miss has already searched beyond it.
+     * Reuse it on insert so rewriting one slot cannot grow the probe chain. */
+    while (ht[i].epoch == gen && ht[i].pg != ~0u)
         i = (i + 1) & (HT - 1);
     ht[i].pc = pc;
     ht[i].pg = pg;
@@ -1238,7 +1263,7 @@ uint32_t ppc_mask(int mb, int me);
 static int fcache_enabled, fcache_active, fp_hoist_enabled, fp_round_fast, cr_fuse, fp_moves_enabled,
         fp_directed_enabled;
 static int fp_lazy_enabled, fp_lazy_active;
-static int fp_hoist, fp_checked, fp_guarded;
+static int fp_hoist, fp_checked, fp_guarded, fp_single_ops;
 static int8_t fmap[32];
 static unsigned fcnt[32];
 static uint32_t fvalid, fpro; // fpro: cache registers loaded by the block prologue
@@ -1510,6 +1535,17 @@ static void fstore(int sgl, int s, int ea) { // stfs/stfd: stfs per Book I (bits
     E(0xD3400000 | 63u << 16 | 62u << 10 | T1 << 5 | T2);
     uint32_t *b2 = cp;
     E(0xB4000000 | T2); // zero (apart from the sign)?
+    uint32_t *raw = NULL;
+    if (target_7447a) { // below the single denormal range: select bits directly
+        E(0xD3400000 | 52u << 16 | 62u << 10 | T1 << 5 | T2);
+        uint32_t *nonzero = cp;
+        E(0x35000000 | T2);
+        E(0xB24C0000u | T1 << 5 | T1); // orr x17, x17, #1<<52
+        fix(nonzero, cp);
+        E(0x7100001F | 874u << 10 | T2 << 5);
+        raw = cp;
+        E(0x54000000 | CC);
+    }
     /* 0 < |x| < 2^-126, as dbl2sgl: sign | (1.m >> (926 - e)) & 0x7FFFFF, signed zero for e < 874. d0 keeps the bits
      * (FP scratch, as in fload); ea may be x16, so only x17/x30. Doom 3 made 17.5k interpreter exits per 5 s here. */
     E(0x9E670000 | T1 << 5);
@@ -1535,6 +1571,8 @@ static void fstore(int sgl, int s, int ea) { // stfs/stfd: stfs per Book I (bits
     E(0x14000000); // w17 |= sign << 31
     fix(b1, cp);
     fix(b2, cp);
+    if (raw)
+        fix(raw, cp);
     E(0xD3400000 | 29u << 16 | 58u << 10 | T1 << 5 | T2);
     E(0xD37EFC00 | T1 << 5 | T1); // x30 = bits 29..58; x17 = bits 62..63
     E(0x2A000000 | T1 << 16 | 30u << 10 | T2 << 5 | T1);
@@ -1807,6 +1845,18 @@ static void fp_nan_in(const uint32_t *h, const int *r, int n, int sgl) {
         uint32_t *quiet = cp;
         E(0xB7000000 | 19u << 19 | T1); // tbnz x17, #51
         fp_raise_vx(24); // VXSNAN
+        if (n == 3 && i == 1) { // SNaN addend: also VXIMZ for zero times infinity (Book I 4.4)
+            E(0x1E602000 | h[2] << 16 | h[0] << 5);
+            uint32_t *unordered = cp;
+            E(0x54000000 | VS); // a NaN factor does not count
+            E(0x1E600800 | h[2] << 16 | h[0] << 5 | 16);
+            E(0x1E602000 | 16u << 16 | 16u << 5);
+            uint32_t *valid = cp;
+            E(0x54000000 | VC);
+            fp_raise_vx(20);
+            fix(valid, cp);
+            fix(unordered, cp);
+        }
         fix(quiet, cp);
         E(0xB24D0000 | T1 << 5 | T2); // orr x30, x17, #1 << 51
         fix(num, cp);
@@ -2658,7 +2708,7 @@ static int fp_arith_nearest(uint32_t in, uint32_t pc,
 _Static_assert(offsetof(CPU, fs_x) / 8 < 64 && offsetof(CPU, fs_kind) < 4096,
                "fs_x: stp imm7, fs_kind: ldrb/strh imm12");
 static int fp_xx; /* fp_owe in this block has seen XX = 1 (sticky; only mtfsf/mtfsfi in a block clear it: fp_xx = 0) */
-/* An operation followed in its block by another one skips its record and leaves it here; the next operation
+/* An operation followed in its block by another one (possibly across addi/addis) defers its record. The next operation
  * stores it only on its way out of line (special results, the eager form, an exit to the interpreter), so the CPU state
  * at every exit is still the state after the previous operation. Geekbench Mandelbrot: 9 operations in a row, 4 stores
  * each. The registers are FPR cache registers the operation did not write; the next operation that writes one of them
@@ -2919,6 +2969,17 @@ static int fp_owe(uint32_t in, uint32_t pc, int sgl) {
             }
     }
     fop(xo5, ty, x, uC ? z : y, y, R); // a op b, a * c; a*c + b, a*c - b
+    if (dry && sgl) fp_single_ops++;
+    uint32_t *sticky = NULL;
+    if (!dry && sgl && xo5 != 18 && self_loop && fp_single_ops >= 2) {
+        // If OX/UX/XX are already sticky, only a NaN needs the exceptional path.
+        ldrw(T1, ENV, OFF(fpscr));
+        ubfm(T1, T1, 27, 28);
+        E(0x1E202000u | R << 16 | R << 5);
+        E(0x7A400800u | 3u << 16 | 7u << 12 | T1 << 5); // ccmp w17,#3,#0,vc
+        sticky = cp;
+        E(0x54000000u | EQ);
+    }
     /* Ordinary results here; Inf/NaN, and for mul, div and FMA also below 2^-959 (double, as the eager forms) or
      * 2^-125 (single), are checked out of line. Sums and differences of tiny values are exact. */
     if (sgl) {
@@ -2939,12 +3000,16 @@ static int fp_owe(uint32_t in, uint32_t pc, int sgl) {
         special[ns++] = cp;
         E(0x54000000 | EQ);
     }
+    if (sticky) fix(sticky, cp);
     uint32_t *accept = cp;
     uint32_t nx = !check && fp_hoist && fp_guarded && fp_xx && cur_n + 1 < maxblk && has_next(pc, 1) &&
                                   pc + 4 < 0xFFF00000u && cp - blk_start < 45056
                           ? nexti(pc, 1)
-                          : 0,
-             nxo = nx >> 1 & 31;
+                          : 0;
+    // addi/addis never fault, branch or touch FPRs. A pending record may span one.
+    if ((nx >> 26 == 14 || nx >> 26 == 15) && cur_n + 2 < maxblk && has_next(pc, 2) && pc + 8 < 0xFFF00000u)
+        nx = nexti(pc, 2);
+    uint32_t nxo = nx >> 1 & 31;
     int defer = (nx >> 26 == 59 || nx >> 26 == 63) &&
                 (nxo == 18 || nxo == 20 || nxo == 21 || nxo == 25 || (nxo >= 28 && fma_fast)) && hA >= 25 &&
                 (!uB || hB >= 25) && (!uC || hC >= 25) &&
@@ -3477,6 +3542,14 @@ static int fp_xform(uint32_t in, uint32_t pc) { // op 63: fcmpu fcmpo frsp fctiw
             logi(ORRi, ORRw, T1, T1, 0x20);
             fix(le, cp);
         }
+        if (target_7447a) { // negative input rounded to zero: FRT high word ends in 1
+            uint32_t *nonzero = cp;
+            E(0x35000000u | T2); // cbnz w30
+            E(0x9E660000u | T2); // fmov x30, d0
+            E(0xD3400000u | 63u << 16 | 63u << 10 | T2 << 5 | T2);
+            E(0xD3607C00u | T2 << 5 | T2); // lsl x30, x30, #32
+            fix(nonzero, cp);
+        }
         E(0xB24D3000u | T2 << 5 | T2);
         fbits_store(d, T2);
         fp_done(pc, 0, 0, 0);
@@ -3565,6 +3638,8 @@ static int fp_rsqrte(uint32_t in, uint32_t pc) {
     E(0xD53B4420 | T1);          // mrs x17, FPSR: fexp used w17; FI as of the double (the conversion adds none)
     E(0x1E22C000 | 3u << 5 | 3); // fcvt d3, s3
     fst(3, in >> 21 & 31);
+    if (target_7447a)
+        movw(T1, 0); // regular estimate, no host IXC
     fp_done(pc, 1, 0, 3);
     fp_cr1(in);
     return 0;
@@ -3587,6 +3662,8 @@ static int fp_res(uint32_t in, uint32_t pc) {
     fpsr_ok();
     E(0x1E22C000 | 3u << 5 | 3); // fcvt d3, s3
     fst(3, in >> 21 & 31);
+    if (target_7447a)
+        movw(T1, 0); // regular estimate, no host IXC
     fp_done(pc, 1, 1, 3);
     fp_cr1(in);
     return 0;
@@ -4400,7 +4477,7 @@ static int vmx_fp_enabled;
  * stays current (every write still stores), so exits and every other reader need nothing. A cached register is
  * always valid after the prologue: vmx_fp writes it with its result, and after any other writer of the VR
  * (vr_wrote) it is loaded again. Registers: what the FPR cache left of v25-v31. PT_VMX_VR_CACHE=0: off.
- * Up to 11 VRs a block: v10-v15 (no other emitter uses them; the native trampoline saves d10-d15) and what the FPR
+ * Ordinarily up to 11 VRs a block (up to 20 with vr_wide): v10-v15 (no other emitter uses them; the native trampoline saves d10-d15) and what the FPR
  * cache left of v25-v31, less the two masks. */
 static int vrc_enabled = 1, vme = -1, vmk = -1; // vme, vmk: the masks' registers in this block (-1: no cache)
 static int8_t vmap[32]; // the cached VR's register, when the block has the cache: vreg()
@@ -4443,9 +4520,25 @@ static void vr_load(unsigned g) { // the cached register from the VR file
     E(0x6e200800u | h << 5 | h); // ldr qH, VR; rev32
     vr_flush(h, h, (unsigned)vmk, (unsigned)vme);
 }
+/* v4-v9 and v22-v24 are normally scratch. Only borrow them in blocks whose other
+ * emitters use GPRs or vmx_neon.h (v0-v3). vmx_fp with cached masks uses v16-v21.
+ * The VR file still receives every write, including writes before a fault or a side exit. */
+static int vr_safe(uint32_t w) {
+    unsigned op = w >> 26, x = w & 2047;
+    if (op == 4)
+        return (x & 62) == 46 || (x & ~0x440u) == 10 || // vector FP
+               (x & ~0xc0u) == 0x00c || (x & ~0xc0u) == 0x10c || (x & ~0xc0u) == 0x20c || (x & 63) == 43;
+    if (op == 31) {
+        unsigned xo = x >> 1;
+        return xo == 103 || xo == 231 || xo == 359 || xo == 487 || // lvx/stvx
+               xo == 266 || xo == 40 || xo == 23 || xo == 24 || xo == 467;
+    }
+    return (op >= 7 && op <= 16) || op == 18 || (op >= 20 && op <= 29) || (op >= 32 && op <= 45);
+}
+static int vr_wide, vr_wide_enabled = 1;
 /* After pass 1: the two masks and the VRs worth a register, the best first. */
 static void vr_plan(void) {
-    int spare[13], n = 0;
+    int spare[22], n = 0;
     if (!vrc_enabled || vfp_ops < 2 - self_loop)
         return;
     for (int h = 10; h < 16; h++)
@@ -4461,6 +4554,12 @@ static void vr_plan(void) {
         return;
     vme = spare[--n];
     vmk = spare[--n];
+    if (vr_wide && vfp_ops >= 8) {
+        for (int h = 4; h < 10; h++)
+            spare[n++] = h;
+        for (int h = 22; h <= 24; h++)
+            spare[n++] = h;
+    }
     while (n) {
         int best = -1, most = 0;
         for (int g = 0; g < 32; g++) {
@@ -5137,13 +5236,15 @@ static int tr(uint32_t in, uint32_t pc) {
         }
         if (xo != 16 && xo != 528)
             return -1;
-        if (!(bo & 4) && (!(bo & 16) || xo == 528))
-            return -1; // CTR together with CR; bcctr with CTR is invalid
-        uint32_t *br;
+        if (!(bo & 4) && xo == 528)
+            return -1; // bcctr with CTR is invalid
+        uint32_t *br, *cr_miss = NULL;
         if (!(bo & 4)) {
             E(0x51000400 | H_CTR << 5 | H_CTR);
             br = cp;
             E((bo & 2 ? 0x35000000u : 0x34000000u) | H_CTR);
+            if (!(bo & 16))
+                cr_miss = br_crbit(bi, !(bo >> 3 & 1));
         } // bdnzlr/bdzlr
         else
             br = (bo & 16) ? NULL : br_crbit(bi, !(bo >> 3 & 1));
@@ -5155,6 +5256,8 @@ static int tr(uint32_t in, uint32_t pc) {
          * interpreter 7 million times in a few minutes before this) */
         if (br) {
             fix(br, cp);
+            if (cr_miss)
+                fix(cr_miss, cp);
             if (rc)
                 movw(H_LR, pc + 4);
             exit_to(pc + 4);
@@ -5334,7 +5437,7 @@ static int tr(uint32_t in, uint32_t pc) {
                 m = 0x80000000u >> D;
                 v = xo == 38 ? m : 0;
             }
-            m &= ~0x60000000u;
+            m &= target_7447a ? ~0x60000800u : ~0x60000000u; // bit 20 is reserved
             movw(T1, m); // FEX and VX are summary bits
             if (xo == 38 && m & 0x1FF80700u) {
                 E(0x6A00001F | T1 << 16 | T0 << 5);
@@ -6080,7 +6183,8 @@ static int tr(uint32_t in, uint32_t pc) {
             }
             if (spr == 1 && xo == 339) { // mfxer (SO: the block's kind)
                 ldrw(T1, ENV, OFF(xer_bc));
-                logi(ANDi, ANDw, T1, T1, 0x7f);
+                if (!target_7447a)
+                    logi(ANDi, ANDw, T1, T1, 0x7f);
                 ldrw(T2, ENV, OFF(ca));
                 E(ORRw | T2 << 16 | 29u << 10 | T1 << 5 | T1);
                 ldrw(T2, ENV, OFF(ov));
@@ -6096,7 +6200,11 @@ static int tr(uint32_t in, uint32_t pc) {
                 strw(T2, ENV, OFF(ov));
                 ubfm(T2, s, 29, 29);
                 strw(T2, ENV, OFF(ca));
-                logi(ANDi, ANDw, T2, s, 0x7f);
+                if (target_7447a) {
+                    ubfm(T2, s, 0, 15);
+                    logi(ANDi, ANDw, T2, T2, ~0x80u); // preserve XER[16:23], keep BC at seven bits
+                } else
+                    logi(ANDi, ANDw, T2, s, 0x7f);
                 strw(T2, ENV, OFF(xer_bc));
                 uint32_t *b = cp;
                 E((kso ? 0x37000000u : 0x36000000u) | 31u << 19 | s); // tbnz / tbz ws, #31: SO unchanged
@@ -6544,6 +6652,8 @@ static uint32_t body(uint32_t pc0) { // block body; returns the PC of the last i
         } // a device access from firmware: interpreter (not marked in untr)
         int r;
         unsigned rv = in >> 21 & 31;
+        if (dry && vr_wide && !vr_safe(in))
+            vr_wide = 0;
         if (dry && r_vmx(in)) { // pass 1: what the block's VR registers would hold
             unsigned f = in >> 26 == 4 ? r_fields(in) : 0;
             for (unsigned k = 0; k < 4; k++)
@@ -6625,6 +6735,25 @@ static uint32_t body(uint32_t pc0) { // block body; returns the PC of the last i
             return pc;
     }
 }
+/* Old links must take at most two branches after any number of icbi/rewrite cycles.
+ * Publish the new target at the first entry before pointing the last entry back to it.
+ * Until then the last entry still goes to its dead exit. */
+static void link_old_entries(uint32_t key, uint32_t pg, uint32_t *start) {
+    int32_t d = dead_ix[hix(key, pg) & 0xffff] - 1;
+    blk[nblk].anchor = nblk;
+    if (d < 0 || d >= nblk || !blk[d].isdead || blk[d].key != key || blk[d].ppg != pg)
+        return;
+    ++st_relinks;
+    int32_t a = blk[d].anchor;
+    blk[nblk].anchor = a;
+    b_at(blk[a].code, start);
+    __builtin___clear_cache((char *)blk[a].code, (char *)(blk[a].code + 1));
+    if (d != a) {
+        ++st_shortcuts;
+        b_at(blk[d].code, blk[a].code);
+        __builtin___clear_cache((char *)blk[d].code, (char *)(blk[d].code + 1));
+    }
+}
 uint64_t jit_now(void);
 static uint32_t *translate(CPU *c, uint32_t pc0, uint32_t ra0) { // ra0: physical address of pc0 (IR=1)
     if (bufend - cp < 65536 || nblk == MAXB || nim + 256 > NIM) {
@@ -6652,6 +6781,7 @@ static uint32_t *translate(CPU *c, uint32_t pc0, uint32_t ra0) { // ra0: physica
         memcpy(snap + off, pmem(c, ra0 & ~0xfffu, 0x1000) + off, 0x1000 - off);
         gm = snap - (pc0 & ~0xfffu);
     }
+    target_7447a = pvr_7447a(c);
     pg_end = (pc0 & ~0xfffu) + 0x1000;
     memset(cmap, -1, sizeof cmap);
     memset(cnt, 0, sizeof cnt);
@@ -6669,11 +6799,12 @@ static uint32_t *translate(CPU *c, uint32_t pc0, uint32_t ra0) { // ra0: physica
     rtouch = rwr = rdirty = rops = 0;
     rlazy = rfbv = 0;
     rrf = rws = rload = rsofar = 0;
+    vr_wide = vr_wide_enabled;
     memset(rfw, 255, sizeof rfw);
     memset(ruse, 0, sizeof ruse);
     rfb = 0;
     vme = vmk = -1;
-    vfp_ops = self_loop = 0;
+    vfp_ops = self_loop = fp_single_ops = 0;
     vseen = vloadfirst = 0;
     fp_hoist = !check && fp_hoist_enabled;
     fp_lazy_active = !check && !fp_old && fp_lazy_enabled;
@@ -6810,12 +6941,7 @@ static uint32_t *translate(CPU *c, uint32_t pc0, uint32_t ra0) { // ra0: physica
     __builtin___clear_cache((char *)blk_start, (char *)cp);
     insert(pc0 | KF, blk_pg, blk_start);
     st_blocks++;
-    int32_t d = dead_ix[hix(pc0 | KF, blk_pg) & 0xffff] -
-                1; // the previous translation was dropped: old links to it come here
-    if (d >= 0 && d < nblk && blk[d].isdead && blk[d].key == (pc0 | KF) && blk[d].ppg == blk_pg) {
-        b_at(blk[d].code, blk_start);
-        __builtin___clear_cache((char *)blk[d].code, (char *)(blk[d].code + 1));
-    }
+    link_old_entries(pc0 | KF, blk_pg, blk_start);
     uint32_t q = ra0 >> 12;
     if (pp_gen[q] != gen) {
         pp_gen[q] = gen;
@@ -6896,6 +7022,7 @@ static void init(CPU *c) {
     vmx_mem_enabled = envi("PT_VMX_MEM", 1);
     vmx_lvx_q = envi("PT_VMX_LVX_Q", 1);
     vrc_enabled = envi("PT_VMX_VR_CACHE", 1);
+    vr_wide_enabled = envi("PT_VMX_WIDE", 1);
     vmx_vscr_enabled = envi("PT_VMX_VSCR", 1);
     vmx_fp_enabled = envi("PT_VMX_FP", 1);
     fsf_enabled = envi("PT_FP_SGL", 1);
@@ -6966,6 +7093,12 @@ static void init(CPU *c) {
     if (zbase)
         POOL[NPOOL++] = MEM;
     flush_all();
+    if (!range_parse(getenv("PT_INTERP_RANGE")) || (range_hi && env_on("PT_CHECK"))) {
+        fprintf(stderr, "PT_INTERP_RANGE: expected lo-hi, hex, whole pages, without PT_CHECK\n");
+        exit(1);
+    }
+    if (range_hi)
+        fprintf(stderr, "ptolemy: interpreter pages %08x-%08x user only\n", range_lo, range_hi);
     maxblk = envi("PT_MAXBLK", maxblk);
     if (maxblk < 1)
         maxblk = 1;
@@ -7384,6 +7517,13 @@ int jit_fsf_fail(CPU *c) {
 }
 static uint32_t *
 block(CPU *c) { // the block for c->pc; NULL: not translatable, the interpreter ran one step (and delivered any ISI)
+    if (in_range(c)) {
+        if (!range_steps++)
+            fprintf(stderr, "ptolemy: interpreter first user pc=%08x\n", c->pc);
+        ppc_fp_settle(c);
+        interp_step(c);
+        return NULL;
+    }
     uint32_t ra = c->pc;
     int wr;
     /* little-endian mode (Virtual PC), its munged accesses: the interpreter. ponytail: slow; munge in JIT code if used */
@@ -7436,6 +7576,10 @@ void jit_snap(void) { // PT_STATS: JIT-code exits and frequent interpreter instr
             (unsigned long long)st_tlbie_code, (unsigned long long)st_tlbie_kept, (unsigned long long)(st_cflush - f0),
             (unsigned long long)(st_xflush - x0), (unsigned long long)(st_pkill - k0), (unsigned long long)st_pkept, (unsigned long long)st_bat_kept,
             (unsigned long long)st_bat_aged);
+    if (st_relinks)
+        fprintf(stderr, "  JIT relinks %llu, repeated keys %llu\n", (unsigned long long)st_relinks,
+                (unsigned long long)st_shortcuts);
+    st_relinks = st_shortcuts = 0;
     st_tlbie_gen = st_tlbie_code = st_tlbie_kept = st_bat_kept = st_bat_aged = st_pkept = 0;
     s0 = st_srsw;
     t0 = st_tlbie;
@@ -8008,16 +8152,16 @@ void jit_run(
     int fill_jc = 0;
     while (!c->halted) {
         pt_smp_checkpoint(); /* another CPU's flush of the code waits for this point, and happens here */
-        if (seen_flush != st_cflush) { // flushed, by any CPU: this CPU's cells point into the old code
-            seen_flush = st_cflush;
-            jc_reset();
-            code = NULL;
-        }
         if (c->irq) {
             ppc_irq(c);
             code = NULL;
             if (c->halted)
                 break;
+        }
+        if (seen_flush != st_cflush) { // ppc_irq can sleep while a peer reuses the code buffer
+            seen_flush = st_cflush;
+            jc_reset();
+            code = NULL;
         }
         if (c->cgen != seen_cgen) { // icbi ... isync: retranslate the code of these pages
             uint32_t n = c->icbi_n;
@@ -8325,6 +8469,8 @@ void jit_run(
             c->exit_code = 99;
         }
     }
+    if (range_steps)
+        fprintf(stderr, "ptolemy: interpreter range steps=%llu\n", (unsigned long long)range_steps);
     if (st_so)
         fprintf(stderr, "ptolemy: blocks translated for XER.SO=1: %llu\n", (unsigned long long)st_so);
     if (st_rn_blocks) // fp_rn_any

@@ -102,6 +102,29 @@ T(FSpCreate) {
         }
     return (unsigned short)-33;
 }
+static unsigned char device[64], cdm[4]; /* a cursor device's record; the trap's code */
+static unsigned devices, moves;
+static int moved_h, moved_v;
+T(GetToolTrapAddress) {
+    UNUSED;
+    assert(a == 0xAADB && "_CursorDeviceDispatch");
+    return (W)cdm;
+}
+T(CallUniversalProc) { /* the Cursor Device Manager's trap, D0-dispatched Pascal: selector, then the parameters */
+    UNUSED;
+    assert(a == (W)cdm);
+    if (c == 12) { /* CursorDeviceNewDevice */
+        assert(b == (8 | 2 << 4 | 3 << 6 | 3 << 8));
+        devices++;
+        *(W *)e = (W)device;
+        return 0xabcd0000; /* noErr in the low half */
+    }
+    assert(c == 1 && b == (8 | 2 << 4 | 3 << 6 | 3 << 8 | 3 << 10 | 3 << 12) && e == (W)device); /* CursorDeviceMoveTo */
+    moves++;
+    moved_h = (int)f;
+    moved_v = (int)g;
+    return 0;
+}
 T(LaunchApplication) {
     UNUSED;
     unsigned char *pb = (unsigned char *)a, *spec = last_spec; /* the block holds its low 32 bits on this host */
@@ -324,6 +347,8 @@ T(SetDateTime) {
 /* The engine: src/agent.c's rules for one guest. */
 static struct {
     unsigned old, present, token, hellos, checks, calls, time;
+    unsigned places, nowhere; /* PROBE's r7 says it places the cursor; POINTER answers PTA_AGAIN */
+    int h, v; /* where the Mac's pointer is */
     /* a job */
     unsigned char request[4096], output[1 << 20];
     unsigned job, request_n, delivered, output_n, finished, status;
@@ -333,15 +358,25 @@ static struct {
 } E = {.present = 1, .time = 3000000000u};
 static unsigned int engine(unsigned int op, unsigned int token, W a, W b, W c, unsigned int *r) {
     LOW(TICKS) += 1; /* a call takes a tick here, so the agent's time limit is seen at work */
-    r[0] = token, r[1] = (unsigned)a, r[2] = (unsigned)b; /* registers the engine leaves alone come back as sent */
+    r[0] = token, r[1] = (unsigned)a, r[2] = (unsigned)b, r[3] = (unsigned)c; /* registers the engine leaves alone */
     if (op == PTA_VIDEO_PROBE) { /* every engine answers this one */
         r[0] = 1;
         r[1] = 0;
         if (!E.old)
             r[2] = PTA_PROBE_TOOLS | E.present;
+        if (E.places)
+            r[3] = PTA_PROBE_POINTER;
         return PTA_OK;
     }
     assert(!E.old && "a call an engine of before does not know is an illegal instruction in Mac OS 9");
+    if (op == PTA_CLASSIC_POINTER) {
+        assert(E.places && "asked only of an engine that said it places the cursor");
+        if (E.nowhere)
+            return PTA_AGAIN;
+        r[0] = (unsigned)E.h;
+        r[1] = (unsigned)E.v;
+        return PTA_OK;
+    }
     if (op == PTA_CLASSIC_HOST) {
         r[0] = E.time;
         return PTA_OK;
@@ -815,8 +850,25 @@ int main(void) {
     assert(allocations == 1 && "the state is all that stays allocated");
     free(state_pointer);
     LOW(JGNEFILTER) = 0; /* no filter before ours: ours returns instead of jumping on */
-    agent_init(d);
+    assert(!agent_init(d) && !devices && "no cursor device of ours from an engine that does not place the cursor");
     assert(stub[16] == 0x4e && stub[17] == 0x75);
+    assert(!agent_pointer(d) && !moves);
+    free(state_pointer);
+    /* an engine that places the cursor (PTA_PROBE_POINTER): a cursor device, and the cursor moved where the engine has
+     * the Mac's pointer each time that changes - not when it stays, not when the engine has nowhere to go */
+    E.places = 1;
+    E.h = 300, E.v = 200;
+    assert(agent_init(d) == 1 && devices == 1 && state_pointer->pointer == (W)device);
+    assert(agent_pointer(d) == 1 && moves == 1 && moved_h == 300 && moved_v == 200);
+    assert(agent_pointer(d) == 1 && moves == 1);
+    E.h = 301;
+    assert(agent_pointer(d) == 1 && moves == 2 && moved_h == 301 && moved_v == 200);
+    E.nowhere = 1;
+    E.h = 900;
+    assert(agent_pointer(d) == 1 && moves == 2);
+    E.nowhere = 0;
+    E.v = -5; /* the second screen can be above the first: global coordinates are signed */
+    assert(agent_pointer(d) == 1 && moves == 3 && moved_h == 900 && moved_v == -5);
     free(state_pointer);
     puts("PASS");
     return 0;

@@ -159,6 +159,13 @@ func productSelfTest() throws {
     }
     let folder = try library.create(item)
     try check(try library.list() == [folder], "Library publication")  // URL equality, as the window selects it
+    let elsewhere = root.appendingPathComponent("other").appendingPathComponent(folder.lastPathComponent)
+    let packageList = try library.list()
+    try check(ProductLibrary.packageIndex(URL(fileURLWithPath: folder.path, isDirectory: false), in: packageList) == 0
+        && ProductLibrary.packageIndex(elsewhere, in: packageList) == nil
+        && ProductLibrary.packageIndex(folder.appendingPathComponent("Tiger.sparsebundle"), in: packageList) == nil
+        && ProductLibrary.packageIndex(URL(string: "https://example.invalid/test.ptolemy")!, in: packageList) == nil,
+        "Finder selects only a package in the current library")
     let recipe = commands[0].1
     try check(
         recipe.contains("SPARSEBUNDLE") && recipe.contains("HFS+J") && recipe.contains("SPUD"), "Sparse HFS/APM recipe")
@@ -186,7 +193,7 @@ func productSelfTest() throws {
     let twin = try library.duplicate(folder)
     let original = try Installation.load(folder), copied = try Installation.load(twin), listed = try library.list()
     try check(
-        twin != folder && copied.id != original.id && copied.name == original.name + " Copy"
+        twin != folder && copied.id != original.id && copied.name == original.name + PT(" Copy")
             && copied.diskGiB == original.diskGiB && twin.lastPathComponent == copied.id.uuidString + ".ptolemy"
             && !fm.fileExists(atPath: twin.appendingPathComponent("session.log").path) && listed.count == 2,
         "Duplicate: a clone under a new id and name, without the session logs")
@@ -233,6 +240,37 @@ func productSelfTest() throws {
     let cdURL = root.appendingPathComponent("os9.iso")
     try cd.write(to: cdURL)
     let os9 = try os9Installer(cdURL)
+    // A disc image cut short (owner 15.12, a Puma image 62 MB short): its partition map's HFS Plus volume, 2 MiB, past the end
+    var apm = [UInt8](repeating: 0, count: 4096 + 2048)
+    apm[0] = 0x45; apm[1] = 0x52
+    for (i, (start, blocks, type)) in [(1, 7, "Apple_partition_map"), (8, 4096, "Apple_HFS")].enumerated() {
+        let e = 512 * (i + 1)
+        apm[e] = 0x50; apm[e + 1] = 0x4d; apm[e + 7] = 2
+        for k in 0..<4 { apm[e + 8 + k] = UInt8(start >> (24 - 8 * k) & 255); apm[e + 12 + k] = UInt8(blocks >> (24 - 8 * k) & 255) }
+        for (k, c) in type.utf8.enumerated() { apm[e + 48 + k] = c }
+    }
+    apm[4096 + 1024] = 0x48; apm[4096 + 1025] = 0x2b; apm[4096 + 1024 + 42] = 0x10; apm[4096 + 1024 + 46] = 0x02  // 4096 x 512
+    let cut = root.appendingPathComponent("cut.iso")
+    try Data(apm).write(to: cut)
+    try reject { try discImageComplete(cut) }
+    let grow = try FileHandle(forWritingTo: cut)
+    try grow.truncate(atOffset: UInt64(4096 + 2 << 20))
+    try grow.close()
+    try discImageComplete(cut)
+    try discImageComplete(cdURL)
+    // A CD whose HFS volume claims more than was pressed (Zork Nemesis's: 75 MB of free blocks past the disc's end)
+    var disc = [UInt8](repeating: 0, count: 4096)
+    disc[1024] = 0x42; disc[1025] = 0x44  // "BD", its bitmap at sector 3, 1000 blocks of 512 bytes from sector 4
+    disc[1024 + 15] = 3; disc[1024 + 18] = 0x03; disc[1024 + 19] = 0xe8; disc[1024 + 22] = 0x02; disc[1024 + 29] = 4
+    disc[1536] = 0xf0  // blocks 0-3 in use: the data ends at 4096, the file's end
+    let pressed = root.appendingPathComponent("pressed.iso")
+    try Data(disc).write(to: pressed)
+    try discImageComplete(pressed)
+    disc[1536 + 124] = 0x01  // block 999 in use: past the file's end
+    try Data(disc).write(to: pressed)
+    try reject { try discImageComplete(pressed) }
+    try FileManager.default.removeItem(at: pressed)
+    try FileManager.default.removeItem(at: cut)
     try check(os9.classic && os9.system == "Mac OS 9" && os9.build == "Mac9" && !os9.tools, "Mac OS 9 CD read raw")
     try check(maxDiskGiB(os9) == 128 && maxDiskGiB(InstallerIdentity(version: "10.4", build: "8A428")) == 2047,
               "Disk limit: Mac OS 9 128 GiB (28-bit ATA), Mac OS X 2047 GiB")
@@ -252,7 +290,7 @@ func productSelfTest() throws {
     /* The Mac OS 9 disk's first band from two stand-in drivers: block 0 lists both, the map has four entries, the second
      * driver's byte 24 is 0x44, each entry carries its code's size, checksum and marker. */
     try check(os9Checksum([1, 2, 3]) == 0x16, "Drive Setup's checksum: add, then rotate left")
-    let (band, hfs) = os9FirstBand(first: Data(repeating: 7, count: 700), second: Data(repeating: 9, count: 1500), blocks: 16_777_216)
+    let (band, hfs) = try os9FirstBand(first: Data(repeating: 7, count: 700), second: Data(repeating: 9, count: 1500), blocks: 16_777_216)
     let fb = [UInt8](band)
     func be32(_ o: Int) -> Int { Int(fb[o]) << 24 | Int(fb[o + 1]) << 16 | Int(fb[o + 2]) << 8 | Int(fb[o + 3]) }
     try check(
@@ -282,6 +320,10 @@ func productSelfTest() throws {
     var nine = Installation(installer: cdURL.path, installerIdentity: os9)
     try check(nine.card == "9000", "Mac OS 9: the Radeon 9000 alone by default (owner 10.12)")
     nine.cpu = "7455"
+    try check(ramChoices(os9) == [512, 768, 1024, 1280, 1536] && ramChoices(nil).last == 2048 && ramChoices(nil).count == 7, "Memory menu: real sizes")
+    nine.ram = 2048  // more than Mac OS 9 can use: it starts with 1.5 GB
+    try check(resources.arguments(nine, folder, cd: nil).joined(separator: " ").contains("--ram-mb 1536 ")
+        && resources.arguments(item, folder, cd: nil).joined(separator: " ").contains("--ram-mb \(item.ram) "), "Mac OS 9 memory limit")
     nine.ram = 512
     try nine.validate()
     try check(cpuChoices(nine).map { $0.id } == ["750", "7400", "7455"] && !nine.diskArguments.contains("-fs"), "Mac OS 9: G3, 7400, 7455; blank disk")
@@ -295,6 +337,8 @@ func productSelfTest() throws {
             && fromCD.firstIndex(of: "--radeon-id").map { fromCD[$0 + 1] == "4966" } == true && !fromCD.contains("--voodoo5")
             && !fromCD.contains("--voodoo") && resources.environment(.installer, nine)["PT_DISPLAY_NDRV"] == "classic",
         "Mac OS 9 from its CD on the Radeon 9000 alone: its Mac OS 9 display driver")
+    try check(resources.environment(.installer, nine)["PT_CD_SPEED"] == "52" && resources.environment(.ready, nine)["PT_CD_SPEED"] == nil,
+        "Mac OS 9's installer reads its CD at a 52x drive's pace, the installed system at once")
     var nineV5 = nine
     nineV5.gpu = "v5500"
     try nineV5.validate()
@@ -338,6 +382,92 @@ func productSelfTest() throws {
             && getxattr(extensionFile.path, "com.apple.FinderInfo", &finderInfo, 32, 0, 0) == 32
             && Array(finderInfo[0..<10]) == Array("INITptol".utf8) + [4, 0],
         "Mac OS 9: Tools Classic in Extensions (resources, INIT ptol, custom icon)")
+    var dockHeader = [UInt8](repeating: 0, count: 128)  // MacBinary: name, type and creator, 5 bytes of data, 3 of resources
+    dockHeader[1] = 11
+    dockHeader.replaceSubrange(2..<13, with: Array("PtolemyDock".utf8))
+    dockHeader.replaceSubrange(65..<73, with: Array("APPLPtDk".utf8))
+    dockHeader[73] = 1  // hasBeenInited: the Finder's to set
+    dockHeader[86] = 5
+    dockHeader[90] = 3
+    let dockBin = root.appendingPathComponent("dock.bin")
+    try Data(dockHeader + Array("Joy!p".utf8) + [UInt8](repeating: 0, count: 123) + [1, 2, 3] + [UInt8](repeating: 0, count: 125))
+        .write(to: dockBin)
+    try fm.createDirectory(at: nineVolume.appendingPathComponent("System Folder/Startup Items"), withIntermediateDirectories: true)
+    try installClassicDock(nineVolume, dockBin)
+    let dockFile = nineVolume.appendingPathComponent("System Folder/Startup Items/Ptolemy Dock")
+    try check(
+        (try? Data(contentsOf: dockFile)) == Data("Joy!p".utf8)
+            && (try? Data(contentsOf: dockFile.appendingPathComponent("..namedfork/rsrc"))) == Data([1, 2, 3])
+            && getxattr(dockFile.path, "com.apple.FinderInfo", &finderInfo, 32, 0, 0) == 32
+            && Array(finderInfo[0..<10]) == Array("APPLPtDk".utf8) + [0x20, 0],
+        "Mac OS 9: Ptolemy Dock in Startup Items (both forks, APPL PtDk, hasBundle)")
+    try Data("mine".utf8).write(to: dockFile)
+    try installClassicDock(nineVolume, dockBin)
+    try check((try? Data(contentsOf: dockFile)) == Data("mine".utf8), "Mac OS 9: a Dock in Startup Items is kept")
+    let atiArchive = root.appendingPathComponent("ati.plist"), atiExtensions = nineVolume.appendingPathComponent("System Folder/Extensions")
+    func atiFile(_ version: [UInt8]) -> ClassicDriver {  // 'vers' 1: major, minor and bug fix, stage (final), release
+        ClassicDriver(data: Data([1]), resource: resourceFork([("vers", 1, 0, Data(version + [0x80, 0, 0, 0]))]),
+                      finder: Data(Array("INITATI ".utf8) + [UInt8](repeating: 0, count: 24)))
+    }
+    let ours = atiFile([5, 0x65])
+    try PropertyListEncoder().encode(Dictionary(uniqueKeysWithValues: classicATINames.map { ($0, ours) })).write(to: atiArchive)
+    func atiOurs() -> Bool {
+        classicATINames.allSatisfy { (try? Data(contentsOf: atiExtensions.appendingPathComponent($0 + "/..namedfork/rsrc"))) == ours.resource }
+    }
+    try installClassicATI(nineVolume, atiArchive)
+    try check(atiOurs() && classicVersion(ours.resource) == 0x0565_8000, "Mac OS 9: ATI's drivers in Extensions")
+    try writeClassicFile(atiFile([5, 0x52]), "ATI Graphics Accelerator", atiExtensions)  // a 9.2.2 CD's (Chinese)
+    try installClassicATI(nineVolume, atiArchive)
+    try check(atiOurs(), "Mac OS 9: an older ATI set (a 9.2.2 CD's) is replaced")
+    try writeClassicFile(atiFile([5, 0x69]), "ATI Graphics Accelerator", atiExtensions)  // GitHub #45's
+    try fm.removeItem(at: atiExtensions.appendingPathComponent("ATI Video Accelerator"))
+    try installClassicATI(nineVolume, atiArchive)
+    try check(!fm.fileExists(atPath: atiExtensions.appendingPathComponent("ATI Video Accelerator").path),
+        "Mac OS 9: a newer ATI set of the system's own is kept")
+    let atiOff = nineVolume.appendingPathComponent("System Folder/Extensions (Disabled)")
+    for name in classicATINames { try? fm.removeItem(at: atiExtensions.appendingPathComponent(name)) }
+    try fm.createDirectory(at: atiOff, withIntermediateDirectories: true)
+    try Data("mine".utf8).write(to: atiOff.appendingPathComponent("ATI Radeon 3D Accelerator"))
+    try installClassicATI(nineVolume, atiArchive)
+    try check(!fm.fileExists(atPath: atiExtensions.appendingPathComponent("ATI Graphics Accelerator").path),
+        "Mac OS 9: ATI files turned off in Extensions Manager keep the set out")
+    do {  // Mac OS 9 in Japanese (b6-c414): the System Folder by its System's kind, Extensions and Control Panels by its 'fld#'
+        let vol = root.appendingPathComponent("os9-jp"), sys = vol.appendingPathComponent("システムフォルダ")
+        try fm.createDirectory(at: sys.appendingPathComponent("コントロールパネル"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sys.appendingPathComponent("機能拡張"), withIntermediateDirectories: true)
+        func entry(_ kind: String, _ name: String) -> [UInt8] {
+            let b = [UInt8](name.data(using: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(1)))!)
+            return Array(kind.utf8) + [0, 0, 0, UInt8(b.count)] + b + (b.count & 1 == 1 ? [0] : [])
+        }
+        func kind(_ file: URL, _ k: String) throws {
+            let info = Array(k.utf8) + [UInt8](repeating: 0, count: 24)
+            try check(setxattr(file.path, "com.apple.FinderInfo", info, 32, 0, 0) == 0, "Finder info for " + k)
+        }
+        let system = sys.appendingPathComponent("System"), saver = sys.appendingPathComponent("コントロールパネル/省エネルギー設定")
+        try Data().write(to: system)
+        func descriptor(_ kind: String, _ name: String) -> [UInt8] {  // 'nfd#' alone names Startup Items and the (Disabled) folders
+            let b = [UInt8](name.data(using: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(1)))!)
+            var d: [UInt8] = [0, 0, 0, 0] + Array(kind.utf8)
+            d += [0, 0, 0, 0xa8] + Array("relfmacsicon".utf8)
+            d += Array(kind.utf8) + [0, 0, 0, 0, UInt8(b.count)] + b
+            return d + (b.count & 1 == 0 ? [0] : [])
+        }
+        try resourceFork([("itlc", 0, 0, Data([0, 1, 0, 0])), ("fld#", 0, 0, Data(entry("extn", "機能拡張") + entry("ctrl", "コントロールパネル"))),
+            ("nfd#", 0, 0, Data([0, 2] + descriptor("strt", "起動項目") + descriptor("ctrD", "コントロールパネル（使用停止）")))])
+            .write(to: system.appendingPathComponent("..namedfork/rsrc"))
+        try kind(system, "zsysMACS")
+        try Data().write(to: saver)
+        try kind(saver, "APPCwnkl")
+        try installToolsClassic(vol, classic)
+        try installClassicDock(vol, dockBin)
+        try disableEnergySaver(vol)
+        try check(
+            fm.fileExists(atPath: sys.appendingPathComponent("機能拡張/Ptolemy Tools").path)
+                && fm.fileExists(atPath: sys.appendingPathComponent("起動項目/Ptolemy Dock").path)
+                && fm.fileExists(atPath: sys.appendingPathComponent("コントロールパネル（使用停止）/省エネルギー設定").path)
+                && ClassicFolders(vol).preferences.lastPathComponent == "Preferences",
+            "Mac OS 9 in Japanese: Tools Classic in 機能拡張, the Dock in 起動項目, Energy Saver in コントロールパネル（使用停止）")
+    }
     nine.cpu = "7447a"
     try reject { try nine.validate() }
     var panther = item
@@ -506,6 +636,99 @@ func productSelfTest() throws {
             && resources.environment(.installer, jaguar, screen: air136)["PT_EDID_MODE"] == "1024x768"
             && Installation(installer: "x", installerIdentity: item.installerIdentity).displayProfile == "window",
         "Display profiles: window, full screen and Custom in the engine's environment")
+    /* The window as it was left (GitHub #17, #25): both modes for the engine's restarts; window.state at the next start */
+    var left = windowed
+    applyWindowState("full", &left, screen: air136)
+    var framed = full
+    applyWindowState("{{100, 120}, {900, 600}}", &framed, screen: air136)
+    var away = windowed
+    applyWindowState("{{3000, 120}, {900, 600}}", &away, screen: air136)
+    var custom = resources.environment(.ready, shown, screen: air136)
+    applyWindowState("full", &custom, screen: air136)
+    try check(
+        windowed["PT_FULLSCREEN_MODE"] == "1408x924" && windowed["PT_WINDOW_MODE"] == "1408x832"
+            && left["PT_FULLSCREEN"] == "1" && left["PT_EDID_MODE"] == "1408x924"
+            && framed["PT_FULLSCREEN"] == nil && framed["PT_EDID_MODE"] == "1408x832"
+            && framed["PT_WINDOW_FRAME"] == "{{100, 120}, {900, 600}}"
+            && away == windowed && custom["PT_FULLSCREEN_MODE"] == nil && custom["PT_EDID_MODE"] == "screen/1.5",
+        "Window state: full screen or the frame comes back at the next start; off the screen or Custom it does not")
+    /* GitHub #17: Mac OS X's display driver offers the other profile's mode as well (PT_HOST_SCREEN) */
+    var tigerWindow = item
+    tigerWindow.profile = "window"
+    var tigerFull = item
+    tigerFull.profile = "fullscreen"
+    try check(
+        resources.environment(.ready, tigerWindow, screen: air136)["PT_HOST_SCREEN"] == "1472x924"
+            && resources.environment(.ready, tigerFull, screen: air136)["PT_HOST_SCREEN"] == "1408x832"
+            && resources.environment(.installer, jaguar, screen: air136)["PT_HOST_SCREEN"] == nil,
+        "Mac OS X: the other display profile's mode for the display driver, not for a fixed installer")
+    /* A machine without a system (owner 14.12, dev1): every single processor and card, the mouse and GMAC, no Tools and
+     * no camera, 1024 x 768, the web gateway off unless chosen; its CD started from while its disk is blank */
+    let bios = InstallerIdentity(version: "bios", build: "experimental")
+    try check(bios.system == "PtolemyBIOS" && bios.bios && !bios.tools && !bios.classic && !bios.early, "No system: its identity")
+    var bare = Installation(installer: "/x/morphos.iso", installerIdentity: bios)
+    bare.phase = .ready
+    bare.cpu = "7455"
+    try bare.validate()
+    let used = root.appendingPathComponent("bare.ptolemy")
+    try fm.createDirectory(at: used.appendingPathComponent("Tiger.sparsebundle/bands"), withIntermediateDirectories: true)
+    try Data([0x45, 0x52, 2, 0]).write(to: used.appendingPathComponent("Tiger.sparsebundle/bands/0"))
+    let fresh = resources.arguments(bare, folder, cd: bare.installer), later = resources.arguments(bare, used, cd: bare.installer)
+    let bareEnv = resources.environment(.ready, bare, screen: air136)
+    try check(
+        cpuChoices(bare).map { $0.id } == ["750", "7400", "7447a", "7455"] && gpuChoices(bare).map { $0.id } == ["9700", "9000", "7500"]
+            && bare.diskArguments.contains("NONE") && !bare.diskArguments.contains("-fs")
+            && fresh.contains("--boot-cd") && fresh.contains("/x/morphos.iso") && !later.contains("--boot-cd") && later.contains("--cd")
+            && fresh.contains("--pointer-as-mouse") && fresh.contains("--network-gmac") && vramArg(bare) == "128"
+            && (try? resources.toolsDigest(bios)) == nil && bareEnv["PT_EDID_MODE"] == "1024x768" && bareEnv["PT_CAMERA"] == "0"
+            && bareEnv["PT_WEB"] == "0" && bareEnv["PT_ANTIKYTHERA"] == "0",
+        "No system: every processor and card, a blank disk, its CD while the disk is blank, no Tools, the gateway off")
+    bare.gpu = "7500"
+    try bare.validate()
+    let r100 = resources.arguments(bare, used, cd: nil)
+    bare.webGateway = true
+    try check(
+        r100.firstIndex(of: "--radeon-id").map { r100[$0 + 1] == "5157" } == true && vramArg(bare) == "64" && !r100.contains("--cd")
+            && resources.environment(.ready, bare, screen: air136)["PT_WEB"] == nil, "No system: the Radeon 7500, the gateway when chosen")
+    /* The web gateway in the settings (GitHub #27): on for the Mac systems by default, off when chosen */
+    var offline = item
+    offline.webGateway = false
+    try offline.validate()
+    try check(
+        item.gateway && resources.environment(.ready, item)["PT_WEB"] == nil
+            && resources.environment(.ready, offline)["PT_WEB"] == "0" && resources.environment(.ready, offline)["PT_ANTIKYTHERA"] == "0",
+        "Web gateway: on by default, off when chosen")
+    /* Mac OS X 10.0 gets the first Radeon (1002:5144); its card says so (GitHub #34) */
+    var cheetah = puma
+    cheetah.installerIdentity = InstallerIdentity(version: "10.0.3", build: "4P13")
+    try cheetah.validate()
+    let ca = resources.arguments(cheetah, folder, cd: nil)
+    try check(
+        gpuChoices(cheetah)[0].id == "7500" && gpuChoices(cheetah)[0].name == "ATI Radeon Mac Edition"
+            && ca.firstIndex(of: "--radeon-id").map { ca[$0 + 1] == "5144" } == true, "10.0: the first Radeon, named so")
+    // #39: switching the gateway off still permits traffic. Offline must omit both Ethernet models.
+    for machine in [item, leopard, panther, jaguar, puma, cheetah, nine, bare] {
+        let saved = try JSONEncoder().encode(machine)
+        var test = try JSONDecoder().decode(Installation.self, from: saved)
+        try check(test.networkMode != .off, "Existing machine lost its network")
+        let original = resources.arguments(test, folder, cd: nil)
+        test.networkMode = .off
+        test = try JSONDecoder().decode(Installation.self, from: JSONEncoder().encode(test))
+        for phase in [InstallPhase.installer, .toolsPending, .ready] {
+            let cd = phase == .installer ? "/dev/rdisk20" : nil
+            let args = resources.arguments(test, folder, cd: cd)
+            let normal = resources.arguments(machine, folder, cd: cd)
+            let env = resources.environment(phase, test)
+            try check(test.networkMode == .off && !test.gateway && args == normal.filter { !$0.hasPrefix("--network-") }
+                && ["PT_DEV_NET", "PT_WEB", "PT_ANTIKYTHERA", "PT_UPDATE_OFFER"].allSatisfy { env[$0] == "0" },
+                "Offline machine still has a network path or lost a non-network option")
+        }
+        for mode in [NetworkMode.direct, .gateway] {
+            test.networkMode = mode
+            try check(test.networkMode == mode && test.gateway == (mode == .gateway)
+                && resources.arguments(test, folder, cd: nil) == original, "Restoring Ethernet changed the machine")
+        }
+    }
     let os9Disk = root.appendingPathComponent("OS9")
     try fm.createDirectory(
         at: os9Disk.appendingPathComponent("System Folder/Control Panels"), withIntermediateDirectories: true)
@@ -524,6 +747,17 @@ func productSelfTest() throws {
             args.contains("--window") && args.firstIndex(of: "--cpu").map { args[$0 + 1] == (cpu.id == "7447a-dual" ? "7447a" : cpu.id) } == true,
             "Explicit CPU launch contract")
         try check((resources.environment(.ready, chosen)["PT_CPUS"] == "2") == (cpu.id == "7447a-dual"), "Dual G4 asks the engine for two CPUs")
+        var paced = chosen  // CPU Speed (owner 15.12): kept with the machine, from the start once it is installed
+        paced.cpuSpeed = 35
+        paced = try JSONDecoder().decode(Installation.self, from: JSONEncoder().encode(paced))
+        try check(resources.environment(.ready, paced)["PT_CPU_SPEED"] == "35" && resources.environment(.installer, paced)["PT_CPU_SPEED"] == nil
+            && resources.environment(.ready, chosen)["PT_CPU_SPEED"] == nil && resources.environment(.ready, chosen)["PT_CPU_STEPS"]?.contains("|100:") == true
+            && hostG4MHz >= 3000, "CPU Speed setting")
+        let g4 = cpuSpeedSteps("7447a"), g3 = cpuSpeedSteps("750")  // real processors, some 12 steps, rising, this Mac at 100
+        try check((10...16).contains(g4.count) && (8...16).contains(g3.count) && g4.last?.percent == 100 && g3.last?.percent == 100
+            && zip(g4, g4.dropFirst()).allSatisfy { $0.percent < $1.percent } && zip(g3, g3.dropFirst()).allSatisfy { $0.percent < $1.percent }
+            && g4[0].name.hasPrefix("PowerPC G4 ") && g3[0].name.hasPrefix("PowerPC G3 ") && g4.last?.name == "M"
+            && g4.dropLast().last.map { $0.name.hasPrefix("M · ") } == true, "CPU Speed: real processors, then M")
     }
     try check(legacy.display == nil && resources.environment(.ready, legacy)["PT_EDID_MODE"] == "screen", "No display mode: the screen's size")
     var wide = legacy

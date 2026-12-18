@@ -407,6 +407,7 @@ static void lfb_and_swap(void) {
     reg(0x218, 0x4000);
     reg(0x250, 0x5000);
     reg(0x24c, 0);
+    card.io[0x5c / 4] |= 1; /* the display on: a swap waits for its retraces */
     reg(0x128, 1024 | 3);
     assert(!(mm(0xe4, 0, 0)));
     assert((mm(0, 0, 0) >> 28 & 7) == 1);
@@ -428,6 +429,22 @@ static void lfb_and_swap(void) {
     pt_vsa100_swap_tick(&card);
     assert(mm(0xe4, 0, 0) == 0x9000);
     assert(get(0x258) == 0x29);
+    /* The display off, no retrace will come (b6-0106): a synchronized swap is done at once - waiting, it held every
+     * command behind it; one that waited when the display went off is done as its time passes. */
+    card.io[0x5c / 4] &= ~1u;
+    reg(0x218, 0xa000);
+    reg(0x128, 1024 | 7 << 1 | 1);
+    assert(mm(0xe4, 0, 0) == 0xa000 && (mm(0, 0, 0) >> 28 & 7) == 0);
+    card.io[0x5c / 4] |= 1;
+    reg(0x218, 0xb000);
+    reg(0x128, 1024 | 7 << 1 | 1);
+    assert(mm(0xe4, 0, 0) == 0xa000);
+    uint32_t again = 0;
+    assert(pt_vsa100_mmio(&card, 0, 0x200128, 4, 1, &again) == PT_VSA_WAIT); /* the queue of swaps is full */
+    card.io[0x5c / 4] &= ~1u;
+    pt_vsa100_clock(&card, 1);
+    pt_vsa100_clock(&card, 2);
+    assert(mm(0xe4, 0, 0) == 0xb000 && pt_vsa100_mmio(&card, 0, 0x200128, 4, 1, &again) == PT_VSA_OK);
     reg(0x004, 32);
     reg(0x13c, (0x5au << 2) | 3);
     assert(get(4) & 0x800);
@@ -568,6 +585,40 @@ static void packet3(void) {
         for (unsigned x = 0; x < 32; x++)
             assert(color(x, y) == (x + y < 31 ? (0xff000000 | ((x * 6 + 3) << 16) | ((y * 6 + 3) << 8)) : 0));
 }
+/* Same packet type and state as the stalled Glide submission. Check the fallback contract, not hardware accuracy. */
+static void w24_packet(void) {
+    fresh();
+    reg(0x1e0, 0x00be0006);
+    reg(0x200, W);
+    reg(0x204, H);
+    reg(0x110, 0x00010639);
+    reg(0x104, (1u << 26) | (1u << 28));
+    memset(ram + AUX, 0xff, 4 * W * H);
+    unsigned ring = 0x20000;
+    mm(0x80020, 1, ring >> 12);
+    mm(0x8002c, 1, ring);
+    mm(0x80034, 1, ring - 4);
+    mm(0x8003c, 1, ring - 4);
+    mm(0x80024, 1, 0x500);
+    for (unsigned k = 0; k < 2; k++) {
+        unsigned cmd[22] = {0x02002cc3};
+        for (unsigned i = 0; i < 3; i++) {
+            unsigned *u = cmd + 1 + i * 7;
+            u[0] = fbits(i == 1 ? 32 : 0);
+            u[1] = fbits(i == 2 ? 32 : 0);
+            u[2 + k] = u[5] = fbits(255);
+            u[6] = fbits(k ? 0.25 : 0.5);
+        }
+        for (unsigned j = 0; j < 22; j++)
+            assert(pt_vsa100_mmio(&card, 1, ring + (k * 22 + j) * 4, 4, 1, &cmd[j]) == 1);
+        mm(0x80028, 1, 22);
+        assert(pt_vsa100_service(&card, 1) == 1);
+        assert(!card.fifo[0].fault && get(0x25c) == k + 1);
+        assert(color(1, 1) == 0xffff0000 && aux(1, 1) == 0xff100010);
+    }
+    assert(card.raster.w24_approx == 2);
+    puts("w24 packet-3 fallback: ok");
+}
 static void masks(void) {
     fresh();
     reg(0x114, 0x105);
@@ -594,8 +645,11 @@ static void masks(void) {
     reg(0x1e0, 2 | (15u << 17));
     reg(0x110, 0x219);
     uint32_t cmd = 0;
+    assert(pt_vsa100_mmio(&card, 0, 0x200080, 4, 1, &cmd) == PT_VSA_OK);
+    assert(card.raster.w24_approx == 1 && color(5, 5) == 0xff000000);
+    reg(0x1e0, 3);
     assert(pt_vsa100_mmio(&card, 0, 0x200080, 4, 1, &cmd) == PT_VSA_REJECT);
-    assert(card.raster.refused_reg == 0x110 && card.raster.refused_value == 0x219);
+    assert(card.raster.refused_reg == 0x1e0 && card.raster.refused_value == 3 && card.raster.w24_approx == 1);
     /* The VSA default 4x4 matrix, row zero. Red alone quantizes to four or five. */
     fresh();
     reg(0x1e0, 0);
@@ -770,6 +824,7 @@ int main(int argc, char **argv) {
     undither_independence();
     masks();
     packet3();
+    w24_packet();
     performance();
 #ifdef PT_VSA_GPU
     fresh();

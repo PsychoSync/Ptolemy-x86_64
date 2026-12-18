@@ -17,6 +17,7 @@ typedef struct {
     unsigned sector, phase, status, key, asc, ascq, unit_attention;
     int optical, read_only, present, locked, pending, retry;
     uint64_t generation, lba, expected;
+    uint64_t cd_ready, cd_next; /* PT_CD_SPEED: when the current read may complete (host ns), the LBA after the last one */
     uint32_t blocks, chunk;
     unsigned position, length, event;
     uint8_t data[128 * 1024];

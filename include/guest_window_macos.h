@@ -20,6 +20,7 @@ static inline void PTSetRecentImages(NSArray<NSString *> *paths) {
 @protocol PTGuestWindowActions <NSObject>
 /* Main thread -> the machine adapter's queue; never call devices here. */
 - (void)pauseGuest:(BOOL)pause;
+- (unsigned)guestCPUSpeed:(unsigned)percent;
 - (void)resetGuest; /* ask Tiger to restart / shut down (Ptolemy Tools), as its Apple menu does */
 - (void)shutdownGuest;
 - (void)forceStopGuest:(BOOL)restart; /* stop at once, as a power switch; Tiger's unsaved writes are lost */

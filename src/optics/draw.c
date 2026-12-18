@@ -511,9 +511,13 @@ void optics_draw_r200_sampler(OpticsDraw *d, uint32_t txfilter) {
  * 128x128 target (u758zzn1, gl-features stencil.*: every clear the same). Drawn as given the quad covered half the
  * rectangle, cut on its diagonal: the other half kept the old stencil (stencil.ref-128, .count, .zfail failed on the 9000,
  * passed on the 9700). The card must make the rectangle of the three corners; here the fourth is v1 + v2 - v0 (every
- * input, as a parallelogram) and the corners go round the rectangle for the quad's triangles (0 1 2, 0 2 3). */
+ * input, as a parallelogram) and the corners go round the rectangle for the quad's triangles (0 1 2, 0 2 3). The OpenGL
+ * driver clears depth inside a scissor the same way (Quake 3's views of its own - the main menu's logo, the HUD's ammo,
+ * head and armor - kept half the old depth and showed the scene through half their square, owner 13.12), with VTE 0x400:
+ * W0_FMT alone, the positions divided by W, which is the same for the corners. Any VTE without the viewport is taken; with
+ * XY_FMT clear, the three corners' W must be equal (a parallelogram then stays one on the screen). */
 void optics_draw_r200_rect(OpticsDraw *d, uint32_t vf) {
-    if ((vf & 15) != 13 || vf >> 16 != 4 || d->vertices != 4 || (!d->vertex && !d->raw_vertex) || (d->vte & 0x13f) != 0x100)
+    if ((vf & 15) != 13 || vf >> 16 != 4 || d->vertices != 4 || (!d->vertex && !d->raw_vertex) || (d->vte & 0x3f))
         return;
     /* The packet's vertices are a raw snapshot (raw_stream_snapshot): decoded into d->vertex here, which replaces it. */
     float (*v)[OPTICS_DRAW_INPUTS][4] = d->vertex ? d->vertex : malloc(4 * sizeof *v);
@@ -523,7 +527,8 @@ void optics_draw_r200_rect(OpticsDraw *d, uint32_t vf) {
         for (uint32_t k = 0; k < 4; k++)
             optics_draw_input(d, k, v[k]);
     int across = v[1][0][0] == v[0][0][0] && v[2][0][1] == v[0][0][1], down = v[1][0][1] == v[0][0][1] && v[2][0][0] == v[0][0][0];
-    if (!across && !down) {
+    int flat = (d->vte & 0x100) || (v[1][0][3] == v[0][0][3] && v[2][0][3] == v[0][0][3]);
+    if ((!across && !down) || !flat) {
         if (v != d->vertex)
             free(v);
         return;
@@ -547,7 +552,7 @@ void optics_draw_r200_rect(OpticsDraw *d, uint32_t vf) {
  * programs, constants, textures, blending, depth and stencil, vertices and indices. 0: refused, with the reason. */
 static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch,
-                      void *fetch_context, const char **reason) {
+                      void *fetch_context, uint32_t **order, uint32_t *lowest, const char **reason) {
     /* Constants are filled below; do not clear 4.5 KiB that this draw will not read. */
     memset(d, 0, offsetof(OpticsDraw, pvs_constant));
     memset((uint8_t *)d + offsetof(OpticsDraw, inputs), 0, sizeof *d - offsetof(OpticsDraw, inputs));
@@ -675,9 +680,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
             d->rop = (uint8_t)(1 + (rc >> 8 & 15));
     }
     /* GA_POLY_MODE (glPolygonMode): polygons with a face in line mode become lines after the build (polyline below);
-     * indexed ones draw their triangles' edges (Metal's line fill mode); both faces as points draw the vertices as points
-     * (below); faces in different modes go to the frontend as two passes (poly_front/back). Approximation: edge flags in
-     * point mode and in indexed draws are not modelled (every vertex, every triangle edge is drawn). */
+     * both faces as points expand into sprites (below); faces in different modes go to the frontend as two passes.
+     * Preserve the original polygon order, including indexed quads. Only register writes supply edge flags today. */
     d->poly_front = d->poly_back = 2;
     {
         uint32_t pm = R(0x4288);
@@ -989,6 +993,7 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         }
     /* Polygons as points (GL_POINT for both faces) before the raw-vertex choice: points expand into quads on the CPU
      * from d->vertex, which a raw snapshot leaves unset (u370: gl-features crashed the engine on a NULL d->vertex). */
+    int point_flags = aos && aos->edge && (prim == 4 || prim == 13 || prim == 15);
     if (!d->poly_front && !d->poly_back &&
         (prim == 4 || prim == 5 || prim == 6 || prim == 13 || prim == 14 || prim == 15))
         prim = 1;
@@ -1060,7 +1065,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         for (unsigned s = 0; s < ns; s++)
             free(array[s]);
     }
-    if (!indices && d->poly_front && d->poly_back && (d->poly_front == 1 || d->poly_back == 1) &&
+    if (d->poly_front && d->poly_back && (d->poly_front == 1 || d->poly_back == 1) &&
+        (!indices || prim >= 13 || (aos && aos->edge) || d->poly_front != d->poly_back) &&
         (prim == 4 || prim == 5 || prim == 6 || prim == 13 || prim == 14 || prim == 15)) {
         d->polyline = 1;
         d->poly_prim = (uint8_t)prim;
@@ -1109,14 +1115,22 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
         d->corner = calloc(count * 4u ? count * 4u : 1, 1);
         if (!quad || !d->corner) {
             free(quad);
+            free(indices);
             return refuse(reason, "out of memory");
         }
         static const uint8_t ring[4] = {0, 1, 3, 2}; /* quad-list vertices go around: TL, TR, BR, BL */
-        for (uint32_t v = 0; v < count; v++)
+        uint32_t kept = 0;
+        for (uint32_t v = 0; v < count; v++) {
+            uint32_t j = indices ? indices[v] : v;
+            if (point_flags && !aos->edge[j + (indices ? first : 0)])
+                continue;
             for (int c = 0; c < 4; c++) {
-                memcpy(quad[4 * v + c], d->vertex[indices ? indices[v] : v], sizeof quad[0]);
-                d->corner[4 * v + c] = ring[c];
+                memcpy(quad[4 * kept + c], d->vertex[j], sizeof quad[0]);
+                d->corner[4 * kept + c] = ring[c];
             }
+            kept++;
+        }
+        count = kept;
         free(d->vertex);
         d->vertex = quad;
         d->vertices = count * 4;
@@ -1207,7 +1221,11 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 for (int k = 0; k < 3; k++)
                     o[k] = indices[o[k]];
         }
-        free(indices);
+        if (indices && d->polyline) {
+            *order = indices;
+            *lowest = first;
+        } else
+            free(indices);
         indices = NULL;
     }
     /* VAP output vertex: position, colours 0..3, then texture coordinate sets 0..7 in order; flattened scalar slots
@@ -1497,8 +1515,11 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
                 return refuse(reason, "YUV422 disabled (OPTICS_YUV422=0)");
             if ((f1t >> 22 & 3) != 1)
                 return refuse(reason, "YUV422 requires clamped hardware CSC; raw/no-clamp needs separate float layout");
-            if (t->width & 1)
+            if (t->width == 1)
                 return refuse(reason, "YUV422 needs complete chroma pairs");
+            /* An odd width (Puma's Setup Assistant movie, 15.12: 630 draws refused, a blank window): the last column has
+             * half a chroma pair - it is left out; the pitch is already taken. */
+            t->width &= ~1u;
             d->approx |=
                     OPTICS_APPROX_YUV601; /* Unverified: BT.601 coefficients, not checked against Tiger or hardware. */
             t->layout = optics_pixel_r300_yuv(f1t);
@@ -1712,7 +1733,8 @@ static int draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR30
  * first vertex has its edge flag (aos->edge) for separate triangles, quads and polygons (OpenGL's rule: strips and fans
  * draw every edge), never the edges inside a quad or polygon; fill mode keeps the polygon's triangles. Approximation:
  * a flat-shaded edge takes its first vertex's colour, not the polygon's provoking vertex's; no line stipple. */
-static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, const char **reason) {
+static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, const uint32_t *order,
+                    uint32_t lowest, const char **reason) {
     uint32_t prim = d->poly_prim, count = d->poly_count, np, p, j, k, v[4], nout = 0, tri = d->indices / 3;
     unsigned faces = aos && aos->faces ? aos->faces : 3, mode = faces == 1   ? d->poly_front
                                                                 : faces == 2 ? d->poly_back
@@ -1753,6 +1775,7 @@ static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, co
                                                     : j);
         for (j = 0; j < n; j++) {
             uint32_t a = prim == 15 ? j : v[j], b = prim == 15 ? (j + 1) % n : v[(j + 1) % n];
+            if (order) { a = order[a]; b = order[b]; }
             area += vo[a].window[0] * vo[b].window[1] - vo[b].window[0] * vo[a].window[1];
         }
         int front = d->front_cw ? area > 0 : area < 0;
@@ -1763,7 +1786,8 @@ static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, co
         if (mode == 1)
             for (j = 0; j < n; j++) {
                 uint32_t a = prim == 15 ? j : v[j], b = prim == 15 ? (j + 1) % n : v[(j + 1) % n];
-                if (!flags || aos->edge[a]) {
+                if (order) { a = order[a]; b = order[b]; }
+                if (!flags || aos->edge[lowest + a]) {
                     out[nout++] = a;
                     out[nout++] = b;
                 }
@@ -1795,9 +1819,11 @@ static int polyline(OpticsDraw *d, const uint32_t *reg, const OpticsAos *aos, co
 int optics_draw_build(OpticsDraw *d, const uint32_t *reg, const struct OpticsR300State *st, uint8_t opcode,
                       const uint32_t *payload, uint32_t words, const OpticsAos *aos, OpticsFetch fetch, void *context,
                       const char **reason) {
-    int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, reason);
+    uint32_t *order = NULL, lowest = 0;
+    int ok = draw_build(d, reg, st, opcode, payload, words, aos, fetch, context, &order, &lowest, reason);
     if (ok && d->polyline)
-        ok = polyline(d, reg, aos, reason);
+        ok = polyline(d, reg, aos, order, lowest, reason);
+    free(order);
     if (!ok)
         optics_draw_free(d);
     return ok;

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Usage: python3 guest/ndrv/test-vbl.py src/display_ndrv.inc   (needs pip install unicorn)
 # Runs the display NDRV (src/display_ndrv.inc) in unicorn against mocks of IONDRVSupport: initialize, open (VBL
-# service, driver-ist handler, enabler, GEN_INT_CNTL), then the handler as an interrupt would call it.
+# service, driver-ist handler, enabler, GEN_INT_CNTL), then the handler as an interrupt would call it; then the
+# modes it offers with the engine's HOST_MODE size (hypercall 6, PT_HOST_SCREEN: GitHub #17) and without it.
 import re, struct, sys
 from unicorn import *
 from unicorn.ppc_const import *
@@ -72,6 +73,15 @@ def mmio(uc, access, addr, size, value, _):
 mu.mem_map(0xF000_0000, 0x10000)
 mu.hook_add(UC_HOOK_CODE, hook, begin=MOCK, end=MOCK + 0x1000)
 mu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, mmio, begin=0xF000_0000, end=0xF000_FFFF)
+HOST = [0]  # the engine's answer to hypercall 6 (width << 16 | height), 0: none
+def hypercall(uc, pc, size, _):  # .long 0x00005043 with r0 'PTCU' (firmware.c cursor_call): 6 = HOST_MODE's size, 3 = a mode
+    assert uc.reg_read(UC_PPC_REG_0) == 0x50544355, hex(pc)
+    op = uc.reg_read(UC_PPC_REG_3)
+    uc.reg_write(UC_PPC_REG_3, HOST[0] if op == 6 else 0x9800_0000 if op == 3 else 0)
+    uc.reg_write(UC_PPC_REG_PC, pc + 4)
+for o in range(0, len(code), 4):  # every hypercall site in the code: done here instead of by the CPU
+    if struct.unpack_from('>I', code, o)[0] == 0x00005043:
+        mu.hook_add(UC_HOOK_CODE, hypercall, begin=C + o, end=C + o)
 def call(tvaddr, *args):
     entry, toc = R(tvaddr), R(tvaddr + 4)
     for k, a in enumerate(args): mu.reg_write(UC_PPC_REG_3 + k, a)
@@ -91,4 +101,19 @@ log.clear(); regs[0x44] = 0
 print('interrupt, nothing pending ->', call(isr_tv, 0xABCD0000, 1, D, 1)); print(' ', log)
 assert not any(e[0] == 'vdo' for e in log)
 print('close ->', call(D, 0, 0, info, 1, 0), 'GEN_INT_CNTL', regs[0x40]); assert not regs[0x40] & 1
+def modes(host):  # open with the engine telling `host`, then cscGetNextResolution from the start
+    HOST[0] = host; call(D, 0, 0, info, 0, 0); out = []; prev = 0
+    for _ in range(40):
+        pb, cmd = M + 0x100, M + 0x200
+        mu.mem_write(pb, struct.pack('>IIII', prev, 0, 0, 0)); mu.mem_write(cmd, bytes(0x20))
+        mu.mem_write(cmd + 0x1a, struct.pack('>HI', 17, pb))
+        assert call(D, 0, 0, cmd, 5, 0) == 0
+        prev = R(pb + 4)
+        if prev == 0xfffffffd: return out
+        out.append((prev, R(pb + 8), R(pb + 12)))
+    raise AssertionError('no end of the list')
+plain, wide = modes(0), modes(1472 << 16 | 924)
+print('modes, boot 1024x768:', [(w, h) for _, w, h in plain]); print('  with 1472x924 from the engine:', [(w, h) for _, w, h in wide])
+assert (118, 1472, 924) in wide and (1440, 900) in [(w, h) for _, w, h in wide] and all(m != 118 for m, _, _ in plain)
+assert all(w <= 1024 and h <= 768 for _, w, h in plain) and modes(1024 << 16 | 768) == plain, 'HOST_MODE: only a size other than the boot mode'
 print('PASS')

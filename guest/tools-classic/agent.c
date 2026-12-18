@@ -9,7 +9,9 @@
  *                event: the Toolbox may be called here. Work is done in steps of a few ticks, so no application
  *                waits long for its event;
  *   agent_tick   from the Time Manager task, once a second at interrupt time: only a call to the engine that keeps
- *                the registration alive while no application asks for events.
+ *                the registration alive while no application asks for events;
+ *   agent_pointer from a second one, once a 60 Hz frame at interrupt time when the engine places the cursor: the cursor to
+ *                where the Mac's pointer is, through a cursor device of this extension's own.
  * There are no commands to run: of the engine's command requests it knows the three the window sends (pbpaste, and
  * osascript with "shut down" or "restart") by those words, and answers any other with exit status 127.
  *
@@ -42,7 +44,9 @@ enum { /* include/pt_agent.h */
     PTA_XDONE,
     PTA_VIDEO_PROBE = 32,
     PTA_CLASSIC_HOST = 67,
+    PTA_CLASSIC_POINTER = 68,
     PTA_PROBE_TOOLS = 0x50544300,
+    PTA_PROBE_POINTER = 0x50544350, /* PROBE's r7: the engine takes PTA_CLASSIC_POINTER */
     PTA_VERSION = 3,
     PTA_CHUNK = 65536,
     PTA_XHEAD = 8 + 32 + 4 + 4 + 255,
@@ -53,6 +57,16 @@ enum { /* include/pt_agent.h */
     PTA_XFORKS = 2, /* a file with its forks: Finder information, the resource fork's length and bytes, the data fork */
     PTA_FORKS_HEAD = 36,
     PTA_CAP_FORKS = 8
+};
+/* The Cursor Device Manager through its trap: 68k code, reached with CallUniversalProc as Apple's glue does (InterfaceLib
+ * does not export these names: an extension that imports them is refused, "Code Fragment could not be prepared", b6-125p).
+ * D0-dispatched Pascal (8), an OSErr (2 << 4), a four-byte selector (3 << 6), four-byte parameters from 3 << 8 on. */
+enum {
+    CURSOR_DEVICE_DISPATCH = 0xAADB,
+    CDM_NEW_DEVICE = 12, /* CursorDeviceNewDevice(CursorDevicePtr *) */
+    CDM_NEW_DEVICE_INFO = 8 | 2 << 4 | 3 << 6 | 3 << 8,
+    CDM_MOVE_TO = 1, /* CursorDeviceMoveTo(CursorDevicePtr, long absX, long absY) */
+    CDM_MOVE_TO_INFO = 8 | 2 << 4 | 3 << 6 | 3 << 8 | 3 << 10 | 3 << 12
 };
 enum { /* low memory */
     TICKS = 0x16a,
@@ -84,7 +98,7 @@ extern char imp_NewPtrSysClear[], imp_DisposePtr[], imp_NewHandleSys[], imp_Disp
         imp_GetCurrentProcess[], imp_SameProcess[], imp_AECreateDesc[], imp_AECreateAppleEvent[], imp_AESend[],
         imp_AEDisposeDesc[], imp_ShutDwnPower[], imp_ShutDwnStart[], imp_SetDateTime[], imp_GetScriptVariable[],
         imp_GetScriptManagerVariable[], imp_FontToScript[], imp_FetchFontInfo[], imp_FSpOpenRF[], imp_HSetFInfo[],
-        imp_LaunchApplication[];
+        imp_LaunchApplication[], imp_GetToolTrapAddress[], imp_CallUniversalProc[];
 #define AT(symbol) (d + (u32)(symbol))
 #define TB(name, a, b, c, e, f, g, h) \
     call_tv(*(u32 *)AT(imp_##name), (W)(a), (W)(b), (W)(c), (W)(e), (W)(f), (W)(g), (W)(h))
@@ -99,6 +113,10 @@ typedef struct {
 } Sha;
 typedef struct State {
     u32 agent; /* the engine takes the agent's calls (it knows this agent and has a socket for the window) */
+    u32 places; /* the engine places the cursor (PROBE's r7) */
+    W cdm; /* _CursorDeviceDispatch: the Cursor Device Manager's trap */
+    W pointer; /* this extension's cursor device (CursorDeviceNewDevice), 0 none */
+    u32 h, v; /* where it put the cursor last */
     u32 token; /* 0: not registered */
     u32 busy; /* inside agent_event */
     u32 next, clock; /* Ticks of the next poll and of the next look at the host's clock */
@@ -376,7 +394,7 @@ static void file_close(u8 *d, State *s, int keep) {
 
 /* Tells the engine how the transfer ended (0: published, with where) and ends it here. */
 static void transfer_done(u8 *d, State *s, u32 status) {
-    u32 r[3], i, n;
+    u32 r[4], i, n;
     if (status) {
         file_close(d, s, 0);
         s->path[0] = 0;
@@ -496,7 +514,7 @@ static void publish_text(u8 *d, State *s) {
 }
 /* One chunk of the transfer, or its end: the hash is confirmed with the engine before anything is published. */
 static void transfer_step(u8 *d, State *s) {
-    u32 r[3], n, rc, i;
+    u32 r[4], n, rc, i;
     u8 got[32];
     if (s->off < s->size) {
         rc = engine(PTA_XCHUNK, s->token, s->id, s->off, (W)s->buf, r);
@@ -546,7 +564,7 @@ static void transfer_step(u8 *d, State *s) {
  * is read in the encoding of its font's script (Mac OS Cyrillic for the Cyrillic script, else Mac OS Roman); text
  * without a style, in the system script's. */
 static void copy_text(u8 *d, State *s) {
-    u32 r[3], offset = 0, at, n, k, run = 0, runs = 0, end;
+    u32 r[4], offset = 0, at, n, k, run = 0, runs = 0, end;
     int length, cyrillic = 0;
     u8 **h = (u8 **)TB(NewHandleSys, 0, 0, 0, 0, 0, 0, 0), **style = (u8 **)TB(NewHandleSys, 0, 0, 0, 0, 0, 0, 0);
     length = h ? (int)TB(GetScrap, h, 0x54455854 /* 'TEXT' */, &offset, 0, 0, 0, 0) : -1;
@@ -613,7 +631,7 @@ static u32 launch(u8 *d, const u8 *path, u32 n) {
  * launch are done, the rest refused. */
 static void job(u8 *d, State *s, u32 id, u32 n) {
     const u8 *refusal = AT(w_refusal);
-    u32 r[3], count = n >= 4 ? get32(s->buf) : 0, at = 4, i, k, seen = 0, path = 0, path_n = 0;
+    u32 r[4], count = n >= 4 ? get32(s->buf) : 0, at = 4, i, k, seen = 0, path = 0, path_n = 0;
     (void)d;
     for (i = 0; i < count && n - at >= 4; i++) {
         k = get32(s->buf + at);
@@ -681,7 +699,7 @@ static void power(u8 *d, State *s) {
  * The clock is set with SetDateTime, which writes the clock chip as well: the engine starts that at the host's
  * universal time (what Mac OS X expects of it), and Mac OS 9 takes the chip's time for local time. */
 static void clock_sync(u8 *d, State *s) {
-    u32 r[3];
+    u32 r[4];
     (void)d;
     s->clock = LOW(TICKS) + PROBE;
     s->agent = 0;
@@ -689,6 +707,7 @@ static void clock_sync(u8 *d, State *s) {
     if ((r[2] & ~1u) != PTA_PROBE_TOOLS)
         return;
     s->agent = r[2] & 1;
+    s->places = r[3] == PTA_PROBE_POINTER;
     if (s->agent)
         s->clock = LOW(TICKS) + CLOCK;
     if (!engine(PTA_CLASSIC_HOST, 0, 0, 0, 0, r) && r[0] && r[0] - LOW(TIME) + 1 > 2)
@@ -698,7 +717,7 @@ static void clock_sync(u8 *d, State *s) {
 /* Asks the engine for work: a command, else a transfer. Registers first when it has to (a new engine process, or
  * one that had no window yet). */
 static void poll(u8 *d, State *s) {
-    u32 r[3], rc;
+    u32 r[4], rc;
     if (!s->token) {
         if (!engine(PTA_HELLO, 0, PTA_VERSION, PTA_CAP_FORKS, 0, r))
             s->token = r[0];
@@ -747,21 +766,38 @@ void agent_event(u8 *d) {
  * agent silent for 5 seconds as gone, and a menu held open stops all events). */
 void agent_tick(u8 *d) {
     State *s = STATE;
-    u32 r[3];
+    u32 r[4];
     (void)d;
     if (s && s->token) /* registered: the engine takes these calls */
         engine(PTA_CHECK, s->token, 0, 0, 0, r);
 }
-/* At startup: the state, the host's clock, and the event filter. The filter is 68k code in tools.S's data (stub):
- * with the registers a filter is given kept, a jump to subroutine into agent_event's routine descriptor, then on to
- * the filter that was there before, if any. */
-void agent_init(u8 *d) {
+/* From the pointer's Time Manager task, once a 60 Hz frame at interrupt time: the cursor to where the engine has the Mac's
+ * pointer, when that moved. CursorDeviceMoveTo puts it there at once, as a tablet's driver does: no acceleration, no
+ * steps (the engine stops its own while these calls come). 0: there is no cursor device of ours; the task stops. */
+u32 agent_pointer(u8 *d) {
+    State *s = STATE;
+    u32 r[4];
+    (void)d;
+    if (!s || !s->pointer)
+        return 0;
+    if (engine(PTA_CLASSIC_POINTER, 0, 0, 0, 0, r) == PTA_OK && (r[0] != s->h || r[1] != s->v)) {
+        s->h = r[0];
+        s->v = r[1];
+        TB(CallUniversalProc, s->cdm, CDM_MOVE_TO_INFO, CDM_MOVE_TO, s->pointer, (int)r[0], (int)r[1], 0);
+    }
+    return 1;
+}
+/* At startup: the state, the host's clock, the event filter, and a cursor device when the engine places the cursor.
+ * The filter is 68k code in tools.S's data (stub): with the registers a filter is given kept, a jump to subroutine
+ * into agent_event's routine descriptor, then on to the filter that was there before, if any. 1: the cursor device is
+ * there, and tools.S starts the pointer's task. */
+u32 agent_init(u8 *d) {
     State *s = (State *)TB(NewPtrSysClear, sizeof(State), 0, 0, 0, 0, 0, 0);
     u8 *code = AT(stub);
     u32 old = LOW(JGNEFILTER);
     (void)d;
     if (!s)
-        return;
+        return 0;
     STATE = s;
     clock_sync(d, s);
     if (old)
@@ -771,4 +807,10 @@ void agent_init(u8 *d) {
         code[17] = 0x75;
     }
     LOW(JGNEFILTER) = (u32)(W)code;
+    if (s->places) {
+        s->cdm = TB(GetToolTrapAddress, CURSOR_DEVICE_DISPATCH, 0, 0, 0, 0, 0, 0);
+        if (!s->cdm || ERR(CallUniversalProc, s->cdm, CDM_NEW_DEVICE_INFO, CDM_NEW_DEVICE, &s->pointer, 0, 0, 0))
+            s->pointer = 0;
+    }
+    return s->pointer != 0;
 }

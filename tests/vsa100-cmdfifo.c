@@ -38,6 +38,32 @@ static void queued(const uint32_t *w, unsigned n) {
         put(1, FB + (ptr - FB + 4 * i) % 4096, w[i]);
     put(0, M + 0x28, n);
 }
+/* b6-124u. XY, packed ARGB, Z, Wb, W0, S0, T0, W1, S1, T1 per vertex.
+ * A store to VRAM is not publication. Split the bump at every word. */
+static void packed_fan(void) {
+    const uint32_t h = 0x1243fd0b, last = 0x3f400000;
+    for (unsigned wrap = 0; wrap < 2; wrap++)
+        for (unsigned split = 1; split < 45; split++) {
+            fresh(1);
+            unsigned start = wrap ? 4096 - 44 * 4 : 0;
+            if (wrap)
+                setup(0, FB, FB + start, 1);
+            for (unsigned i = 0; i < 45; i++)
+                put(1, FB + (start + i * 4) % 4096, !i ? h : i == 44 ? last : 0);
+            put(0, M + 0x28, split);
+            const PtVsaFifo *f = &card.fifo[0];
+            assert(pt_vsa100_service(&card, 1) == 0);
+            assert(f->blocked_at == FB + start && f->header == h && f->words == 45);
+            assert(!f->fault && !f->progress && !f->wait_bar);
+            assert(rd(0, M + 0x2c) == FB + start && rd(0, M + 0x44) == split);
+            assert(card.r3[0x29c / 4] == 0);
+            put(0, M + 0x28, 45 - split);
+            assert(pt_vsa100_service(&card, 1) == 1 && !f->words && !f->fault);
+            assert(card.r3[0x29c / 4] == last);
+            assert(rd(0, M + 0x2c) == FB + (start + 180) % 4096 && !rd(0, M + 0x44));
+            assert(pt_vsa100_service(&card, 1) == 0);
+        }
+}
 static void hardware_ring(void) {
     fresh(0);
     /* Packet 2, change clip0min and clip0max only. Out-of-order payload first. */
@@ -48,6 +74,7 @@ static void hardware_ring(void) {
     put(1, FB, 2 | (3u << 3));
     assert(rd(0, M + 0x48) == 1 && rd(0, M + 0x44) == 1);
     assert(pt_vsa100_service(&card, 8) == 0 && rd(0, 0x10000c) == 0);
+    assert(card.fifo[0].words == 3 && !card.fifo[0].wait_bar && card.fifo[0].header == 26);
     put(1, FB + 4, 0x00050003);
     assert(rd(0, M + 0x44) == 3 && rd(0, M + 0x48) == 0 && (rd(0, 0) & 0xa00) == 0xa00);
     assert(pt_vsa100_service(&card, 1) == 1);
@@ -67,6 +94,15 @@ static void hardware_ring(void) {
     assert(pt_vsa100_service(&card, 1) == 1);
 }
 static void regular_packets(void) {
+    fresh(1);
+    uint32_t stalled_nop[] = {1 | (0x48u << 3) | (1u << 16), 0};
+    queued(stalled_nop, 2);
+    card.intr |= 0x800;
+    card.raster.irq_wait = 1;
+    assert(!pt_vsa100_service(&card, 1));
+    assert(card.fifo[0].words == 2 && card.fifo[0].wait_bar == 1 && card.fifo[0].wait_addr == 0x200120);
+    card.intr &= ~0x800u;
+    assert(pt_vsa100_service(&card, 1) && !card.fifo[0].words);
     fresh(1);
     /* Packet 1, count 2, 2D register #2, increment enabled. */
     uint32_t list[] = {0x0002c011, 0x00070004, 0x00500060, 4 | (0x802u << 3) | (5u << 15) | (2u << 29),
@@ -130,18 +166,39 @@ static void hole_interrupt(void) {
     assert(!pt_vsa100_irq_line(&card));
 }
 static void refusals(void) {
+    /* The FIFO stops for nothing (b6-0106): a word that is no header is dropped alone, a packet the model refuses
+     * whole; each is counted and marked, and the packet after it runs - here a write of clipLeftRight. */
     const uint32_t bad[] = {7, 1, 2, 3, 4, 5, 16, 32};
     for (unsigned j = 0; j < sizeof bad / sizeof bad[0]; j++) {
         fresh(1);
-        uint32_t w[] = {bad[j], 0};
-        queued(w, 2);
-        assert(pt_vsa100_service(&card, 10) == 0 && card.unknown[PT_VSA_CMD] == 1);
+        uint32_t w[] = {bad[j], 0, 1 | (0x44u << 3) | (1u << 16), 0x500 + j}; /* 32, a jump of two words, takes the 0 */
+        queued(w, 4);
+        assert(pt_vsa100_service(&card, 10) == (bad[j] == 32 ? 2 : 3) && card.unknown[PT_VSA_CMD] == 1 &&
+               card.fifo[0].fault);
+        assert(card.r3[0x44] == 0x500 + j && rd(0, M + 0x44) == 0);
         assert(pt_vsa100_service(&card, 10) == 0 && card.unknown[PT_VSA_CMD] == 1);
     }
     fresh(1);
-    uint32_t agp[] = {6, 0, 0, 0, 0};
-    queued(agp, 5);
-    assert(pt_vsa100_service(&card, 1) == 0 && card.unknown[PT_VSA_CMD] == 1);
+    uint32_t agp[] = {6, 0, 0, 0, 0, 1 | (0x44u << 3) | (1u << 16), 0x600};
+    queued(agp, 7);
+    assert(pt_vsa100_service(&card, 10) == 2 && card.unknown[PT_VSA_CMD] == 1 && card.r3[0x44] == 0x600);
+    /* a header of more words than the FIFO holds: the same; one of more words than are queued waits for them */
+    fresh(1);
+    uint32_t much[] = {5 | 0x7ffffu << 3, 0, 0};
+    queued(much, 3);
+    assert(pt_vsa100_service(&card, 10) == 3 && card.unknown[PT_VSA_CMD] == 1 && rd(0, M + 0x44) == 0);
+    /* a read pointer outside the FIFO: its words are dropped, the guest reads an empty FIFO and an idle card */
+    fresh(1);
+    uint32_t nop[] = {0, 0};
+    queued(nop, 2);
+    put(0, M + 0x2c, 0x1f00000);
+    card.cmd[8 + 9] = 2; /* the depth: the write of the read pointer left the FIFO's words queued */
+    assert(pt_vsa100_service(&card, 10) == 0 && card.unknown[PT_VSA_CMD] == 1 && rd(0, M + 0x44) == 0);
+    assert(!(rd(0, 0) & 0x1a00));
+    fresh(1);
+    uint32_t part[] = {1 | (0x44u << 3) | (2u << 16), 0}; /* two writes, one queued: not dropped, it waits */
+    queued(part, 2);
+    assert(pt_vsa100_service(&card, 10) == 0 && !card.unknown[PT_VSA_CMD] && !card.fifo[0].fault);
     uint32_t cfg = 0x300;
     assert(pt_vsa100_mmio(&card, 0, M + 0x24, 4, 1, &cfg) == PT_VSA_REJECT);
     put(0, 0x10, 2); /* miscInit0 bit 1: the PCI FIFO only, the command FIFO keeps its registers */
@@ -149,12 +206,20 @@ static void refusals(void) {
     put(0, 0x14, 1u << 19); /* miscInit1 bit 19: halts the command FIFO and resets its registers */
     put(0, 0x14, 0);
     assert(rd(0, M + 0x44) == 0 && !(rd(0, 0) & 0x1a00));
+    /* A write the model refuses is dropped and the FIFO goes on: stopped, it hung Mac OS 9 (b6-135e). */
+    fresh(1);
+    uint32_t refused[] = {1 | (0x21u << 3) | (1u << 16), 0, 1 | (0x44u << 3) | (1u << 16), 0x12345};
+    queued(refused, 4);
+    assert(pt_vsa100_service(&card, 10) == 2 && card.unknown[PT_VSA_3D] == 1 && card.r3[0x44] == 0x12345);
+    assert(!card.fifo[0].fault && rd(0, M + 0x44) == 0);
 }
 int main(void) {
+    packed_fan();
     hardware_ring();
     regular_packets();
     control();
     hole_interrupt();
     refusals();
     puts("CMDFIFO: hardware and software rings, holes, arbitration, packets and PCI refusals passed");
+    return 0;
 }

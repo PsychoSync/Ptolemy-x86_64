@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleExecutable</key><string>Ptolemy</string>
 <key>CFBundleIdentifier</key><string>org.ptolemy.experimental</string>
 <key>CFBundleName</key><string>Ptolemy</string>
 <key>CFBundleIconFile</key><string>Ptolemy</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.0b6</string>
-<key>CFBundleVersion</key><string>1.0b6</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1.0</string>
+<key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Ptolemy Machine</string><key>LSHandlerRank</key><string>Owner</string><key>LSItemContentTypes</key><array><string>org.ptolemy.experimental.ptolemy-machine</string></array><key>LSTypeIsPackage</key><true/><key>CFBundleTypeRole</key><string>Editor</string><key>CFBundleTypeIconFile</key><string>Ptolemy</string></dict></array>
+<key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeIdentifier</key><string>org.ptolemy.experimental.ptolemy-machine</string><key>UTTypeDescription</key><string>Ptolemy Machine</string><key>UTTypeConformsTo</key><array><string>com.apple.package</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>ptolemy</string></array></dict></dict></array>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>

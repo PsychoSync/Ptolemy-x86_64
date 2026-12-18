@@ -4,6 +4,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+/* PT_CD_SPEED=N: an optical medium reads like an N-speed CD drive - 2048-byte sectors at N x 153.6 KB/s and
+ * PT_CD_SEEK_MS (default 90) to seek off the end of the last read - instead of at once from the image, from
+ * PT_CD_AFTER_S seconds after the medium's first read on (default 0). Experiment (b6-130m): Mac OS 9.2.2's installer
+ * launches its helper applications from the CD back to back, and its stalls (b6-130i) follow a helper's exit that
+ * overlaps the next helper's launch; a real drive spaces them apart. 0 or unset: no delay. */
+static uint64_t nd_cd_seek_ns, nd_cd_after_ns, nd_cd_t0;
+static uint64_t nd_cd_ns_per_sector(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = getenv("PT_CD_SPEED"), *k = getenv("PT_CD_SEEK_MS"), *a = getenv("PT_CD_AFTER_S");
+        long n = e ? strtol(e, NULL, 10) : 0;
+        v = n > 0 && n <= 1000 ? (int64_t)(2048ull * 1000000000ull / (153600ull * (uint64_t)n)) : 0;
+        nd_cd_seek_ns = (k ? strtoull(k, NULL, 10) : 90) * 1000000ull;
+        nd_cd_after_ns = (a ? strtoull(a, NULL, 10) : 0) * 1000000000ull;
+    }
+    return (uint64_t)v;
+}
+static uint64_t nd_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
 /* SPC/SBC/MMC byte-oriented target. Only the CPU owner publishes completion;
  * backend requests retain their private buffer across reset until take(). */
 static void nd_scsi_sense(PtScsi *s, unsigned key, unsigned asc, unsigned ascq) {
@@ -398,6 +421,8 @@ int pt_scsi_command(PtScsi *s, const uint8_t *c, unsigned n) {
 }
 /* Completes a pending block transfer and moves the command to its data-in, data-out or status phase. */
 int pt_scsi_service(PtScsi *s) {
+    if (s->pending && s->cd_ready && nd_now_ns() < s->cd_ready)
+        return 1; /* PT_CD_SPEED: the drive is still reading */
     if (s->pending) {
         PtBlockRequest result;
         int got = pt_block_take(s->block, &result);
@@ -450,6 +475,14 @@ int pt_scsi_service(PtScsi *s) {
         if (error == EAGAIN)
             return 1;
         s->retry = 0;
+        uint64_t per = s->optical && op == PT_BLOCK_READ && !error ? nd_cd_ns_per_sector() : 0, now = per ? nd_now_ns() : 0;
+        if (per && !nd_cd_t0)
+            nd_cd_t0 = now;
+        if (per && now - nd_cd_t0 >= nd_cd_after_ns) { /* the drive's time for this chunk, after what it is still doing */
+            uint64_t at = s->cd_ready > now ? s->cd_ready : now;
+            s->cd_ready = at + (uint64_t)s->chunk * per + (s->lba != s->cd_next ? nd_cd_seek_ns : 0);
+            s->cd_next = s->lba + s->chunk;
+        }
         if (error)
             nd_scsi_sense(s, error == EROFS ? 7 : 3, error == EROFS ? 0x27 : 0x11, 0);
         else

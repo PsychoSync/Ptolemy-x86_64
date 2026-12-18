@@ -1810,7 +1810,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
             } else {
                 uint64_t bval = 0;
                 hv_vcpu_read_register(vs->vcpu, HV_X86_RDI, &bval);
-                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_dbl2sgl(bval));
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_dbl2sgl(c, bval));
                 vm_cat = PROF_VMCALL_DBL2SGL;
             }
             hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
@@ -1896,7 +1896,7 @@ int pt_x64_hvf_enter(CPU *c, uint64_t entry_gva, int64_t budget) {
             case X64_VMCALL_DBL2SGL: {
                 uint64_t b = 0;
                 hv_vcpu_read_register(vs->vcpu, HV_X86_RDI, &b);
-                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_dbl2sgl(b));
+                hv_vcpu_write_register(vs->vcpu, HV_X86_RAX, pt_x64_jit_dbl2sgl(c, b));
                 hv_vcpu_write_register(vs->vcpu, HV_X86_RIP, rip + ilen);
                 vm_cat = PROF_VMCALL_DBL2SGL;
                 break;

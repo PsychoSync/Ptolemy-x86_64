@@ -181,6 +181,7 @@ int main(void) {
     assert(pt_agent_hypercall(c, PTA_INSN, NULL) == 0);
     assert(call(PTA_VIDEO_PROBE, 0, 0, 0, 0) == PTA_OK && r4 == PTV_VERSION && r5 == 1);
     assert(c->gpr[6] == PTA_PROBE_TOOLS && "what Tools Classic may call: this engine knows it, there is no agent");
+    assert(c->gpr[7] == PTA_PROBE_POINTER && "and it places Mac OS 9's cursor for Tools Classic (PTA_CLASSIC_POINTER)");
     c->gpr[0] = PTA_MAGIC, c->gpr[3] = PTA_VIDEO_PROBE, c->gpr[6] = 0;
     assert(pt_agent_hypercall(c, PTA_INSN, (PtAgent *)ram) == 1 && c->gpr[6] == (PTA_PROBE_TOOLS | 1) && "an agent");
     c->msr &= ~(uint32_t)MSR_PR;

@@ -190,7 +190,49 @@ int main(void) {
     mmio(0x0b0c, 0x00410020);
     cpu_put(0x20004, "\x55\x10\x66\x20"); /* a write through aperture 0 takes bits 21:20: none */
     assert(gpu_is(0x20004, "\x55\x10\x66\x20") && gpu_is(0x20000, "\x04\x03\x02\x01")); /* the rest round-trips */
+    /* Keep a pointer from the 32-bit desktop across Classic depth changes. */
+    mmio(0x0b08, 0);
+    /* Control: in the two-aperture layout a writer retaining AP0 reverses four indices. */
+    unsetenv("PT_OS9_FIXED_FB");
+    setenv("PT_DISPLAY_NDRV", "classic", 1);
+    assert(!pt_radeon_display_mode(dev, 640, 480, 8, &fb) && mapped == 3);
+    mmio(0x0b00, 0x00200000);
+    uint8_t old[4] = {1, 2, 3, 4};
+    assert(!pt_radeon_vram(dev, 0x8000, old, 4, 1));
+    assert(cpu_is(0x8000, "\4\3\2\1"));
+    setenv("PT_OS9_FIXED_FB", "1", 1);
+    unsetenv("PT_DISPLAY_NDRV");
+    assert(!pt_radeon_display_mode(dev, 640, 480, 8, &fb) && mapped == 3); /* other guests */
+    setenv("PT_DISPLAY_NDRV", "classic", 1);
+    assert(!pt_radeon_display_mode(dev, 640, 480, 32, &fb) && fb == 0x8000 && mapped == 2);
+    const unsigned depths[] = {8, 16, 32, 16, 8, 32};
+    static const uint8_t bytes[] = {0x81, 0x21, 0x42, 0x7e};
+    uint32_t palette[] = {0x123456};
+    for (unsigned i = 0; i < sizeof depths / sizeof *depths; i++) {
+        unsigned depth = depths[i], stride = depth == 8 ? 768 : depth == 16 ? 1280 : 2560;
+        uint32_t at;
+        assert(!pt_radeon_display_mode(dev, 640, 480, depth, &at) && at == fb && mapped == 2);
+        mmio(0x0b00, 0x00200000); /* RV250, astra-003 */
+        if (depth == 8)
+            assert(!pt_radeon_palette(dev, bytes[0], 1, palette));
+        cpu_put(fb + stride, (const char *)bytes);
+        PtRadeonFrame f;
+        pt_radeon_service(dev, 1000000000ull + i * 20000000ull);
+        assert(pt_radeon_frame_acquire(dev, &f));
+        assert(f.line == stride && f.bpp == (depth == 16 ? 15 : depth));
+        if (depth == 8)
+            assert(!memcmp(f.palette[bytes[0]], "\x12\x34\x56", 3));
+        else
+            assert(!f.big_endian);
+        for (unsigned j = 0; j < 4; j++)
+            assert(f.pixels[stride + j] == bytes[j ^ (depth / 8 - 1)]);
+        pt_radeon_frame_release(dev, &f);
+        assert(cpu_is(fb + stride, (const char *)bytes));
+    }
+    unsetenv("PT_OS9_FIXED_FB");
+    assert(!pt_radeon_display_mode(dev, 640, 480, 16, &fb) && mapped == 3);
+    unsetenv("PT_DISPLAY_NDRV");
     pt_radeon_close(dev);
-    puts("PASS: CPU view lanes (swap32, swap16 region, none), grants, device syncs, snapshots, lane changes, trapped accesses, scanout, R200 region order (reads, writes)");
+    puts("PASS: CPU view lanes (swap32, swap16 region, none), grants, device syncs, snapshots, lane changes, trapped accesses, scanout, R200 region order (reads, writes), Classic fixed framebuffer");
     return 0;
 }

@@ -95,7 +95,7 @@ enum {
     EXC = OX | UX | ZX | XX | VXALL
 };
 static void fp_summ(CPU *c) { // VX and FEX are summary bits, computed here
-    uint32_t f = c->fpscr & ~(VX | FEX);
+    uint32_t f = c->fpscr & ~(VX | FEX | (pvr_7447a(c) ? 0x800u : 0));
     if (f & VXALL)
         f |= VX;
     if ((f & VX && f & VE) || (f & OX && f & OE) || (f & UX && f & UE) || (f & ZX && f & ZE) || (f & XX && f & XE))
@@ -144,7 +144,7 @@ static int fp_end(void) {
     return e;
 }
 /* FR = the rounding incremented the fraction, i.e. |rounded| > |exact| (Book I, Rounding). Callers set it from a
- * second, truncating evaluation; architecturally undefined cases (disabled overflow, fres/frsqrte) keep FR = 0.
+ * second, truncating evaluation. Disabled overflow on the 7447A is handled separately.
  * PT_FP_FR=0 (fp_fr_on = 0) leaves FR = 0 everywhere, only to measure the cost. */
 int fp_fr_on = 1;
 static void fp_fr(CPU *c, int e, int up) {
@@ -244,6 +244,13 @@ static uint64_t to_single(CPU *c, double rv0, int e1) {
         volatile float z = (float)rv;
         fp_end();
         fp_fr(c, e | e1, fabsf(s) > fabsf(z));
+        if ((e & FE_OVERFLOW) && !(e1 & FE_OVERFLOW) && !(c->fpscr & OE) && pvr_7447a(c)) {
+            // FR tracks the increment before exponent clipping. rv includes the sticky bit.
+            uint64_t bits = d2b(rv), tail = bits & 0x1fffffffu;
+            unsigned rn = c->fpscr & 3;
+            if (!rn ? tail + ((bits >> 29) & 1) > 0x10000000u : tail && rn == 2 + (bits >> 63))
+                c->fpscr |= FR;
+        }
     } // RZ of round-to-odd = RZ of exact
     return d2b((double)s);
 }
@@ -271,6 +278,32 @@ static int fp_tiny_binary(fp2 f, double a, double b) { /* a, b finite and nonzer
 }
 /* Interpreter FP arithmetic: the host operation in the guest's rounding mode, then the PowerPC exception, FR/FI and
  * FPRF rules, including denormal and single-precision results. */
+/* Rescale an overflowing double operation to compare the significands. For addition and
+ * FMA a tiny term can still break an exact tie. Preserve its sign and nonzero status
+ * below the last possible product bit (106 significant bits). */
+static double fr_scaled(double x, int shift) {
+    int e;
+    if (!x)
+        return x;
+    double f = frexp(x, &e);
+    return scalbn(f, e + shift < -1021 ? -1021 : e + shift);
+}
+static int fr_overflow(fp2 f, double a, double b, double x, int rn) {
+    if (!rn || rn >= 2) {
+        int sum = f == op_add || f == op_sub;
+        a = fr_scaled(a, sum ? -1 : -768);
+        b = fr_scaled(b, sum ? -1 : f == op_div ? 768 : -768);
+        x = fr_scaled(x, -1536);
+        fp_begin(rn);
+        volatile double r = f(a, b, x);
+        fp_end();
+        fp_begin(1);
+        volatile double z = f(a, b, x);
+        fp_end();
+        return fabs(r) > fabs(z);
+    }
+    return 0;
+}
 static uint64_t fp_compute(CPU *c, fp2 f, double a, double b, double x, int sgl) {
     int e;
     if (!sgl) {
@@ -304,6 +337,9 @@ static uint64_t fp_compute(CPU *c, fp2 f, double a, double b, double x, int sgl)
             volatile double z = f(a, b, x);
             fp_end();
             fp_fr(c, e, fabs(r) > fabs(z));
+            if ((e & FE_OVERFLOW) && !(c->fpscr & OE) && pvr_7447a(c) &&
+                fr_overflow(f, a, b, x, c->fpscr & 3))
+                c->fpscr |= FR;
         }
         return d2b(r);
     }
@@ -328,8 +364,13 @@ static uint64_t sgl2dbl(uint32_t w) { // lfs: exact, an SNaN is not quieted
     memcpy(&x, &w, 4);
     return d2b((double)x);
 }
-static uint32_t dbl2sgl(uint64_t b) { // stfs: per Book I, no rounding
+static uint32_t dbl2sgl(const CPU *c, uint64_t b) { // stfs: per Book I, no rounding
     int e = (int)(b >> 52 & 0x7ff);
+    if (pvr_7447a(c) && e < 874 && (b << 1)) {
+        if (!e)
+            b |= 1ull << 52;
+        return (uint32_t)(b >> 62) << 30 | (uint32_t)(b >> 29 & 0x3fffffffu);
+    }
     if (e > 896 || !(b << 1))
         return (uint32_t)(b >> 62) << 30 | (uint32_t)(b >> 29 & 0x3FFFFFFF);
     if (e >= 874) { // denormalization
@@ -916,7 +957,7 @@ static int fp_exec(CPU *c, uint32_t in) {
         snan = (ua && is_snan(ab)) || (ub && is_snan(bb)) || (uc && is_snan(cb));
         if (nan) {
             if (snan)
-                fp_raise(c, VXSNAN);
+                fp_raise(c, VXSNAN | (inv & VXIMZ)); // Book I 4.4: 0*Inf with an SNaN addend sets both
             c->fpscr &= ~(FR | FI); // Book I: FR = FI = 0 also when VE=1
             if (snan && c->fpscr & VE)
                 goto frc; // VE=1: FRT unchanged
@@ -930,9 +971,19 @@ static int fp_exec(CPU *c, uint32_t in) {
                 goto frc;
             r = 0x7FF8000000000000ull;
         } else {
+            uint32_t prior = c->fpscr;
             r = fp_compute(c, fn, x1, x2, x3, sgl);
-            if (xo5 == 24 || xo5 == 26)
-                c->fpscr &= ~FR; // estimates: FR undefined, 0
+            if (xo5 == 24 || xo5 == 26) {
+                // At and below half the minimum single subnormal, keep the increment
+                // from rounding the tiny reciprocal (directed rounding away from zero).
+                if (!(xo5 == 24 && pvr_7447a(c) && !(prior & UE) && isfinite(fb) && fabs(fb) >= 0x1p150))
+                    c->fpscr &= ~FR;
+                /* On 7447A a regular estimate does not signal host division inexactness.
+                 * Keep sticky flags. Leave zero, infinity and range exceptions alone. */
+                if (pvr_7447a(c) && isfinite(fb) && fb != 0 &&
+                    (xo5 == 26 || (fabs(fb) > 0x1p-128 && fabs(fb) <= 0x1p126 && isfinite(b2d(r)))))
+                    c->fpscr = prior & ~(FR | FI);
+            }
             if (xo5 == 26 && !sgl) { /* frsqrte: an estimate (the G4's has 5-12 bits), given as a single when it is a normal
                                        * one - else the single ops of the Newton step that follows leave the JIT for a
                                        * non-single operand (UT2004: 12M exits per minute); FI as computed */
@@ -1021,7 +1072,7 @@ static int fp_exec(CPU *c, uint32_t in) {
     case 15: {
         uint32_t v = fctiw(c, bb, xo == 15);
         if (!(fct_inv && c->fpscr & VE))
-            fsetb(c, d, 0xFFF8000000000000ull | v); // VE=1: FRT unchanged
+            fsetb(c, d, 0xFFF8000000000000ull | v | ((uint64_t)(!v && pvr_7447a(c) && (bb >> 63)) << 32)); // VE=1: FRT unchanged
         goto frc;
     }
     case 40:
@@ -1094,6 +1145,7 @@ void ppc_fp_settle(CPU *c) {
         return;
     CPU s;
     s.is970 = c->is970;
+    s.spr[287] = c->spr[287];
     s.fpscr = c->fpscr;
     memcpy(s.fpr, c->fs_x, 3 * sizeof(double));
     if (k & 0x40) { /* the inputs as singles at fs_x + 0, 4, 8 (every input of the operation was one) */
@@ -1410,7 +1462,7 @@ int interp_step(CPU *c) {
     case 52:
     case 53:
         ea = RA0(a) + simm;
-        ST(4, ea, dbl2sgl(fbits(c, d)));
+        ST(4, ea, dbl2sgl(c, fbits(c, d)));
         if (op & 1)
             R(a) = ea;
         break; // stfs(u)
@@ -1616,7 +1668,7 @@ int interp_step(CPU *c) {
             break; // lwbrx
         case 597:
         case 533: { // lswi, lswx: bytes into registers from the high byte, r0 follows r31
-            int n = xo == 597 ? (b ? b : 32) : (int)c->xer_bc;
+            int n = xo == 597 ? (b ? b : 32) : (int)(c->xer_bc & 127);
             uint8_t m[128];
             ea = RA0(a) + (xo == 533 ? R(b) : 0);
             for (int i = 0; i < n; i++)
@@ -1631,7 +1683,7 @@ int interp_step(CPU *c) {
         }
         case 725:
         case 661: { // stswi, stswx
-            int n = xo == 725 ? (b ? b : 32) : (int)c->xer_bc;
+            int n = xo == 725 ? (b ? b : 32) : (int)(c->xer_bc & 127);
             ea = RA0(a) + (xo == 661 ? R(b) : 0);
             for (int i = 0; i < n; i++)
                 ST(1, ea + i, c->gpr[(d + i / 4) & 31] >> (24 - 8 * (i & 3)) & 0xff);
@@ -1685,7 +1737,7 @@ int interp_step(CPU *c) {
         case 663:
         case 695:
             ea = RA0(a) + R(b);
-            ST(4, ea, dbl2sgl(fbits(c, d)));
+            ST(4, ea, dbl2sgl(c, fbits(c, d)));
             if (xo & 32)
                 R(a) = ea;
             break; // stfsx/stfsux

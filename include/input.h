@@ -44,5 +44,8 @@ int pt_classic_error_on(const uint8_t *low800, unsigned width, unsigned height, 
 int pt_classic_step_by(int32_t ex, int32_t ey, int gain16, int32_t *dx, int32_t *dy);
 /* The x, y for pt_classic_step of the cursor moved dx, dy pixels from where it is, or from the x, y given (from_target),
  * kept inside CrsrPin. -1 as pt_classic_step, or while CrsrState (0x8d0) hides the cursor (a game reads the mouse). */
+/* Relative capture uses the same screen as pt_classic_error_on. */
+int pt_classic_move_on(const uint8_t *low, unsigned width, unsigned height, int from_target, int32_t dx, int32_t dy,
+                       uint32_t *x, uint32_t *y);
 int pt_classic_move(const uint8_t *low800, int from_target, int32_t dx, int32_t dy, uint32_t *x, uint32_t *y);
 #endif

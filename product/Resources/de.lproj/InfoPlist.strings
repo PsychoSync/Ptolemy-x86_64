@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "Wenn eine App in Mac OS X die Kamera verwendet, stellt Ptolemy die Kamera dieses Mac als USB-Kamera bereit.";
+"NSRemovableVolumesUsageDescription" = "Ptolemy verwendet das gewählte Mac OS X-Installationsprogramm und deine externen Medien.";

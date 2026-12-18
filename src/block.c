@@ -43,7 +43,7 @@ struct PtBlock {
     /* Sparse bundle (macOS UDSB): files bands/<hex index> of `band` bytes each. Only written bands
      * exist, so the image occupies what the guest wrote; `hdiutil compact` returns what it freed. */
     uint64_t band, tick;
-    int bands, created;
+    int bands, created, sync_pending;
     int8_t *missing; /* band known to have no file yet */
     struct {
         uint64_t i, used;
@@ -53,9 +53,13 @@ struct PtBlock {
 /* An open band from a small LRU (the process has few descriptors); evicting a written band syncs it
  * first, so FLUSH still covers it. *fd = -1: the band has no file, its bytes are zeros. */
 static int band_fd(PtBlock *b, uint64_t i, int create, int *fd) {
+    *fd = -1;
+    if (b->missing[i] && !create)
+        return 0;
     unsigned slot = 0;
     for (unsigned k = 0; k < BUNDLE_FDS; k++) {
         if (b->open[k].fd >= 0 && b->open[k].i == i) {
+            b->open[k].dirty |= create; /* pwrite may change a prefix before failing */
             b->open[k].used = ++b->tick;
             *fd = b->open[k].fd;
             return 0;
@@ -63,9 +67,6 @@ static int band_fd(PtBlock *b, uint64_t i, int create, int *fd) {
         if (b->open[k].used < b->open[slot].used)
             slot = k;
     }
-    *fd = -1;
-    if (b->missing[i] && !create)
-        return 0;
     char name[24];
     snprintf(name, sizeof name, "%llx", (unsigned long long)i);
     int f = openat(b->bands, name,
@@ -75,7 +76,7 @@ static int band_fd(PtBlock *b, uint64_t i, int create, int *fd) {
                            O_CLOEXEC,
                    0644);
     if (f < 0) {
-        if (errno != ENOENT)
+        if (create || errno != ENOENT)
             return errno;
         b->missing[i] = 1;
         return 0;
@@ -93,7 +94,7 @@ static int band_fd(PtBlock *b, uint64_t i, int create, int *fd) {
     }
     b->open[slot].i = i;
     b->open[slot].fd = *fd = f;
-    b->open[slot].dirty = 0;
+    b->open[slot].dirty = create;
     b->open[slot].used = ++b->tick;
     return 0;
 }
@@ -106,6 +107,8 @@ static int bundle_io(PtBlock *b, int write, uint64_t off, uint8_t *p, size_t n) 
         int fd, e = band_fd(b, i, write, &fd);
         if (e)
             return e;
+        if (write)
+            b->sync_pending = 1;
         if (fd < 0)
             memset(p, 0, k);
         while (fd >= 0 && done < k) {
@@ -123,10 +126,6 @@ static int bundle_io(PtBlock *b, int write, uint64_t off, uint8_t *p, size_t n) 
             } /* past the band file's end */
             done += (size_t)r;
         }
-        if (write)
-            for (unsigned s = 0; s < BUNDLE_FDS; s++)
-                if (b->open[s].fd == fd)
-                    b->open[s].dirty = 1;
         off += k;
         p += k;
         n -= k;
@@ -135,7 +134,10 @@ static int bundle_io(PtBlock *b, int write, uint64_t off, uint8_t *p, size_t n) 
 }
 /* Makes earlier writes durable: fsync of every dirty band and, after band files were created, of the bands folder. */
 static int bundle_flush(PtBlock *b) {
-    int last = -1;
+    if (!b->sync_pending && !b->created)
+        return 0;
+    /* All written bands may have left the LRU, or a previous full sync may have failed. */
+    int last = b->bands;
     for (unsigned s = 0; s < BUNDLE_FDS; s++)
         if (b->open[s].fd >= 0 && b->open[s].dirty) {
             if (fsync(b->open[s].fd))
@@ -149,8 +151,9 @@ static int bundle_flush(PtBlock *b) {
         b->created = 0;
         last = b->bands;
     }
-    if (last >= 0 && fcntl(last, F_FULLFSYNC))
-        return errno; /* one drive-cache flush covers every band */
+    if (fcntl(last, F_FULLFSYNC))
+        return errno;
+    b->sync_pending = 0;
     return 0;
 }
 /* Distinct written pages of all overlays in this process (PT_OVERLAY_MAX_MB). */
@@ -630,7 +633,9 @@ int pt_block_close(PtBlock *b) {
     pthread_cond_signal(&b->work);
     pthread_mutex_unlock(&b->mutex);
     pthread_join(b->worker, NULL);
-    int e = 0;
+    int e = b->band && b->writable && !b->map ? bundle_flush(b) : 0;
+    if (e)
+        fprintf(stderr, "Disk sync on close failed: %s\n", strerror(e));
     if (b->map) {
         uint64_t saved = 0;
         const char *name = strrchr(b->source, '/');

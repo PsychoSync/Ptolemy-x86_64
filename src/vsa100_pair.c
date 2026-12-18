@@ -95,8 +95,12 @@ static int pair_mmio(PtVsa100Pair *p, unsigned fn, unsigned bar, uint32_t a, uns
         return wr ? pt_vsa100_lfb_pair_write(m, s, a, remote, n, *value)
                   : pt_vsa100_lfb_read(m, s, a, remote, n, value);
     if (wr) {
-        /* Napalm snoops BAR1 writes. BAR0 has a separate enable for init registers. */
-        int init = bar == 0 && a < 0x80000 && (a & 255) >= 4 && (a & 255) < 0x5c;
+        /* Napalm snoops BAR1 writes. BAR0 has a separate enable (the slave's cfgInitEnable bit 30): the init registers
+         * and everything past the I/O page - command FIFO, 2D, 3D and texture registers; the video registers stay each
+         * chip's own. Mac OS 9's Glide 2.61 sets up the SLI slave's command FIFO only through it and then waits for
+         * the slave's read pointer: with the init registers alone Unreal Tournament stopped Mac OS 9 at "Linking all
+         * objects..." polling it (b6-134u; beta 6 the same, b6-134w). */
+        int init = bar == 0 && (a >= 0x80000 || ((a & 255) >= 4 && (a & 255) < 0x5c));
         if (init && (s->pci[0x40 / 4] & (1u << 30))) {
             int rc = pt_vsa100_mmio(s, bar, remote, n, 1, value);
             if (rc != PT_VSA_OK)
@@ -154,7 +158,10 @@ int pt_vsa100_pair_rgba(const PtVsa100Pair *p, uint8_t *dst, size_t bytes, size_
     unsigned divider = (mc >> 12) & 7;
     if ((mc & 2) || divider > 5)
         return 0;
-    unsigned row[2] = {0, 0};
+    /* A line of each chip at a time (pt_vsa100_line): pixel by pixel the two chips' pictures were 100 ms and more of
+     * the CPU a frame, and Glide's full screen on two chips changes with every swap. */
+    static _Thread_local unsigned local[4096][3], other[4096][3];
+    unsigned row[2] = {0, 0}, probe[3];
     for (unsigned y = 0; y < d.height; y++) {
         int fetch[2] = {matches(y, master->pci[0x84 / 4], mc >> 8),
                         matches(y, slave->pci[0x84 / 4], sc >> 8)};
@@ -164,19 +171,19 @@ int pt_vsa100_pair_rgba(const PtVsa100Pair *p, uint8_t *dst, size_t bytes, size_
         int crt = matches(y, master->pci[0x84 / 4] >> 16, mc >> 9);
         if (crt && (mux == 3 || (mux != 2 && !fetch[0]) || (mux && (!wire || !fetch[1]))))
             return 0;
+        if (crt && ((mux != 2 && !pt_vsa100_line(master, row[0], y, d.width, local)) ||
+                    (mux && !pt_vsa100_line(slave, row[1], y, d.width, other)) ||
+                    !pt_vsa100_cursor(master, (unsigned)d.cursor_x, y, probe))) /* its pattern not in the memory */
+            return 0;
         for (unsigned x = 0; x < d.width; x++) {
-            unsigned local[3] = {0}, other[3] = {0}, rgb[3] = {0};
+            unsigned rgb[3] = {0};
             if (crt) {
-                if (mux != 2 && !pt_vsa100_sample(master, x, row[0], y, local))
-                    return 0;
-                if (mux && !pt_vsa100_sample(slave, x, row[1], y, other))
-                    return 0;
                 for (unsigned c = 0; c < 3; c++) {
-                    unsigned level = (local[c] + other[c]) >> divider;
+                    unsigned level = ((mux != 2 ? local[x][c] : 0) + (mux ? other[x][c] : 0)) >> divider;
                     rgb[c] = level > 255 ? 255 : level;
                 }
-                if (!pt_vsa100_cursor(master, x, y, rgb))
-                    return 0;
+                if (x - (unsigned)d.cursor_x < 64 && y - (unsigned)d.cursor_y < 64)
+                    pt_vsa100_cursor(master, x, y, rgb);
             }
             uint8_t *q = dst + y * pitch + 4 * x;
             q[0] = rgb[0];

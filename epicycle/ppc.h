@@ -270,14 +270,15 @@ static inline uint32_t cr_get(const CPU *c) {
         r = r << 4 | cr_field(c, f);
     return r;
 }
+static inline int pvr_7447a(const CPU *c) { return c->spr[287] >> 16 == 0x8003; }
 static inline uint32_t xer_get(const CPU *c) {
-    return c->so << 31 | c->ov << 30 | c->ca << 29 | (c->xer_bc & 0x7f);
+    return c->so << 31 | c->ov << 30 | c->ca << 29 | (c->xer_bc & (pvr_7447a(c) ? 0xff7f : 0x7f));
 }
 static inline void xer_set(CPU *c, uint32_t x) {
     c->so = x >> 31;
     c->ov = x >> 30 & 1;
     c->ca = x >> 29 & 1;
-    c->xer_bc = x & 0x7f;
+    c->xer_bc = x & (pvr_7447a(c) ? 0xff7f : 0x7f);
 }
 
 int interp_step(CPU *c); // one instruction; 0 = ok, otherwise a stop code

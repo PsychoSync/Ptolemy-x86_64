@@ -21,7 +21,9 @@ R16 = lambda a: struct.unpack('>h', mu.mem_read(a, 2))[0]
 for k in range(len(names)):  # import k: a transition vector at I + 8k to a blr at I + 0x8000 + 4k
     W(I + 8 * k, I + 0x8000 + 4 * k); W(I + 0x8000 + 4 * k, 0x4e800020)
 mu.mem_write(STOP, struct.pack('>I', 0x48000000))
-log, heap, files, scrap, engine = [], [HEAP], {}, {}, {'token': 0, 'time': 3000000000, 'job': None, 'x': None, 'out': b''}
+log, heap, files, scrap, engine = [], [HEAP], {}, {}, {'token': 0, 'time': 3000000000, 'job': None, 'x': None, 'out': b'',
+                                     'places': True, 'at': (300, 200)}
+DEVICE, CDM = 0x00dec000, 0x00cd0000  # the cursor device's record; _CursorDeviceDispatch's code
 pstr = lambda a: bytes(mu.mem_read(a + 1, mu.mem_read(a, 1)[0]))
 def toolbox(uc, addr, size, _):
     name = names[(addr - I - 0x8000) // 4]
@@ -80,16 +82,26 @@ def toolbox(uc, addr, size, _):
         mu.mem_write(a[3], struct.pack('>hhhh', 9, 3, 11, 1))
     elif name == 'SetDateTime':
         W(0x20c, a[0])
+    elif name == 'GetToolTrapAddress' and a[0] == 0xAADB:
+        r = CDM
+    elif name == 'CallUniversalProc' and a[0] == CDM:  # D0-dispatched Pascal: procedure information, selector, parameters
+        if a[2] == 12: assert a[1] == 0x3e8; W(a[3], DEVICE); log.append(('CursorDeviceNewDevice',)); return uc.reg_write(UC_PPC_REG_3, 0)
+        assert (a[1], a[2], a[3]) == (0x3fe8, 1, DEVICE), a[:4]
+        log.append(('CursorDeviceMoveTo', DEVICE, a[4], a[5])); return uc.reg_write(UC_PPC_REG_3, 0)
     log.append((name,) + tuple(a[:3]))
     uc.reg_write(UC_PPC_REG_3, r)
 def hypercall(uc, addr, size, _):
     assert uc.reg_read(UC_PPC_REG_0) == 0x50544147
     op, t, a, b, c = (uc.reg_read(UC_PPC_REG_3 + k) for k in range(5))
-    r = [0, t, a, b]  # r3, then r4-r6 as the engine leaves them
+    r = [0, t, a, b, c]  # r3, then r4-r7 as the engine leaves them
     x = engine['x']
     if op == 64: log.append(('pulse', t))
     elif op == 65: log.append(('text', t, bytes(mu.mem_read(a, b)).decode()))
-    elif op == 32: r[1], r[2], r[3] = 1, 0, 0x50544300 | 1  # the video probe: this engine knows the agent and has one
+    elif op == 32:  # the video probe: this engine knows the agent and has one, and places the cursor (r7)
+        r[1], r[2], r[3] = 1, 0, 0x50544300 | 1
+        if engine['places']: r[4] = 0x50544350
+    elif op == 68:
+        assert engine['places']; r[1], r[2] = engine['at']; log.append(('where',))
     elif op == 67: r[1] = engine['time']
     elif op == 0:
         assert (t, a, b) == (0, 3, 8), 'protocol 3; it takes files with their forks'; engine['token'] = r[1] = 0xbeef01; r[2] = 3
@@ -115,7 +127,7 @@ def hypercall(uc, addr, size, _):
     elif op == 9:
         x['done'] = (b, bytes(mu.mem_read(c, 64)).split(b'\0')[0])
     else: raise SystemExit('engine: operation %d' % op)
-    for k in range(4): uc.reg_write(UC_PPC_REG_3 + k, r[k])
+    for k in range(len(r)): uc.reg_write(UC_PPC_REG_3 + k, r[k] & 0xffffffff)
     uc.reg_write(UC_PPC_REG_PC, addr + 4)
 mu.hook_add(UC_HOOK_CODE, toolbox, begin=I + 0x8000, end=I + 0x8000 + 4 * len(names))
 calls = [at for at in range(0, len(code), 4) if code[at:at + 4] == b'\0\0\x50\x41']
@@ -134,7 +146,8 @@ call(D + main)
 order = [e[0] for e in log]
 print('startup:', order)
 assert order == ['text', 'Get1Resource', 'DetachResource', 'SetToolTrapAddress', 'DebugStr', 'GetToolTrapAddress',
-                 'SetToolTrapAddress', 'InsXTime', 'PrimeTime', 'NewPtrSysClear', 'SetDateTime', 'text'], order
+                 'SetToolTrapAddress', 'InsXTime', 'PrimeTime', 'NewPtrSysClear', 'SetDateTime',
+                 'GetToolTrapAddress', 'CursorDeviceNewDevice', 'InsXTime', 'PrimeTime', 'text'], order
 assert log[0][2] == 'started' and log[-1][2] == 'ready' and log[10][1] == engine['time'] and log[9][1] > 0x10000 and log[2][1] == 0x00abc000
 stub = R(0x29a); task = log[7][1]
 assert D <= stub < D + len(data) and R(0x20c) == engine['time'], 'the filter is ours; the clock is the host\'s'
@@ -143,6 +156,15 @@ assert filt[:8] + filt[12:] == bytes.fromhex('48e7e0c0 4e714eb9 4cdf0307 2f3a000
 descriptor = bytes(mu.mem_read(rd, 32)); event = struct.unpack('>I', descriptor[20:24])[0]
 assert descriptor[:20] == bytes.fromhex('aafe0700 00000000 00000000 00000000 00010004') and R(event + 4) == D
 tick = R(R(task + 6) + 20)
+ptask = log[13][1]; assert log[14][1:3] == (ptask, -16667 & 0xffffffff) and ptask != task, 'the pointer\'s task, every 16 667 us'
+ptick = R(R(ptask + 6) + 20)
+# the pointer's task: the cursor to where the engine has the Mac's pointer, once per change, then the next frame
+def pointer_task(*moved):
+    log.clear(); call(ptick, ptask)
+    want = [('where',)] + [('CursorDeviceMoveTo', DEVICE) + m for m in moved] + [('PrimeTime', ptask, -16667 & 0xffffffff)]
+    assert [e[:len(w)] for e, w in zip(log, want)] == want and len(log) == len(want), log
+pointer_task((300, 200)); pointer_task()
+engine['at'] = (301, (-5) & 0xffffffff); pointer_task((301, (-5) & 0xffffffff))
 
 # events: registered, then nothing to do; the pulse keeps the registration alive
 def events(n):

@@ -157,6 +157,50 @@ int main(void) {
         assert(!memcmp(dst + y * DP, src + y * SP, 16));
     optics_frontend_stats(d, &st);
     assert(st.blits == 7 && !st.blits_refused);
+    /* ATI RAVE: the old window clip excludes the entire 64x64 upload.
+     * The driver resets four edges instead of writing the two packed registers. */
+    wr(d, 0x16ec, 0x006000a0);
+    wr(d, 0x16f0, 0x01f00320);
+    wr(d, 0x146c, 0x53cc33fa);
+    wr(d, 0x1404, ATLAS);
+    wr(d, 0x1408, 128);
+    wr(d, 0x1700, 3);
+    wr(d, 0x1640, 0);
+    wr(d, 0x1644, 2048);
+    wr(d, 0x1648, 0);
+    wr(d, 0x164c, 2048);
+    wr(d, 0x1438, 0);
+    wr(d, 0x143c, 0x00400040);
+    for (int i = 0; i < 2048; ++i)
+        wr(d, 0x17c0, 0xaabbccdd);
+    uint8_t tile[8192];
+    assert(optics_frontend_gpu_read(d, ATLAS, tile, sizeof tile));
+    for (int i = 0; i < 8192; ++i)
+        assert(tile[i] == px16[i % 4]);
+    /* A partial update must retain the other coordinates from the packed write. */
+    wr(d, 0x16ec, 2u << 16 | 4u);
+    wr(d, 0x16f0, 6u << 16 | 7u);
+    wr(d, 0x1640, 1);
+    wr(d, 0x164c, 3);
+    wr(d, 0x143c, 0x00080008);
+    for (int i = 0; i < 32; ++i)
+        wr(d, 0x17c0, 0);
+    assert(optics_frontend_gpu_read(d, ATLAS, tile, sizeof tile));
+    for (int i = 0; i < 8192; ++i)
+        assert(tile[i] == (i >= 258 && i < 270 ? 0 : px16[i % 4]));
+    wr(d, 0x1644, 3);
+    wr(d, 0x1648, 1);
+    wr(d, 0x143c, 0x00080008);
+    for (int i = 0; i < 32; ++i)
+        wr(d, 0x17c0, 0xffffffff);
+    assert(optics_frontend_gpu_read(d, ATLAS, tile, sizeof tile));
+    for (int i = 0; i < 8192; ++i) {
+        int x = i % 128 / 2, y = i / 128;
+        int white = x >= 1 && x < 3 && y >= 1 && y < 3;
+        int black = x >= 1 && x < 7 && y == 2;
+        assert(tile[i] == (white ? 255 : black ? 0 : px16[i % 4]));
+    }
+    puts("PASS: RAVE texture upload, split and packed scissor writes");
     pt_radeon_close(d);
     puts("PASS: host-data glyph upload (packed rows, high byte first whatever SRC_ENDIAN), scissor clipping, BITBLT_MULTI destination clipping, DST_ENDIAN into the GART only");
     return 0;

@@ -174,6 +174,7 @@ typedef struct {
     int sys;
     int has_vec;
     int is_7447a;
+    int target_7447a;
     uint32_t msr_mask;
     uint32_t insns;
     int slot_guest[6];
@@ -371,8 +372,13 @@ static uint64_t host_sgl2dbl(uint32_t w) {
     return b;
 }
 
-static uint32_t host_dbl2sgl(uint64_t b) {
+static uint32_t host_dbl2sgl(const CPU *c, uint64_t b) {
     int e = (int)(b >> 52 & 0x7ff);
+    if (pvr_7447a(c) && e < 874 && (b << 1)) {
+        if (!e)
+            b |= 1ull << 52;
+        return (uint32_t)(b >> 62) << 30 | (uint32_t)(b >> 29 & 0x3FFFFFFFu);
+    }
     if (e > 896 || !(b << 1))
         return (uint32_t)(b >> 62) << 30 | (uint32_t)(b >> 29 & 0x3FFFFFFF);
     if (e >= 874) {
@@ -380,6 +386,30 @@ static uint32_t host_dbl2sgl(uint64_t b) {
         return (uint32_t)(b >> 63) << 31 | (uint32_t)(frac >> 29 & 0x7FFFFF);
     }
     return (uint32_t)(b >> 63) << 31;
+}
+
+/* PT_INTERP_RANGE=lo-hi (hex, whole pages): interpret user-mode pages [lo, hi) without translating them. */
+static uint32_t range_lo, range_hi;
+static _Atomic uint64_t range_steps;
+static int range_parse(const char *s) {
+    range_lo = range_hi = 0;
+    if (!s || !*s || !strcmp(s, "0"))
+        return 1;
+    char *e1 = NULL, *e2 = NULL;
+    if (*s == '-' || *s == '+')
+        return 0;
+    unsigned long long a = strtoull(s, &e1, 16);
+    if (e1 == s || *e1 != '-' || e1[1] == '-' || e1[1] == '+')
+        return 0;
+    unsigned long long b = strtoull(e1 + 1, &e2, 16);
+    if (e2 == e1 + 1 || *e2 || a >= b || b > 0x100000000ull || ((a | b) & 0xfffu))
+        return 0;
+    range_lo = (uint32_t)a;
+    range_hi = (uint32_t)b;
+    return 1;
+}
+static inline int in_range(const CPU *c) {
+    return range_hi && (c->msr & MSR_PR) && c->pc >= range_lo && c->pc < range_hi;
 }
 
 static void invalidate_all_tlbs(void) {
@@ -1138,6 +1168,12 @@ static void init_jit(void) {
         if (v >= 1)
             hvf_budget = v;
     }
+    if (!range_parse(getenv("PT_INTERP_RANGE")) || (range_hi && env_on("PT_CHECK"))) {
+        fprintf(stderr, "PT_INTERP_RANGE: expected lo-hi, hex, whole pages, without PT_CHECK\n");
+        exit(1);
+    }
+    if (range_hi)
+        fprintf(stderr, "ptolemy: interpreter pages %08x-%08x user only\n", range_lo, range_hi);
     if (hvf_mode) {
         size_t sz = 0;
         void *mem = pt_x64_hvf_code_buf(&sz, &jit_hv_delta);
@@ -1768,7 +1804,7 @@ static int x64_slow_stwcx(CPU *c, X64Tlb *tlb, uint32_t ea, uint32_t val) {
 }
 
 static int lswx_run(CPU *c, X64Tlb *tlb, uint32_t ea, uint32_t d) {
-    int n = (int)c->xer_bc;
+    int n = (int)(c->xer_bc & 127u);
     if (n <= 0)
         return 0;
     uint8_t m[128];
@@ -1852,7 +1888,7 @@ static int lswx_run(CPU *c, X64Tlb *tlb, uint32_t ea, uint32_t d) {
 }
 
 static int stswx_run(CPU *c, X64Tlb *tlb, uint32_t ea, uint32_t d) {
-    int n = (int)c->xer_bc;
+    int n = (int)(c->xer_bc & 127u);
     if (n <= 0)
         return 0;
     uint8_t m[128];
@@ -1959,8 +1995,8 @@ uint64_t pt_x64_jit_sgl2dbl(uint32_t w) {
     return host_sgl2dbl(w);
 }
 
-uint32_t pt_x64_jit_dbl2sgl(uint64_t b) {
-    return host_dbl2sgl(b);
+uint32_t pt_x64_jit_dbl2sgl(const CPU *c, uint64_t b) {
+    return host_dbl2sgl(c, b);
 }
 
 static int cmp_mem_site(const void *k, const void *elem) {
@@ -2214,6 +2250,7 @@ static void ctx_init(X64Ctx *ctx, X64Buf b, const CPU *c, uint32_t pc, uint32_t 
     ctx->sys = c->sys;
     ctx->has_vec = ppc_has_vec(c);
     ctx->is_7447a = ppc_7447a(c);
+    ctx->target_7447a = pvr_7447a(c);
     ctx->msr_mask = ppc_msr_mask(c);
     for (int i = 0; i < 6; i++)
         ctx->slot_guest[i] = -1;
@@ -3075,11 +3112,13 @@ static void emit_stubs(X64Ctx *ctx) {
             emit_flush_snapshot(b, st->snap_guest, st->snap_dirty);
             emit_vr_flush_snapshot(b, st->snap_vr_guest, st->snap_vr_dirty, st->snap_xmm_is_fpr);
             x64_mov_mr32(b, X64_RBP, CPU_OFF(jit_tmp), X64_RDI);
-            x64_mov_rm64(b, X64_RDI, X64_RBP, CPU_OFF(fpr) + 8 * st->fp_reg);
             if (hvf_mode) {
+                x64_mov_rm64(b, X64_RDI, X64_RBP, CPU_OFF(fpr) + 8 * st->fp_reg);
                 x64_mov_ri32(b, X64_R11, X64_VMCALL_DBL2SGL);
                 x64_vmcall(b);
             } else {
+                x64_mov_rr64(b, X64_RDI, X64_RBP);
+                x64_mov_rm64(b, X64_RSI, X64_RBP, CPU_OFF(fpr) + 8 * st->fp_reg);
                 x64_mov_ri64(b, X64_R11, (uint64_t)(uintptr_t)host_dbl2sgl);
                 x64_call_r64(b, X64_R11);
             }
@@ -5393,7 +5432,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_shl_ri32(b, X64_RDX, 29);
                 x64_or_rr32(b, X64_RAX, X64_RDX);
                 x64_mov_rm32(b, X64_RDX, X64_RBP, CPU_OFF(xer_bc));
-                x64_and_ri32(b, X64_RDX, 0x7F);
+                x64_and_ri32(b, X64_RDX, ctx->target_7447a ? 0xFF7F : 0x7F);
                 x64_or_rr32(b, X64_RAX, X64_RDX);
                 int rd = rc_write(ctx, d);
                 x64_mov_rr32(b, rd, X64_RAX);
@@ -5435,7 +5474,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 x64_and_ri32(b, X64_RAX, 1);
                 x64_mov_mr32(b, X64_RBP, CPU_OFF(ca), X64_RAX);
                 x64_mov_rr32(b, X64_RAX, rs);
-                x64_and_ri32(b, X64_RAX, 0x7F);
+                x64_and_ri32(b, X64_RAX, ctx->target_7447a ? 0xFF7F : 0x7F);
                 x64_mov_mr32(b, X64_RBP, CPU_OFF(xer_bc), X64_RAX);
                 x64_mov_rr32(b, X64_RAX, rs);
                 x64_shr_ri32(b, X64_RAX, 31);
@@ -5786,8 +5825,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             int is_load = (xo == 533);
             emit_ea_idx(ctx, a, breg);
             rc_flush_all(ctx);
-            x64_cmp_mi32(b, X64_RBP, CPU_OFF(xer_bc), 0);
-            size_t j_zero = x64_jcc_rel32(b, X64_CC_E);
+            x64_test_mi32(b, X64_RBP, CPU_OFF(xer_bc), 0x7F);
+            size_t j_zero = x64_jcc_rel32(b, X64_CC_Z);
             if (hvf_mode) {
                 x64_mov_ri32(b, X64_RSI, (uint32_t)d);
                 x64_mov_ri32(b, X64_RDX, pc);
@@ -6088,7 +6127,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                     m = 0x80000000u >> d;
                     v = (xo == 38) ? m : 0;
                 }
-                m &= ~0x60000000u;
+                m &= ctx->target_7447a ? ~0x60000800u : ~0x60000000u;
                 if (m & 0xF8u)
                     ctx->fp_enables_ok = 0;
                 x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
@@ -6110,7 +6149,7 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 }
             }
             /* Recompute VX (bit 29) and FEX (bit 30) summary bits matching fp_summ() */
-            x64_and_ri32(b, X64_RAX, ~0x60000000);
+            x64_and_ri32(b, X64_RAX, ctx->target_7447a ? ~0x60000800 : ~0x60000000);
             x64_test_ri32(b, X64_RAX, 0x01F80700);
             size_t j_no_vx = x64_jcc_rel32(b, X64_CC_Z);
             x64_or_ri32(b, X64_RAX, 0x20000000);
@@ -6296,6 +6335,15 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             x64_or_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RDX);
             x64_patch_rel32(b, j_exact, b->p);
             x64_mov_rr32(b, X64_RCX, X64_RCX);
+            if (ctx->target_7447a) {
+                x64_test_rr32(b, X64_RCX, X64_RCX);
+                size_t j_nz = x64_jcc_rel32(b, X64_CC_NZ);
+                x64_movq_rx(b, X64_RAX, xb);
+                x64_shr_ri64(b, X64_RAX, 63);
+                x64_shl_ri64(b, X64_RAX, 32);
+                x64_or_rr64(b, X64_RCX, X64_RAX);
+                x64_patch_rel32(b, j_nz, b->p);
+            }
             x64_mov_ri64(b, X64_RDX, UINT64_C(0xFFF8000000000000));
             x64_or_rr64(b, X64_RCX, X64_RDX);
             x64_movq_xr(b, xd, X64_RCX);
@@ -6407,18 +6455,34 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             x64_sub_ri32(b, X64_RSI, 898);
             x64_cmp_ri32(b, X64_RSI, 1150 - 898);
             size_t j_b2 = x64_jcc_rel32(b, X64_CC_A);
-            x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
-            size_t j_rn_nz = x64_jcc_rel32(b, X64_CC_NZ);
-            emit_fp_mxcsr_latch_xx(b);
-            x64_movsd_mx(b, X64_RBP, CPU_OFF(fs_x) + 8, xb);
-            x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0x20 | 24);
-            x64_movq_xr(b, xd, X64_RCX);
-            size_t jok1 = x64_jmp_rel32(b);
-            x64_patch_rel32(b, j_rn_nz, b->p);
-            x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x1F);
-            size_t j_b3 = x64_jcc_rel32(b, X64_CC_NZ);
-            emit_fp_commit_rn_nonzero(b, xd, 0);
-            size_t jok2 = x64_jmp_rel32(b);
+            size_t jok1 = 0, jok2 = 0, j_b3 = 0;
+            if (ctx->target_7447a) {
+                /* On 7447A, regular finite fres leaves sticky flags intact and clears FR|FI. */
+                x64_mov_ri32(b, X64_RSI, 0x04000);
+                x64_mov_ri32(b, X64_R11, 0x08000);
+                x64_test_rr64(b, X64_RCX, X64_RCX);
+                x64_cmovcc_rr32(b, X64_CC_S, X64_RSI, X64_R11);
+                x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+                x64_and_ri32(b, X64_RAX, ~0x0007F000);
+                x64_or_rr32(b, X64_RAX, X64_RSI);
+                x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
+                x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
+                x64_movq_xr(b, xd, X64_RCX);
+                jok1 = x64_jmp_rel32(b);
+            } else {
+                x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
+                size_t j_rn_nz = x64_jcc_rel32(b, X64_CC_NZ);
+                emit_fp_mxcsr_latch_xx(b);
+                x64_movsd_mx(b, X64_RBP, CPU_OFF(fs_x) + 8, xb);
+                x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0x20 | 24);
+                x64_movq_xr(b, xd, X64_RCX);
+                jok1 = x64_jmp_rel32(b);
+                x64_patch_rel32(b, j_rn_nz, b->p);
+                x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x1F);
+                j_b3 = x64_jcc_rel32(b, X64_CC_NZ);
+                emit_fp_commit_rn_nonzero(b, xd, 0);
+                jok2 = x64_jmp_rel32(b);
+            }
             /* Inline +-0.0 -> +-Inf (ZX) and +-Inf -> +-0.0 */
             x64_patch_rel32(b, j_special, b->p);
             x64_mov_rr64(b, X64_RAX, X64_RDX);
@@ -6461,7 +6525,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             x64_patch_rel32(b, j_b0, b->p);
             x64_patch_rel32(b, j_not_inf, b->p);
             x64_patch_rel32(b, j_b2, b->p);
-            x64_patch_rel32(b, j_b3, b->p);
+            if (!ctx->target_7447a)
+                x64_patch_rel32(b, j_b3, b->p);
             if (had_enables_check) {
                 st->has_jcc2 = 1;
                 st->jcc2 = x64_jmp_rel32(b);
@@ -6469,7 +6534,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 st->jcc1 = x64_jmp_rel32(b);
             }
             x64_patch_rel32(b, jok1, b->p);
-            x64_patch_rel32(b, jok2, b->p);
+            if (!ctx->target_7447a)
+                x64_patch_rel32(b, jok2, b->p);
             x64_patch_rel32(b, jok3, b->p);
             x64_patch_rel32(b, jok4, b->p);
             if (rc)
@@ -6514,18 +6580,30 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             x64_sub_ri32(b, X64_RSI, 898);
             x64_cmp_ri32(b, X64_RSI, 1150 - 898);
             size_t j_bad_out = x64_jcc_rel32(b, X64_CC_A);
-            x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
-            size_t j_rn_nz = x64_jcc_rel32(b, X64_CC_NZ);
-            emit_fp_mxcsr_latch_xx(b);
-            x64_movsd_mx(b, X64_RBP, CPU_OFF(fs_x) + 8, xb);
-            x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 26);
-            x64_movq_xr(b, xd, X64_RCX);
-            size_t jok1 = x64_jmp_rel32(b);
-            x64_patch_rel32(b, j_rn_nz, b->p);
-            x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x1F);
-            size_t j_bad_exc = x64_jcc_rel32(b, X64_CC_NZ);
-            emit_fp_commit_rn_nonzero(b, xd, 0);
-            size_t jok2 = x64_jmp_rel32(b);
+            size_t jok1 = 0, jok2 = 0, j_bad_exc = 0;
+            if (ctx->target_7447a) {
+                /* On 7447A, regular finite positive frsqrte leaves sticky flags intact and clears FR|FI. */
+                x64_mov_rm32(b, X64_RAX, X64_RBP, CPU_OFF(fpscr));
+                x64_and_ri32(b, X64_RAX, ~0x0007F000);
+                x64_or_ri32(b, X64_RAX, 0x04000);
+                x64_mov_mr32(b, X64_RBP, CPU_OFF(fpscr), X64_RAX);
+                x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 0);
+                x64_movq_xr(b, xd, X64_RCX);
+                jok1 = x64_jmp_rel32(b);
+            } else {
+                x64_test_mi32(b, X64_RBP, CPU_OFF(fpscr), 3);
+                size_t j_rn_nz = x64_jcc_rel32(b, X64_CC_NZ);
+                emit_fp_mxcsr_latch_xx(b);
+                x64_movsd_mx(b, X64_RBP, CPU_OFF(fs_x) + 8, xb);
+                x64_mov_mi32(b, X64_RBP, CPU_OFF(fs_kind), 26);
+                x64_movq_xr(b, xd, X64_RCX);
+                jok1 = x64_jmp_rel32(b);
+                x64_patch_rel32(b, j_rn_nz, b->p);
+                x64_test_mi32(b, X64_RBP, CPU_OFF(jit_tmp), 0x1F);
+                j_bad_exc = x64_jcc_rel32(b, X64_CC_NZ);
+                emit_fp_commit_rn_nonzero(b, xd, 0);
+                jok2 = x64_jmp_rel32(b);
+            }
             /* Inline +-0.0 -> +-Inf (ZX) and +Inf -> +0.0 */
             x64_patch_rel32(b, j_special, b->p);
             x64_mov_rr64(b, X64_RAX, X64_RDX);
@@ -6562,7 +6640,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
             size_t jok4 = x64_jmp_rel32(b);
             x64_patch_rel32(b, j_not_pinf, b->p);
             x64_patch_rel32(b, j_bad_out, b->p);
-            x64_patch_rel32(b, j_bad_exc, b->p);
+            if (!ctx->target_7447a)
+                x64_patch_rel32(b, j_bad_exc, b->p);
             if (had_enables_check) {
                 st->has_jcc2 = 1;
                 st->jcc2 = x64_jmp_rel32(b);
@@ -6570,7 +6649,8 @@ static int translate_one(X64Ctx *ctx, uint32_t in, const uint8_t *page_host, int
                 st->jcc1 = x64_jmp_rel32(b);
             }
             x64_patch_rel32(b, jok1, b->p);
-            x64_patch_rel32(b, jok2, b->p);
+            if (!ctx->target_7447a)
+                x64_patch_rel32(b, jok2, b->p);
             x64_patch_rel32(b, jok3, b->p);
             x64_patch_rel32(b, jok4, b->p);
             if (rc)
@@ -6605,7 +6685,8 @@ static inline uint32_t ht_hash(uint32_t pc, uint32_t phys_page, uint32_t mode) {
 
 static inline uint32_t current_mode(const CPU *c) {
     return (c->msr & (MSR_IR | MSR_DR | MSR_PR)) | ((uint32_t)(c->sys & 3u) << 16) |
-           ((uint32_t)(c->so ? 1u : 0u) << 18) | ((uint32_t)(ppc_has_vec(c) ? 1u : 0u) << 19);
+           ((uint32_t)(c->so ? 1u : 0u) << 18) | ((uint32_t)(ppc_has_vec(c) ? 1u : 0u) << 19) |
+           ((uint32_t)(pvr_7447a(c) ? 1u : 0u) << 20);
 }
 
 static void update_l1_epoch(const CPU *c, X64CpuState *st, int bump_gen) {
@@ -6617,7 +6698,7 @@ static void update_l1_epoch(const CPU *c, X64CpuState *st, int bump_gen) {
                 memset(sh->l1, 0, sizeof sh->l1);
         }
     }
-    uint32_t const_bits = (uint32_t)((!!c->sys << 5) | (!!c->so << 6) | (!!ppc_has_vec(c) << 7));
+    uint32_t const_bits = (uint32_t)((!!pvr_7447a(c) << 3) | (!!c->sys << 5) | (!!c->so << 6) | (!!ppc_has_vec(c) << 7));
     uint32_t tag8 = (uint32_t)((!!(c->msr & MSR_IR) << 0) | (!!(c->msr & MSR_DR) << 1) |
                                (!!(c->msr & MSR_PR) << 2) | const_bits);
     uint64_t epoch = ((uint64_t)st->l1_mmu_gen << 40) | ((uint64_t)tag8 << 32);
@@ -6921,6 +7002,8 @@ static uint8_t *compile_block(CPU *c, uint32_t pc, uint32_t phys_page, uint32_t 
 
 static uint8_t *lookup_or_compile(CPU *c, uint32_t pc, int *faulted) {
     *faulted = 0;
+    if (range_hi && (c->msr & MSR_PR) && pc >= range_lo && pc < range_hi)
+        return NULL;
     uint32_t ra = pc;
     if (c->msr & MSR_IR) {
         int wr = 0;
@@ -7056,6 +7139,16 @@ void jit_run(CPU *c) {
             if (prof)
                 st->interp_ticks += mach_absolute_time() - t0;
             st->interp_fallbacks++;
+            continue;
+        }
+        if (in_range(c)) {
+            if (atomic_fetch_add_explicit(&range_steps, 1, memory_order_relaxed) == 0)
+                fprintf(stderr, "ptolemy: interpreter first user pc=%08x\n", c->pc);
+            uint64_t ti0 = prof ? mach_absolute_time() : 0;
+            ppc_fp_settle(c);
+            interp_step(c);
+            if (prof)
+                st->interp_ticks += mach_absolute_time() - ti0;
             continue;
         }
         uint64_t t0 = prof ? mach_absolute_time() : 0;
@@ -7209,6 +7302,9 @@ void jit_run(CPU *c) {
             break;
         }
     }
+    uint64_t rsteps = atomic_load_explicit(&range_steps, memory_order_relaxed);
+    if (rsteps)
+        fprintf(stderr, "ptolemy: interpreter range steps=%llu\n", (unsigned long long)rsteps);
     ppc_fp_settle(c);
 }
 #endif /* __x86_64__ */

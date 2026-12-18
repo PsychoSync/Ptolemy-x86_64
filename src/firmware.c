@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Standalone firmware/device integration harness. Optional disks are read-only. */
 #include "platform.h"
+#include "cpu_pace.h"
 #include "devices.h"
 #include "camera_macos.h"
 #include "nvram.h"
@@ -20,6 +21,7 @@
 #include "optics/frontend.h"
 #include "pt_gpu_memory.h"
 #include "pt_boot_mode.h"
+#include "gamma_target.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -49,7 +51,7 @@ static CPU *cpu0, *cpu1;
 static PtEvent wake1;
 static PtClock clock1;
 static _Atomic int cpu1_go, machine_stop, tb_want = 1;
-static _Atomic uint64_t alarm1_ns = UINT64_MAX; /* its decrementer's deadline, host time: the ticker wakes it for that alone */
+static _Atomic uint64_t alarm1_ns = UINT64_MAX; /* CPU 1's earliest deadline in host time */
 static int tb_on = 1;
 static uint64_t tb_held; /* the timebase while KeyLargo holds it (tb_on = 0) */
 static PtPic pic;
@@ -371,6 +373,7 @@ static const uint8_t vsa_edid[128] = { /* a CRT of 640x480, 800x600 and 1024x768
 static uint32_t vsa_pages0[2][2][8192], vsa_pages1[2][2][4096];
 static uint64_t now_ns(void);
 static unsigned vsa_bumps[2];
+static uint64_t vsa_busy_reads;
 /* Development (PT_VOODOO_LOG): the Voodoo 5's command FIFO bumps; miscInit0, miscInit1 and command FIFO register writes
  * (the first 400) in order; accesses per page of each BAR for vsa_pages_report. */
 static void vsa_count(unsigned fn, unsigned bar, uint32_t at, int write, uint32_t value) {
@@ -526,6 +529,8 @@ static void scc_irq(void) {
     pt_pic_line(&pic, 0x24, 0, !!(r3 & 0x07));
 }
 static _Atomic int stand_stop, pause_request;
+static _Atomic unsigned speed_percent = 100;
+static PtCpuPace pace[2];
 static int window_mode;
 static PtVtime vtime; /* the machine's virtual uptime */
 /* PT_AUDIO_STATS=1: where the CPU owner's service gaps come from (longest MMIO and hypercall, ticker lateness) */
@@ -535,6 +540,11 @@ static uint32_t mmio_max_pa;
 static _Atomic uint64_t alarm_late;
 static uint64_t host_ns(void);
 static PtCursorMailbox pointer_mailbox;
+/* A classic Mac OS guest keeps its cursor hidden or shows it again (devices.c reads its low memory): for the window's
+ * capture policy, the same mailbox the Mac OS X agent reports into. */
+static void classic_cursor(int hidden) {
+    pt_cursor_publish(&pointer_mailbox, hidden ? PT_CURSOR_HIDDEN : PT_CURSOR_VISIBLE, pt_cursor_now());
+}
 static PtAgent *agent;
 static const char *agent_socket;
 static int agent_default;
@@ -610,7 +620,10 @@ static int cursor_call(CPU *c, uint32_t instruction) {
     if (op == 5) {
         uint32_t t[256];
         if (h == 256 && !(a & 3) && !guest_words(c, a, t, sizeof t)) {
-            int linear = 1;
+            static int keep = -1; /* GitHub #19: Mac OS X's own display profile shown as sRGB; PT_GAMMA_18=1 keeps its ramp */
+            if (keep < 0)
+                keep = pt_env_flag("PT_GAMMA_18") || (getenv("PT_GUEST_SYSTEM") && !strcmp(getenv("PT_GUEST_SYSTEM"), "Mac OS 9"));
+            int adapted = !keep && pt_gamma_target_18(t), linear = 1;
             for (uint32_t i = 0; i < 256; i++)
                 linear &= t[i] == i * 0x010101u;
             pthread_mutex_lock(&hw_cursor.lock);
@@ -621,8 +634,8 @@ static int cursor_call(CPU *c, uint32_t instruction) {
             c->gpr[3] = 0;
             gamma_curves += !linear;
             if (getenv("PT_PALETTE_LOG"))
-                fprintf(stderr, "gamma %.3f s: %s, 64 %06x 128 %06x 255 %06x\n", (double)now_ns() / 1e9,
-                        linear ? "identity" : "curve", t[64], t[128], t[255]);
+                fprintf(stderr, "gamma %.3f s: %s%s, 64 %06x 128 %06x 255 %06x\n", (double)now_ns() / 1e9,
+                        linear ? "identity" : "curve", adapted ? " (from the 1.8 profile)" : "", t[64], t[128], t[255]);
         }
         return 1;
     }
@@ -670,6 +683,17 @@ static int private_call(CPU *c, uint32_t instruction) {
         if (optics_status_encode(&s, wire))
             (void)pt_agent_optics_publish(agent, wire, sizeof wire);
     }
+    if (instruction == PTA_INSN && c->gpr[0] == PTA_MAGIC && c->gpr[3] == PTA_CLASSIC_POINTER) {
+        int32_t h, v; /* Ptolemy Tools Classic asks where to place Mac OS 9's cursor (pt_devices_classic_target) */
+        c->gpr[3] = !c->sys                                                     ? PTA_DENIED
+                    : devices_enabled && pt_devices_classic_target(&peripherals, now_ns(), &h, &v) ? PTA_OK
+                                                                                                   : PTA_AGAIN;
+        if (c->gpr[3] == PTA_OK) {
+            c->gpr[4] = (uint32_t)h;
+            c->gpr[5] = (uint32_t)v;
+        }
+        return 1;
+    }
     char classic[PTA_CLASSIC_LINE];
     if (pt_classic_hypercall(c, instruction, classic)) { /* Ptolemy Tools Classic (Mac OS 9): a line each on the log */
         if (classic[0])
@@ -708,8 +732,10 @@ static unsigned n_of_vars;
 static int boot_cd;
 static const char *disk_rw;
 static void shot(void);
+static unsigned cpu_speed(unsigned percent);
 /* --input-script FILE (tests): timed guest input, CPU thread. Lines "SEC abs X Y BUTTONS" (0..32767), "SEC rel DX DY
- * BUTTONS" (the relative mouse, as a captured window sends it), "SEC key USB-USAGE PRESSED", "SEC shot"; SEC from machine
+ * BUTTONS" (the relative mouse, as a captured window sends it), "SEC key USB-USAGE PRESSED", "SEC speed PERCENT",
+ * "SEC shot"; SEC from machine
  * start, ascending, or "+SEC" after the previous line ran. The file is followed (read again every 100 ms at its end),
  * so a test can append lines while the guest runs and play interactively. */
 static FILE *script;
@@ -737,7 +763,14 @@ static void script_run(void) {
     char op[8];
     PtInputEvent e = {0};
     if (sscanf(script_line, "%lf %7s %u %u %u", &t, op, &a, &b, &c) >= 2) {
-        if (!strcmp(op, "shot")) {
+        if (!strcmp(op, "speed")) {
+            char extra;
+            if (sscanf(script_line, "%*s %*s %3u %c", &a, &extra) == 1 && a >= 1 && a <= 100)
+                fprintf(stderr, "ptolemy: script CPU speed %u%% at %.6f s\n", cpu_speed(a),
+                        (now_ns() - script_t0) / 1e9);
+            else
+                fprintf(stderr, "ptolemy: expected speed 1..100\n");
+        } else if (!strcmp(op, "shot")) {
             if (shot_dir)
                 shot();
         } else if (!strcmp(op, "screen")) { /* T screen: View > Voodoo5 Screen, as the window's menu (tests) */
@@ -801,12 +834,17 @@ static void schedule_alarm(void) {
         deadline = pt_net_rtl_deadline(&network);
     if (scc_rx_on() && clock_model.last_ns + 10000000 < deadline)
         deadline = clock_model.last_ns + 10000000; /* ponytail: stdin polled every 10 ms while the guest listens */
+    if (pace[0].deadline && pace[0].deadline < deadline)
+        deadline = pace[0].deadline;
     deadline = pt_vtime_host(&vtime, deadline); /* the one virtual -> host conversion */
     uint64_t prev0 = atomic_exchange(&alarm_ns, deadline);
     int wake_ticker = (deadline < prev0);
     if (cpu1) {
         delay = pt_clock_deadline(&clock1);
-        uint64_t second = delay == UINT64_MAX ? UINT64_MAX : pt_vtime_host(&vtime, clock1.last_ns + delay);
+        uint64_t second = delay == UINT64_MAX ? UINT64_MAX : clock1.last_ns + delay;
+        if (pace[1].deadline && pace[1].deadline < second)
+            second = pace[1].deadline;
+        second = second == UINT64_MAX ? UINT64_MAX : pt_vtime_host(&vtime, second);
         uint64_t prev1 = atomic_exchange(&alarm1_ns, second);
         wake_ticker |= (second < prev1);
     }
@@ -995,6 +1033,30 @@ static void guest_pause(void) {
     pt_smp_start_world();
     fprintf(stderr, "ptolemy: paused %.3f s\n", d / 1e9);
 }
+static int classic_watch;
+static _Atomic unsigned watch_event;
+static void watch_sample(CPU *c, uint64_t now, unsigned ack) {
+    static PtClassicWatch w;
+    static int delivered;
+    if (ack & PEND_DEC)
+        delivered = 1;
+    if (now - w.last < 250000000)
+        return;
+    const PtVsaFifo *f = &vsa_chip[0].fifo[0];
+    const uint32_t *r = vsa_chip[0].cmd + 8;
+    int blocked = vsa_enabled && (r[1] & 256) && (f->fault || (f->words && f->blocked_at == r[3]));
+    unsigned before = w.reason;
+    unsigned event = pt_classic_watch(&w, now, !delivered && clock_model.dec_pending && !(c->msr & MSR_EE),
+                                      vsa_busy_reads, blocked ? f->ready : 0, r[9], r[3], f->progress);
+    delivered = 0;
+    if (before == w.reason)
+        return;
+    fprintf(stderr, "classic watch: %.3f s %s pc=%08x msr=%08x dec_pending=%u fifo0=%08x header=%08x "
+                    "words=%u depth=%u polls=%llu\n", now / 1e9,
+            w.reason == PT_WATCH_FIFO ? "busy-poll" : w.reason ? "timer" : "clear", c->pc, c->msr,
+            (unsigned)clock_model.dec_pending, r[3], f->header, f->words, r[9], (unsigned long long)vsa_busy_reads);
+    atomic_store(&watch_event, event);
+}
 /* Called by the CPU at interrupt checks: pauses for the window, ends the run at --seconds, advances the clock and
  * devices, and returns the pending external or decrementer interrupt. */
 static uint32_t irq(CPU *c, uint32_t ack) {
@@ -1007,6 +1069,8 @@ static uint32_t irq(CPU *c, uint32_t ack) {
         c->halted = 1;
     if (ack & PEND_DEC)
         clock_model.dec_pending = 0;
+    if (classic_watch)
+        watch_sample(c, now, ack);
     while (devices_enabled && now >= script_at)
         script_run();
     {
@@ -1159,7 +1223,47 @@ static uint32_t irq1(CPU *c, uint32_t ack) {
     schedule_alarm();
     return (clock1.dec_pending ? PEND_DEC : 0) | (pt_pic_output_cpu(&pic, 1) ? PEND_EXT : 0);
 }
+/* The window only publishes the target and wakes the owners. The timer
+ * already interrupts tight translated loops at the earliest deadline. */
+static unsigned cpu_speed(unsigned percent) {
+    if (!percent || percent > 100)
+        return atomic_load(&speed_percent);
+    if (atomic_exchange(&speed_percent, percent) != percent) {
+        kick(cpu0);
+        if (cpu1)
+            kick(cpu1);
+    }
+    return percent;
+}
+static uint32_t paced_irq(CPU *c, uint32_t ack) {
+    int second = c == cpu1;
+    PtCpuPace *p = &pace[second];
+    PtEvent *e = second ? &wake1 : &wake;
+    for (;;) {
+        unsigned percent = atomic_load(&speed_percent);
+        if (ack || percent == 100) {
+            if (percent == 100 && p->percent)
+                *p = (PtCpuPace){0};
+            return second ? irq1(c, ack) : irq(c, ack);
+        }
+        uint64_t g = pt_event_generation(e);
+        uint64_t resume = pt_cpu_pace(p, percent, now_ns());
+        uint32_t pending = second ? irq1(c, 0) : irq(c, 0);
+        if (!resume || c->halted)
+            return pending;
+        uint64_t now = now_ns();
+        if (now >= resume || percent != atomic_load(&speed_percent))
+            continue;
+        /* Keep servicing input, audio and display on device wakes. No
+         * instructions run during the wait, and the peer keeps its turn. */
+        pt_smp_sleep_begin();
+        pt_event_wait(e, g, resume - now);
+        pt_smp_sleep_end();
+        pt_smp_checkpoint();
+    }
+}
 static void idle(CPU *c) {
+    pace[c == cpu1] = (PtCpuPace){0}; /* do not charge an idle guest */
     PtEvent *e = c == cpu1 ? &wake1 : &wake;
     uint64_t g = pt_event_generation(e);
     uint32_t pending = c == cpu1 ? irq1(c, 0) : irq(c, 0);
@@ -1204,7 +1308,7 @@ static void *ticker(void *p) {
         uint64_t deadline = atomic_load(&alarm_ns), now = host_ns(); /* host domain (schedule_alarm converted) */
         uint64_t second = atomic_load(&alarm1_ns);
         int due = 0;
-        if (second != UINT64_MAX && now >= second) { /* the second CPU's decrementer: that CPU only */
+        if (second != UINT64_MAX && now >= second) { /* only CPU 1 */
             if (atomic_compare_exchange_strong(&alarm1_ns, &second, UINT64_MAX))
                 kick(cpu1);
             due = 1;
@@ -1534,6 +1638,9 @@ static void vsa_rec(int type, const void *p, size_t n) {
 static uint32_t vsa_frame_hash(void) {
     static uint8_t rgba[2048 * 1536 * 4];
     PtVsaDisplay d;
+    /* Match tests/vsa100-replay.c: a swap may leave the picture on Metal. */
+    for (unsigned c = 0; c < 2; ++c)
+        pt_vsa100_gpu_flush(&vsa_chip[c]);
     pt_vsa100_view_sync(&vsa_chip[0]);
     pt_vsa100_display(&vsa_chip[0], &d);
     uint32_t h = 2166136261u;
@@ -1589,7 +1696,11 @@ static int vsa_call(unsigned fn, unsigned bar, uint32_t offset, unsigned n, int 
      * first, as the card's would have run meanwhile. Left to the service ticks, Test 25 read them 15-20 million times
      * in 300 s, and lending the FIFO's granules (the guest writing faster) only made it read more (b6-014a: Test 25
      * 7581 swaps against 7593); F/A-18 Korea waits on the status in series of 50-137 thousand reads (b6-006). */
-    if (!write && bar == 0 && (offset < 4 || (offset >= 0x80020 && offset < 0x80080)))
+    /* The 2D and 3D status aliases also poll the same command reader. */
+    int status = offset < 0x80000 ? !(offset & 0xfcu)
+               : (offset & ~3u) == 0x100000 ||
+                 (offset >= 0x200000 && offset < 0x600000 && !(offset & 0x3fcu));
+    if (!write && bar == 0 && (status || (offset >= 0x80020 && offset < 0x80080)))
         (void)vsa_service(4096);
     for (unsigned tries = 0; rc == PT_VSA_WAIT && tries < 2000; tries++) {
         if (tries && !vsa_service(256))
@@ -1599,6 +1710,9 @@ static int vsa_call(unsigned fn, unsigned bar, uint32_t offset, unsigned n, int 
         if (vsa_diagnostics)
             vsa_trace_new("bar", fn, (int)bar, offset, n, write, input);
     }
+    if (!write && !fn && !bar && n == 4 && rc == PT_VSA_OK && (offset == 0 || offset == 0x200000) &&
+        (*value & (1u << 9)))
+        ++vsa_busy_reads;
     if (vsa_rec_file && write && rc != PT_VSA_WAIT) {
         uint32_t rec[3] = {fn | bar << 8 | n << 16, offset, input};
         vsa_rec('W', rec, sizeof rec);
@@ -1856,6 +1970,11 @@ static void add_vsa_regions(void) {
         PtVsaGpuBackend metal;
         if (pt_vsa100_metal(&metal) && !pt_vsa100_gpu_attach(&vsa_chip[c], &metal))
             fatal("Voodoo5 GPU");
+        pt_vsa100_gpu_second(&vsa_chip[c], pt_vsa100_metal); /* AA's second pass (4 samples) */
+        /* The overlay's 4-tap filter (vidProcCfg bits 17:16 = 2) shown point-sampled: its weights are not published,
+         * and refused it left no picture at all. 3dfx's Mac OS 9 Glide shows its SLI full screen through it: Unreal
+         * Tournament on the Voodoo 5 was black (b6-135b: 1148 of 1152 frames without a picture). */
+        vsa_chip[c].preview_filter4 = 1;
     }
     pt_vsa100_boot_display(&vsa_chip[0]); /* the mode the card's own FCode sets before Open Firmware's console */
     const char *trace = getenv("PT_VSA_TRACE");
@@ -2642,6 +2761,10 @@ int main(int argc, char **argv) {
     const char *edid = getenv("PT_EDID_MODE");
     char *edid_mode = edid ? strdup(edid) : NULL;
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-AppleLanguages") && i + 1 < argc) {
+            i++;  /* Consumed by Foundation in the GUI engine. */
+            continue;
+        }
         if (!strcmp(argv[i], "--rom") && i + 1 < argc)
             rom = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
@@ -2846,7 +2969,8 @@ int main(int argc, char **argv) {
             }
         }
         PtStandWindow w = {machine,      &peripherals.input, &stand_stop, &pause_request, &radeon,
-                           agent_socket, &pointer_mailbox,   &agent,      media_change,   &hw_cursor, &user_shot};
+                           agent_socket, &pointer_mailbox,   &agent,      media_change,   &hw_cursor, &user_shot, &watch_event,
+                           cpu_speed};
         int rc = pt_stand_window_main(&w);
         if (rc != PT_EXIT_RESTART)
             return rc;
@@ -2863,10 +2987,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Restart: exit %d as PT_RESTART=exit asks\n", rc);
             return rc;
         }
-        if (edid_mode)
+        const char *next = getenv("PT_NEXT_EDID_MODE"); /* the window's mode for the restarted guest (GitHub #17) */
+        if (next && *next)
+            setenv("PT_EDID_MODE", next, 1);
+        else if (edid_mode)
             setenv("PT_EDID_MODE", edid_mode, 1);
         else
             unsetenv("PT_EDID_MODE"); /* the window may have rewritten it */
+        unsetenv("PT_NEXT_EDID_MODE");
         char path[PATH_MAX];
         uint32_t size = sizeof path;
         if (!_NSGetExecutablePath(path, &size)) {
@@ -2918,6 +3046,11 @@ static int machine(void) {
     /* PT_CPUS=2: a second G4 (7400, 7447A; the JIT only). PT_SMP_SERIAL=1: the two take turns, nothing runs in
      * parallel (to tell a defect of the second CPU's bring-up from one of concurrency). */
     int two = getenv("PT_CPUS") && atoi(getenv("PT_CPUS")) == 2 && cpu_model && !cpu970 && !interpreter;
+    const char *paced = getenv("PT_CPU_SPEED"); /* the machine's CPU Speed from its settings (the product), 1..99 */
+    if (paced && atoi(paced) >= 1 && atoi(paced) < 100) {
+        atomic_store(&speed_percent, (unsigned)atoi(paced));
+        fprintf(stderr, "ptolemy: CPU speed %d%% from the machine's settings\n", atoi(paced));
+    }
     pt_smp_init(1 + two, pt_env_flag("PT_SMP_SERIAL"), smp_boundary);
 #if PT_EXEC_HAS_X86_64_JIT
     pt_hv_set_disabled(no_hvf || interpreter);
@@ -2972,6 +3105,7 @@ static int machine(void) {
      * Monitors list, no hardware cursor. */
     const char *ndrv_kind = getenv("PT_DISPLAY_NDRV");
     int classic_display = RADEON_ON_BUS && ndrv_kind && !strcmp(ndrv_kind, "classic");
+    classic_watch = vsa_enabled || classic_display;
     if (RADEON_ON_BUS) { /* with the Voodoo5 alone the Radeon is not in the machine */
         /* First the display NDRV (fw_cfg PT_FW_BLOB) into the screen node: the guest's display driver then has a
          * hardware cursor (guest/ndrv). */
@@ -2980,16 +3114,53 @@ static int machine(void) {
         static const char g4_root[] = "\" /\" find-device "
                                       "\" PowerBook5,8\" encode-string \" MacRISC\" encode-string encode+ "
                                       "\" MacRISC2\" encode-string encode+ \" Power Macintosh\" encode-string encode+ "
-                                      "\" compatible\" property device-end boot";
+                                      "\" compatible\" property device-end ";
         /* The USB controller's AAPL,clock-id, as on Apple's KeyLargo boards: Mac OS X 10.0's platform expert gives
          * every node named "usb" the property USBclock, and its OHCI driver then waits for the clock of KeyLargo's
          * USBKeyLargo, which powers only an OHCI whose provider has this id - without it the OHCI stays in power state
          * 0 (bus suspended) and no USB device is ever addressed. */
         static const char usb_clock[] = "\" /pci/usb\" find-device \" usb0u048\" encode-string \" AAPL,clock-id\" property "
                                         "device-end ";
-        char command[1536];
-        snprintf(command, sizeof command, "%s%s%s", ndrv_attach, devices_enabled && !cpu970 ? usb_clock : "",
-                 cpu970 ? "boot" : g4_root);
+        /* Only the no-system profile. CHRP scripts can pass a temporary string to $boot. The raw disk-label
+         * instance must forward block-size to its drive. Palette clients can set index 0 to black, identical to
+         * the default foreground (255). Use the terminal's light slot 7, dark grey before a palette is installed. */
+        static const char bare_of[] =
+            ": $boot strdup 2dup 2>r (find-bootdevice) $load 2r> free-mem go ; "
+            "\" /packages/disk-label\" find-device \" block-size\" is-call-parent device-end "
+            "7 to foreground-color "
+            /* Start as a Mac does (owner 16.12: the bare machine stopped at Open Firmware's prompt): each device and
+             * kind of boot in turn - Mac OS (tbxi), CHRP (bootinfo.txt), PReP - and, when none starts, the grey screen
+             * with the folder and its question mark, what to do (Launcher.swift's File menu: a disc inserted while Open
+             * Firmware runs does not start, b6-136m), and the prompt under it.
+             * pt-try is $boot that returns when nothing could be loaded or what was loaded comes back. */
+            ": pt-try strdup 2dup 2>r 0 state-valid ! (find-bootdevice) ['] $load catch if 2drop then 2r> free-mem "
+            "state-valid @ if go then ; "
+            ": pt-c cells ['] color-palette cell+ + ! ; 0 value pt-x 0 value pt-y "
+            ": pt-r 2>r pt-y + swap pt-x + swap 2r> fb8-fillrect ; "
+            ": pt-say >r dup #columns swap - 2/ 0 max to column# r> to line# type ; "
+            ": pt-nosys h# bfbfbf f0 pt-c 0 f1 pt-c h# ffffff f2 pt-c h# 333333 f3 pt-c "
+            "f0 to background-color f3 to foreground-color erase-screen "
+            "screen-width d# 96 - 2/ to pt-x screen-height d# 78 - 2/ d# 60 - to pt-y "
+            "f1 0 0 d# 36 d# 12 pt-r f2 3 3 d# 30 9 pt-r f1 0 9 d# 96 d# 69 pt-r f2 3 d# 12 d# 90 d# 63 pt-r "
+            "f2 3 9 d# 30 3 pt-r f1 d# 36 d# 24 d# 24 6 pt-r f1 d# 30 d# 30 6 6 pt-r f1 d# 60 d# 30 6 d# 12 pt-r "
+            "f1 d# 45 d# 42 d# 15 6 pt-r f1 d# 45 d# 48 6 9 pt-r f1 d# 45 d# 63 6 6 pt-r "
+            "pt-y d# 102 + char-height / >r \" No system to start was found.\" r@ pt-say toggle-cursor "
+            "\" Shut down, then make a new machine with a bootable CD image (File > New Machine Without a System).\" "
+            "r> 2 + pt-say cr cr ; ";
+        /* pt-start's order: the CD first while the disk is blank (--boot-cd), as the product starts it; the CD only when
+         * the machine has one: OpenBIOS's open of an empty ATAPI drive resets the machine (b6-136i, 95 starts in 45 s). */
+        static const char try_hd[] = "\" hd:,\\\\:tbxi\" pt-try \" hd:,\\ppc\\bootinfo.txt\" pt-try \" hd:,%BOOT\" pt-try ";
+        static const char try_cd[] = "\" cd:,\\\\:tbxi\" pt-try \" cd:,\\ppc\\bootinfo.txt\" pt-try \" cd:,%BOOT\" pt-try ";
+        const char *system_name = getenv("PT_GUEST_SYSTEM");
+        int bare = system_name && !strcmp(system_name, "PtolemyBIOS") && !cpu970 && !classic_display;
+        char command[3072];
+        _Static_assert(sizeof ndrv_attach + sizeof usb_clock + sizeof bare_of + sizeof g4_root + sizeof try_hd + sizeof try_cd +
+                               sizeof ": pt-start pt-nosys ; pt-start" <=
+                           sizeof command,
+                       "boot-command exceeds buffer");
+        snprintf(command, sizeof command, "%s%s%s%s%s%s%s%s", ndrv_attach, devices_enabled && !cpu970 ? usb_clock : "",
+                 bare ? bare_of : "", cpu970 ? "" : g4_root, bare ? ": pt-start " : "boot", !bare ? "" : boot_cd && cd_path ? try_cd : try_hd,
+                 !bare ? "" : boot_cd && cd_path ? try_hd : cd_path ? try_cd : "", bare ? "pt-nosys ; pt-start" : "");
         int e = pt_nvram_set_of(&nvram, "boot-command", command);
         if (e) {
             errno = e;
@@ -3125,6 +3296,7 @@ static int machine(void) {
         peripherals.hid[PT_HID_TABLET].as_mouse = pointer_as_mouse;
         peripherals.classic_low = classic_low;
         peripherals.classic_opaque = c;
+        peripherals.classic_cursor = classic_cursor;
         if (peripherals.camera_on && atoi(getenv("PT_CAMERA")) != 2) /* 2: the device's own test pattern */
             peripherals.camera.source = pt_camera_macos_source();
         if (disk_rw) { /* a clone (cp -c / clonefile), or any raw with --overlay */
@@ -3209,7 +3381,7 @@ static int machine(void) {
     }
     c->env_mmio = mmio;
     c->env_spr = spr;
-    c->env_irq = irq;
+    c->env_irq = paced_irq;
     c->env_idle = idle;
 #ifdef PT_ENABLE_970
     Pt970Bus *bus970 = NULL;
@@ -3251,7 +3423,7 @@ static int machine(void) {
         cpu1->npreg = c->npreg;
         cpu1->env_mmio = mmio;
         cpu1->env_spr = spr;
-        cpu1->env_irq = irq1;
+        cpu1->env_irq = paced_irq;
         cpu1->env_idle = idle;
         cpu1->env_hypercall = c->env_hypercall;
         cpu1->env_guard = c->env_guard;
@@ -3399,6 +3571,9 @@ static int machine(void) {
                     (unsigned long long)f[6], (unsigned long long)f[7], (unsigned long long)f[8],
                     (unsigned long long)f[9], (unsigned long long)f[10], (unsigned long long)f[11]);
             const PtVsa100 *v = &vsa_chip[c];
+            if (v->raster.w24_approx)
+                fprintf(stderr, "voodoo5 W24 approximation chip %u: %llu raster state checks (expanded W16)\n",
+                        c, (unsigned long long)v->raster.w24_approx);
             fprintf(stderr, "voodoo5 3d %u: triangles %u, pixels in %u out %u, swaps done %llu queued %u pending %u irq wait %u, "
                             "last swap at retrace %llu of %llu, colour %08x aux %08x, fbzMode %08x, lfbMode %08x, "
                             "sli %08x, chip mask %08x, desktop %08x, overlay %08x, intr %08x\n",
@@ -3416,6 +3591,11 @@ static int machine(void) {
                                 "progress %u fault %u call %u ready %llu\n",
                         c, id, r[0], r[1], r[3], r[5], r[7], r[9], r[10], v->fifo[id].progress, v->fifo[id].fault,
                         v->fifo[id].call, (unsigned long long)v->fifo[id].ready);
+                const PtVsaFifo *f = &v->fifo[id];
+                if (f->words && f->blocked_at == r[3] && (r[9] || f->call))
+                    fprintf(stderr, "voodoo5 blocked %u.%u: at %08x header %08x words %u depth %u reason %s bar %d addr %08x\n",
+                            c, id, f->blocked_at, f->header, f->words, r[9], f->wait_bar ? "mmio" : "short",
+                            (int)f->wait_bar - 1, f->wait_bar ? f->wait_addr : 0);
             }
         }
         vsa_pages_report();

@@ -6,7 +6,7 @@
 <key>CFBundleName</key><string>Ptolemy Agent</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>1.0b6</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
 <key>LSMinimumSystemVersion</key><string>10.4</string>
 <key>LSUIElement</key><string>1</string>
 </dict></plist>

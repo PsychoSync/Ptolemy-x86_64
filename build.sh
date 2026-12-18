@@ -19,6 +19,7 @@ clang $CF src/platform.c src/block.c tests/block.c -o build/test-block -pthread
 clang -std=c11 -O2 -Wall -Wextra -Werror -I"$E" \
     "$E"/mmu.c tests/memory.c -o build/test-memory
 clang -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/boot-mode.c -o build/test-boot-mode
+clang -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/cpu-pace.c -o build/test-cpu-pace
 clang -std=c11 -O2 -Wall -Wextra -Werror tests/dsp-game-kind.c -o build/test-dsp-game-kind
 # The About window's puzzle: Mars by the Almagest and its plate of one bit (the plain C of guest/agent/about.h).
 clang -std=c11 -O2 -Wall -Wextra -Werror tests/about-plate.c -o build/test-about-plate -lm
@@ -80,6 +81,7 @@ if [ "${1-}" = "--test" ]; then
     ./build/test-memory
     ./build/test-input
     ./build/test-boot-mode
+    ./build/test-cpu-pace
     ./build/test-dsp-game-kind
     ./build/test-about-plate
     ./build/test-agent-transfer

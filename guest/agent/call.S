@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * op, token, id/ptr, ptr/cap/status, n, reply[3]. Only r0,r3..r6 modified. */
+ * op, token, id/ptr, ptr/cap/status, n, reply[3]. Only r0,r3..r7 modified (PROBE answers in r7 too). */
     .text
     .align 2
     .globl _ptagent_call

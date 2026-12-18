@@ -86,6 +86,107 @@ static void image(PtVsa100 *v) {
             reg(v, 0x124, 0);
         }
 }
+/* pt_vsa100_pair_rgba takes a line of each chip at a time (pt_vsa100_line). Pixel by pixel the picture is this - the
+ * same, or none either way. */
+static int by_pixels(uint8_t *dst, unsigned w, unsigned h) {
+    const PtVsa100 *master = &chips[0], *slave = &chips[1];
+    unsigned mc = master->pci[0x80 / 4], sc = slave->pci[0x80 / 4], divider = (mc >> 12) & 7, row[2] = {0, 0};
+    for (unsigned y = 0; y < h; y++) {
+        unsigned at[6] = {master->pci[0x84 / 4], slave->pci[0x84 / 4], master->pci[0x88 / 4], slave->pci[0x88 / 4],
+                          master->pci[0x84 / 4] >> 16},
+                 flip[5] = {mc >> 8, sc >> 8, mc >> 10, sc >> 10, mc >> 9}, is[5];
+        for (unsigned k = 0; k < 5; k++)
+            is[k] = ((y & (at[k] & 255)) == ((at[k] >> 8) & 255)) ^ (flip[k] & 1);
+        unsigned mux = (mc >> (is[2] ? 4 : 6)) & 3;
+        int wire = (sc & 3) == 3 && (is[3] || (sc & (1u << 15)));
+        if (is[4] && (mux == 3 || (mux != 2 && !is[0]) || (mux && (!wire || !is[1]))))
+            return 0;
+        for (unsigned x = 0; x < w; x++) {
+            unsigned local[3] = {0}, other[3] = {0}, rgb[3] = {0};
+            if (is[4]) {
+                if ((mux != 2 && !pt_vsa100_sample(master, x, row[0], y, local)) ||
+                    (mux && !pt_vsa100_sample(slave, x, row[1], y, other)))
+                    return 0;
+                for (unsigned c = 0; c < 3; c++)
+                    rgb[c] = (local[c] + other[c]) >> divider > 255 ? 255 : (local[c] + other[c]) >> divider;
+                if (!pt_vsa100_cursor(master, x, y, rgb))
+                    return 0;
+            }
+            for (unsigned c = 0; c < 4; c++)
+                dst[4 * (y * w + x) + c] = c < 3 ? (uint8_t)rgb[c] : 255;
+        }
+        row[0] += is[0];
+        row[1] += is[1];
+    }
+    return 1;
+}
+static void same(unsigned w, unsigned h, int shown) {
+    static uint8_t lines[4 * W * H], pixels[sizeof lines];
+    assert(w * h * 4 <= sizeof lines);
+    assert(pt_vsa100_pair_rgba(&board, lines, 4 * w * h, 4 * w) == shown && by_pixels(pixels, w, h) == shown);
+    assert(!shown || !memcmp(lines, pixels, 4 * w * h));
+}
+/* Glide's full screen on the two chips, as Unreal Tournament in Mac OS 9 has it. SLI (b6-135b): bands of `band` lines,
+ * each chip's video the overlay alone - 565 texels through the CLUT, the 4-tap filter shown point-sampled - and the
+ * hardware cursor over a corner. band 0, 4 samples (b6-135e): every line from both chips, each one's overlay added
+ * to its desktop, the four a quarter each. Then what leaves no picture: a cursor whose pattern is not in the memory,
+ * texels that are not, the filter without the preview. */
+static void glide_screen(unsigned band) {
+    fresh();
+    snoop();
+    for (unsigned i = 0; i < 2; i++) {
+        PtVsa100 *v = &chips[i];
+        wr(v, 0x98, W | (H << 12));
+        wr(v, 0xe8, 4 * W | (2 * W) << 16);
+        wr(v, 0x5c, (band ? 0x00ee0101 : 0x002401a1) | (i ? 0 : 1u << 27));
+        wr(v, 0xe4, 0);
+        wr(v, 0x9c, 0);
+        wr(v, 0xa0, (W - 1) | ((H - 1) << 12));
+        wr(v, 0x60, 0x40000);
+        wr(v, 0x64, (63 + 9) | (63 + 4) << 16);
+        reg(v, 0x250, ALT);
+        reg(v, 0x128, 0);
+        for (unsigned c = 0; c < 256; c++) {
+            wr(v, 0x50, c);
+            wr(v, 0x54, ((c * 3 + 1) & 255) << 16 | (255 - c) << 8 | (c ^ 0x5a));
+        }
+        v->preview_filter4 = 1;
+        if (band)
+            line_mode(i, band);
+        else {
+            cfg(i, 0x80, 1, i ? 0x80b : 0x2019);
+            cfg(i, 0x84, 1, i ? 0xff000000 : 0);
+            cfg(i, 0x88, 1, 0);
+        }
+        for (unsigned a = 0; a < 2 * W * H; a++) {
+            ram[i][ALT + a] = (uint8_t)(a * 37 + i * 101 + (a >> 5) * 11);
+            ram[i][a] = (uint8_t)(a * 53 + i * 7 + (a >> 4) * 3);
+        }
+        for (unsigned a = 0; a < 1024; a++)
+            ram[i][0x40000 + a] = (uint8_t)(a * 29 + 5);
+    }
+    same(W, H, 1);
+    uint8_t out[4 * W * H];
+    assert(pt_vsa100_pair_rgba(&board, out, sizeof out, 4 * W));
+    for (unsigned y = 0; y < 4 && band; y++) { /* above the cursor: the owner's texel through the CLUT */
+        unsigned owner = (y & band) != 0, row = ((y >> 1) & ~(band - 1)) | (y & (band - 1));
+        unsigned texel = ram[owner][ALT + 2 * W * row + 6] | ram[owner][ALT + 2 * W * row + 7] << 8, b = texel & 31;
+        assert(out[4 * (y * W + 3) + 2] == ((b << 3 | b >> 2) ^ 0x5a));
+    }
+    wr(&chips[0], 0x60, PT_VSA_RAM - 512);
+    same(W, H, 0);
+    wr(&chips[0], 0x60, 0x40000);
+    reg(&chips[1], 0x250, PT_VSA_RAM - 2 * W * 2);
+    reg(&chips[1], 0x128, 0);
+    same(W, H, 0);
+    reg(&chips[1], 0x250, ALT);
+    reg(&chips[1], 0x128, 0);
+    same(W, H, 1);
+    for (unsigned a = 0, lit = 0; a < sizeof out && !lit; a++)
+        assert((lit = out[a] && out[a] != 255) || a + 1 < sizeof out);
+    chips[1].preview_filter4 = 0; /* the filter's consensus refuses these texels */
+    same(W, H, band ? 0 : 1);
+}
 static void bands(unsigned band) {
     uint8_t out[4 * W * H], single[sizeof out];
     fresh();
@@ -99,6 +200,7 @@ static void bands(unsigned band) {
     assert(pt_vsa100_rgba(&chips[2], single, sizeof single, W * 4));
     assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
     assert(!memcmp(single, out, sizeof out));
+    same(W, H, 1);
     for (unsigned y = 0; y < H; y++) {
         unsigned owner = (y & band) != 0, local = ((y >> 1) & ~(band - 1)) | (y & (band - 1));
         for (unsigned x = 0; x < W; x++) {
@@ -172,8 +274,10 @@ static void aa_video(void) {
     assert(pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
     for (unsigned j = 0; j < W * H; j++)
         assert(out[4 * j] == 0x18 && out[4 * j + 1] == 0x28 && out[4 * j + 2] == 0x38);
+    same(W, H, 1);
     cfg(1, 0x80, 1, 0);
     assert(!pt_vsa100_pair_rgba(&board, out, sizeof out, W * 4));
+    same(W, H, 0);
 }
 static void rendered_aa(void) {
     fresh();
@@ -216,6 +320,7 @@ static void rendered_aa(void) {
     }
     uint8_t rgba[8 * 8 * 4];
     assert(pt_vsa100_pair_rgba(&board, rgba, sizeof rgba, 8 * 4));
+    same(8, 8, 1);
     /* Four actual renderer sub-samples. The half-pixel shift moves only one over the diagonal. */
     for (unsigned y = 0; y < 8; y++)
         for (unsigned x = 0; x < 8; x++) {
@@ -296,6 +401,10 @@ int main(void) {
     tiled_lfb(4);
     aa_video();
     rendered_aa();
+    glide_screen(0);
+    glide_screen(1);
+    glide_screen(2);
+    glide_screen(4);
     mirrored_fifo();
     bumped_ring(0);
     bumped_ring(1);

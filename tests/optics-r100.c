@@ -161,6 +161,42 @@ int main(void) {
     }
     optics_draw_free(&ta);
     optics_draw_free(&tb);
+    /* Jaguar, 5144: four strips at -1/8 through -7/8. Switch modes without uploading vector 123 again. */
+    r1[0x1c38 / 4] = 0x00400002;
+    r1[0x1c18 / 4] = 0xff;
+    r1[0x225c / 4] = 6;
+    optics_r100_write(a, 0x2200, 0x00010018);
+    for (unsigned i = 0; i < 16; i++)
+        optics_r100_write(a, 0x2204, bits(i % 5 == 0));
+    optics_r100_write(a, 0x2200, 0x0001007b);
+    for (unsigned i = 0; i < 4; i++)
+        optics_r100_write(a, 0x2204, bits(i == 1 || i == 2));
+    for (unsigned i = 0; i < 4; i++)
+        packet[3 + 9 * i] = bits(-(2 * (int)i + 1) / 8.0f);
+    for (unsigned pass = 0; pass < 3; pass++) {
+        r1[0x2264 / 4] = pass == 1 ? 0x10000100 : 0x10000300;
+        optics_r200_changed(ra);
+        image = optics_r100_image(a, r1, format, cntl, &why);
+        assert(image && optics_r200_translate(ra, image, 0x35, &r3, &sta, &why) &&
+               optics_draw_build(&ta, r3, sta, 0x35, packet, 37, NULL, NULL, NULL, &why));
+        assert(ta.fog && ta.fog_color[2] == 1 && ta.fog_scale == -1 && ta.fog_offset == 1);
+        if (pass == 1) {
+            assert(ta.pvs_constant[6][2] == 1); /* exponential path unchanged */
+        } else {
+            static PtR2ShaderIO io;
+            PtR2ShaderError e;
+            memcpy(io.constant, ta.pvs_constant, sizeof io.constant);
+            for (unsigned i = 0; i < 4; i++) {
+                optics_draw_input(&ta, i, io.input);
+                assert(pt_r2_shader_execute(ta.pvs, &ta.vi, &io, NULL, NULL, &e) == PT_R2_SHADER_OK);
+                assert(io.output[ta.fog_output][3] == 1 - (2 * i + 1) / 8.0f);
+            }
+        }
+        optics_draw_free(&ta);
+    }
+    r1[0x2264 / 4] = r1[0x225c / 4] = 0;
+    r1[0x1c38 / 4] = 0x00801015;
+    r1[0x1c18 / 4] = 0x08000000;
     /* TCL off by SE_CNTL_STATUS TCL_BYPASS; a stage that copies its result into a texture register is refused. */
     r1[0x2140 / 4] |= 0x100;
     assert(!(optics_r100_image(a, r1, format, cntl, &why)[0x2080 / 4] & 1));

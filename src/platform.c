@@ -488,6 +488,12 @@ void pt_fw_init(PtFwCfg *f, uint64_t ram_bytes) {
         uint64_t value;
     };
     const PtBootMode *display = pt_boot_mode(getenv("PT_EDID_MODE"));
+    /* Mac OS X 10.0 and 10.1 run their clock at the bus clock over its integer ratio to "timebase-frequency"
+     * (gPEClockFrequencyInfo dec_den = bus / timebase): 166.67 MHz over 25 MHz gave 6, a timebase of 27.78 MHz, and
+     * their time ran 10% slow - Puma's sound broke up, its engine writing ahead of the DMA by the wrong clock (15.12).
+     * Their bus is 100 MHz, four timebase ticks, as on a real G4. */
+    const char *system = getenv("PT_GUEST_SYSTEM");
+    int early = system && (!strcmp(system, "Cheetah") || !strcmp(system, "Puma"));
     const struct Value values[] = {{1, 4, 1},
                                    {3, 8, ram_bytes},
                                    {4, 2, 1},
@@ -501,7 +507,7 @@ void pt_fw_init(PtFwCfg *f, uint64_t ram_bytes) {
                                    {0x8003, 4, 25000000},
                                    {0x8004, 4, 1666666666},
                                    {0x8008, 4, 0xfff04000},
-                                   {0x8009, 4, 166666666},
+                                   {0x8009, 4, early ? 100000000 : 166666666},
                                    {0x800b, 4, 1}};
     memset(f, 0, sizeof *f);
     memcpy(f->data[0][0], "PTOL", 4);

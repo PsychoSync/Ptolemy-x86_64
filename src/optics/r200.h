@@ -11,6 +11,8 @@ struct OpticsR300State;
 typedef struct OpticsR200 OpticsR200;
 OpticsR200 *optics_r200_create(void);
 void optics_r200_destroy(OpticsR200 *);
+/* The R100 bridge uses a different linear fog slope convention. */
+void optics_r200_r100_fog(OpticsR200 *, int enabled);
 /* Every 3D register write; keeps the TCL vector state (SE_TCL_VECTOR_INDX/DATA, 0x2200/0x2204). */
 void optics_r200_write(OpticsR200 *, uint32_t address, uint32_t value);
 /* The polygon stipple rows (RE_STIPPLE_ADDR/DATA, 32 words): Tiger's driver writes GL's rows from the last (u423: a
@@ -24,6 +26,8 @@ void optics_r200_changed(OpticsR200 *);
  * opcode 0x34-0x36; 0 with the reason when the state is outside what is translated. */
 int optics_r200_translate(OpticsR200 *, const uint32_t *reg, uint8_t opcode, const uint32_t **r300_reg,
                           const struct OpticsR300State **r300_state, const char **reason);
+/* Recover texel units of a one-to-one copy before expanding its RECT_LIST. */
+void optics_r200_rect_copy(const uint32_t *reg, uint32_t *payload, unsigned words);
 /* An immediate draw packet (VF_CNTL, then the vertices) with a primitive only this family has, rewritten in place for
  * the builder; returns the packet's length in words afterwards. 3VRT_LINE_LIST (10): each line comes as three vertices
  * - its two ends and the polygon's next vertex (glPolygonMode lines, u389: a triangle is three packets A B C, B C A,

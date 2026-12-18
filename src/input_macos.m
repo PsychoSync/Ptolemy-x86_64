@@ -223,7 +223,9 @@ static NSCursor *blank_cursor(void) {
     return NSPointInRect(p, self.bounds) && NSPointInRect(p, image);
 }
 - (BOOL)tryAutomaticCapture {
-    if (!_inputPolicyEnabled || !_autoEnabled || _captured || _autoBlocked ||
+    /* Entering capture releases all HID buttons. A canvas can hide its cursor mid-stroke.
+     * Keep that drag on its original device until the last button is up. */
+    if (!_inputPolicyEnabled || !_autoEnabled || _captured || _autoBlocked || _buttons ||
         (!_gameMode && (!(_agentCursorKnown || _sawGuestCursor) || ![self cursorHidden])) || _pointerSuspended ||
         _menuTracking || !NSApp.isActive || !self.window.isKeyWindow ||
         NSWorkspace.sharedWorkspace.isVoiceOverEnabled || self.window.attachedSheet || NSApp.modalWindow ||

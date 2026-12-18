@@ -506,6 +506,13 @@ static void classic_pointer_test(void) {
     assert(pt_classic_step_by(dx, dy, 16, &dx, &dy) == 1 && dx == 64 && dy == -64);
     pt_write_be(low + 0x30, 4, 240u << 16 | 1344); /* there */
     assert(pt_classic_error_on(low, 640, 480, 16384, 16384, &dx, &dy) == 0);
+    /* Capture starts at the actual secondary cursor, then moves from the target. */
+    assert(!pt_classic_move_on(low, 640, 480, 0, -1, 1, &x, &y));
+    assert(pt_classic_error_on(low, 640, 480, x, y, &dx, &dy) == 1 && dx == -1 && dy == 1);
+    assert(!pt_classic_move_on(low, 640, 480, 1, 1, -1, &x, &y));
+    assert(!pt_classic_error_on(low, 640, 480, x, y, &dx, &dy));
+    assert(!pt_classic_move_on(low, 640, 480, 1, 900, -900, &x, &y));
+    assert(pt_classic_error_on(low, 640, 480, x, y, &dx, &dy) == 1 && dx == 319 && dy == -240);
     assert(pt_classic_error(low, 0, 0, &dx, &dy) == 1 && dx == -1344 && dy == -240); /* the main screen again */
     pt_write_be(low + 0x36, 2, 0xff9c); /* a pin rectangle with a negative left edge: not a screen we know */
     assert(pt_classic_step(low, 0, 0, 16, &dx, &dy) < 0 && pt_classic_error_on(low, 640, 480, 0, 0, &dx, &dy) < 0);

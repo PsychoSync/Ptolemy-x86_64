@@ -72,6 +72,16 @@ int main(void) {
         assert(q[2][0][0] == 128 && q[2][0][1] == 128 && q[2][0][2] == 1 && q[3][0][0] == 128 && q[3][0][1] == 0);
         optics_draw_r200_rect(&c, 0x0004013d);
         assert(q[2][0][1] == 128 && q[3][0][1] == 0);
+        /* the OpenGL driver's depth clear inside a scissor (Quake 3's HUD models, b6-126i): VTE 0x400, W0_FMT alone */
+        static float h[4][OPTICS_DRAW_INPUTS][4] = {{{10, 20, 1, 1}}, {{10, 96, 1, 1}}, {{86, 20, 1, 1}}, {{86, -56, 1, 1}}};
+        c.vertex = h;
+        c.vte = 0x400;
+        optics_draw_r200_rect(&c, 0x0004013d);
+        assert(h[2][0][0] == 86 && h[2][0][1] == 96 && h[3][0][0] == 86 && h[3][0][1] == 20);
+        static float g[4][OPTICS_DRAW_INPUTS][4] = {{{10, 20, 1, 1}}, {{10, 96, 1, 2}}, {{86, 20, 1, 1}}, {{86, -56, 1, 1}}};
+        c.vertex = g; /* corners of different W: a perspective quad, left alone */
+        optics_draw_r200_rect(&c, 0x0004013d);
+        assert(g[2][0][1] == 20 && g[3][0][1] == -56);
     }
     { /* the same quad as the driver sends it: its R200 state (u758zzn1 reg-R.log line 4944) and IMMD_2 packet - the
        * vertices a raw snapshot, decoded by the completion; the window corners after it */
@@ -131,6 +141,34 @@ int main(void) {
             assert(optics_r200_translate(t, r2, 0x35, &t3, &tst, &why) &&
                    optics_draw_build(&q, t3, tst, 0x35, tri, 25, NULL, NULL, NULL, &why));
             assert(optics_draw_vertices(&q, out, &why) && out[1].window[1] == 128 && out[1].window[3] == (force ? 1 : 4));
+            optics_draw_free(&q);
+        }
+        /* OS 9 RAVE, 9000: inline XYZ, fog, BGRA. Keep z constant to rule out a depth shortcut. */
+        r2[0x2080 / 4] = 0x00240000;
+        r2[0x2088 / 4] = 0x1901;
+        r2[0x1c18 / 4] = 0x080000ff;
+        tri[0] = 0x00030034;
+        for (unsigned k = 0; k < 3; k++) {
+            tri[4 + 8 * k] = (uint32_t[]){0x3f600000, 0x3f200000, 0x3e000000}[k];
+            tri[5 + 8 * k] = tri[6 + 8 * k] = 0;
+        }
+        for (unsigned on = 0; on < 3; on++) {
+            r2[0x1c38 / 4] = 0x01001000 | (on & 1) << 22;
+            assert(optics_r200_translate(t, r2, 0x35, &t3, &tst, &why) &&
+                   optics_draw_build(&q, t3, tst, 0x35, tri, 25, NULL, NULL, NULL, &why));
+            assert(q.fog == (on & 1));
+            if (q.fog) {
+                assert(q.fog_select == 1 && q.fog_output == 2 && q.fog_scale == -1 && q.fog_offset == 1);
+                assert(q.fog_color[0] == 0 && q.fog_color[1] == 0 && q.fog_color[2] == 1);
+                static PtR2ShaderIO io;
+                PtR2ShaderError e;
+                memcpy(io.constant, q.pvs_constant, sizeof io.constant);
+                for (unsigned k = 0; k < 3; k++) {
+                    optics_draw_input(&q, k, io.input);
+                    assert(pt_r2_shader_execute(q.pvs, &q.vi, &io, NULL, NULL, &e) == PT_R2_SHADER_OK);
+                    assert(io.output[q.fog_output][3] == ((float[]){0.875f, 0.625f, 0.125f})[k]);
+                }
+            }
             optics_draw_free(&q);
         }
         optics_r200_destroy(t);
@@ -229,6 +267,24 @@ int main(void) {
         fprintf(stderr, "build: %s\n", why);
     assert(ok);
     assert(d.cb_offset == 0x300000 && d.cb_pitch == 1024 && d.cb_format == 6 && d.width == 1024 && d.height == 768);
+    { /* polygon offset (Quake 3's marks on the 9000): SE_CNTL ZBIAS_ENABLE_TRI and glPolygonOffset(-1, -2) as the
+       * registers hold it - the factor, and the units in depth of 0 to 1 (16-bit Z here: / 0xffff) */
+        const float factor = -1, constant = -2.0f / 65535;
+        const uint32_t keep[3] = {reg[0x1c4c / 4], reg[0x1db0 / 4], reg[0x1db4 / 4]};
+        reg[0x1c4c / 4] |= 1u << 18;
+        memcpy(&reg[0x1db0 / 4], &factor, 4);
+        memcpy(&reg[0x1db4 / 4], &constant, 4);
+        OpticsDraw z;
+        ok = optics_r200_translate(r, reg, 0x34, &r3, &st, &why) &&
+             optics_draw_build(&z, r3, st, 0x34, payload, 1, &aos, fetch, NULL, &why);
+        assert(ok && fabsf(z.depth_slope + 1) < 1e-6f && fabsf(z.depth_bias + 2) < 1e-3f);
+        optics_draw_free(&z);
+        reg[0x1c4c / 4] = keep[0], reg[0x1db0 / 4] = keep[1], reg[0x1db4 / 4] = keep[2];
+        ok = optics_r200_translate(r, reg, 0x34, &r3, &st, &why) &&
+             optics_draw_build(&z, r3, st, 0x34, payload, 1, &aos, fetch, NULL, &why);
+        assert(ok && z.depth_slope == 0 && z.depth_bias == 0); /* and off again */
+        optics_draw_free(&z);
+    }
     { /* ATI's RAVE on Mac OS 9 (u738): window coordinates, VTX_XY_FMT and VTX_Z_FMT with the identity viewport. The
        * viewport says nothing about the buffer: its height is the clip rectangle's, 480 rows, not one. */
         static const uint32_t rave[][2] = {{0x20b0, 0x0000033f}, {0x1d98, 0x3f800000}, {0x1d9c, 0},
@@ -976,6 +1032,18 @@ int main(void) {
         reg[0x1d84 / 4] = 0x0000ff00;
         assert(optics_r200_translate(r, reg, 0x35, &r3, &st, &why) && r3[0x4e0c / 4] == 2);
         reg[0x1d84 / 4] = 0x00fff0ff; /* part of a channel: said */
+        assert(!optics_r200_translate(r, reg, 0x35, &r3, &st, &why) && strstr(why, "plane mask"));
+        /* F-02: the 16-bit targets by their fields - ARGB1555 without alpha, its red alone, RGB565's green alone,
+         * ARGB4444 without alpha; part of a field is still said */
+        static const uint32_t sixteen[][3] = {{3, 0x7fff, 7}, {3, 0x7c00, 1}, {3, 0x8000, 8}, {4, 0x07e0, 2},
+                                              {4, 0xf81f, 5}, {15, 0x0fff, 7}, {15, 0xf000, 8}};
+        for (unsigned i = 0; i < sizeof sixteen / sizeof *sixteen; i++) {
+            reg[0x1c3c / 4] = (cntl & ~(15u << 10)) | sixteen[i][0] << 10 | 2;
+            reg[0x1d84 / 4] = sixteen[i][1] | 0xabcd0000; /* the bits above the pixel do not count */
+            assert(optics_r200_translate(r, reg, 0x35, &r3, &st, &why) && r3[0x4e0c / 4] == sixteen[i][2]);
+        }
+        reg[0x1c3c / 4] = (cntl & ~(15u << 10)) | 3u << 10 | 2;
+        reg[0x1d84 / 4] = 0x7ffe;
         assert(!optics_r200_translate(r, reg, 0x35, &r3, &st, &why) && strstr(why, "plane mask"));
         reg[0x1c3c / 4] = cntl;
     }

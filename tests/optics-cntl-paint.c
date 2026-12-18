@@ -9,7 +9,7 @@
  *     (y + BRUSH_Y) & 7 (c241);
  *   - refused, the picture untouched: a ROP that needs a source, a pattern of colours;
  * and ROP3s of source and destination (QuickDraw's CopyBits modes, c241) in HOSTDATA_BLT (94h), TRANS_BITBLT (9Ch) and
- * BITBLT_MULTI (9Bh): 66h, 99h, 33h. */
+ * BITBLT_MULTI (9Bh): 66h, 99h, 33h; at 16 bits and in 256 colours (8 bits) as well. */
 #include "frontend.h"
 #include <assert.h>
 #include <stdio.h>
@@ -181,8 +181,40 @@ int main(void) {
         }
     optics_frontend_stats(d, &stats);
     assert(stats.blits == 12 && stats.packets_refused == 2);
+    /* 256 colours (b6-125i), GMC as the Accelerator sends them at 8 bits: a solid fill (52f032d2, the low byte of the
+     * colour), the dragged outline through the grey pattern (d2500212: ROP 50h, the foreground alone, BRUSH_Y_X), and an
+     * upload of 6x1 (53cc32f2) whose four pixels a word come in the guest's order, the first in the high byte: the menu
+     * bar's black corner fading into its grey, ff fb f8 f6 */
+    memcpy(was, got, sizeof was);
+    const uint32_t fill8[] = {0xc0049100, 0x52f032d2, po, 0xffffffa5, 1u << 16 | 100u, 3u << 16 | 107u};
+    send(fill8, 6);
+    assert(optics_frontend_gpu_read(d, DST, got, sizeof got));
+    for (unsigned i = 0; i < sizeof got; i++) {
+        unsigned x = i % PITCH, y = i / PITCH;
+        assert(got[i] == (x >= 100 && x < 107 && y >= 1 && y < 3 ? 0xa5 : was[i]));
+    }
+    memcpy(was, got, sizeof was);
+    const uint32_t outline8[] = {0xc0079100, 0xd2500212, po, 0xffffffff, 0x55aa55aa, 0x55aa55aa, 0,
+                                 4u << 16 | 120u, 6u << 16 | 136u};
+    send(outline8, 9);
+    assert(optics_frontend_gpu_read(d, DST, got, sizeof got));
+    for (unsigned i = 0; i < sizeof got; i++) {
+        unsigned x = i % PITCH, y = i / PITCH, on = x >= 120 && x < 136 && y >= 4 && y < 6 && ((x ^ y) & 1);
+        assert(got[i] == (on ? (uint8_t)~was[i] : was[i]));
+    }
+    memcpy(was, got, sizeof was);
+    const uint32_t host8[] = {0xc0089400, 0x53cc32f2, po, 0, 0, 8u << 16 | 200u, 1u << 16 | 6u, 2, 0xf6f8fbff, 0x00002211};
+    static const uint8_t px8[6] = {0xff, 0xfb, 0xf8, 0xf6, 0x11, 0x22};
+    send(host8, 10);
+    assert(optics_frontend_gpu_read(d, DST, got, sizeof got));
+    for (unsigned i = 0; i < sizeof got; i++) {
+        unsigned x = i % PITCH, y = i / PITCH;
+        assert(got[i] == (y == 8 && x >= 200 && x < 206 ? px8[x - 200] : was[i]));
+    }
+    optics_frontend_stats(d, &stats);
+    assert(stats.blits == 15 && stats.packets_refused == 2);
     pt_radeon_close(d);
     puts("PASS: CNTL_PAINT solid, patterns (grey with ROP 50h and back, rows and bits, with a background, from an "
-         "origin), refusals; HOSTDATA_BLT, CNTL_PAINT and TRANS_BITBLT at 16 bits; ROP3s of source and destination in 94h, 9Ch and 9Bh");
+         "origin), refusals; HOSTDATA_BLT, CNTL_PAINT and TRANS_BITBLT at 16 bits; ROP3s of source and destination in 94h, 9Ch and 9Bh; 256 colours");
     return 0;
 }

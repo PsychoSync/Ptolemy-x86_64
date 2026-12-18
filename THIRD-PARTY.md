@@ -40,6 +40,15 @@ not allow passing copies on or changing them, so shipping them here goes beyond 
 longer exists; if whoever now holds the rights asks us to, we will take the files out of the application. Rest in
 peace, 3dfx: you are in our hearts.
 
+The Radeon 9000's Mac OS 9 drivers are ATI Technologies': ATI Graphics Accelerator 5.6.5, ATI Driver Update 2.4.4,
+ATI Radeon 3D Accelerator 6.4.7, ATI 8500 3D Accelerator 7.0.7, ATI Resource Manager 3.1.6, ATI 3D Accelerator,
+ATI Rage 128 3D Accelerator, ATI MPP Manager and ATI Video Accelerator: the set the eMac (ATI) shipped with. The
+application build takes them from that driver image (`tools/pack-ati-classic.py`, verified by SHA-256), and Ptolemy
+puts them into a new Mac OS 9 in place of the older set its CD installs; a set as new or newer is left alone. They are
+proprietary ATI software, included by the maintainer's decision: with the sets on Mac OS 9.2.2's CDs the Radeon 9000
+has no hardware OpenGL or RAVE. If AMD, which now holds ATI's rights, asks us to, we will take them out of the
+application.
+
 ## Not included
 
 Ptolemy contains no Apple software: no Mac OS, ROMs, kernel extensions, drivers, OpenGL or SDKs. Mac OS X and

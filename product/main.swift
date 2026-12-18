@@ -15,6 +15,8 @@ if CommandLine.arguments.contains("--self-test") {
     /* The window's silent Tools update for one stopped machine folder (tests; also by hand). */
     do {
         let folder = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+        let lease = try ProductLock(folder)
+        defer { withExtendedLifetime(lease) {} }
         var item = try Installation.load(folder)
         let changed = try updateTools(folder, &item, ProductResources(root: Bundle.main.resourceURL!))
         print(changed ? "Ptolemy Tools put on the disk; the guest installs them at its next login" : "Ptolemy Tools already current")
@@ -25,7 +27,12 @@ if CommandLine.arguments.contains("--self-test") {
 } else if let i = CommandLine.arguments.firstIndex(of: "--native-journal"), i + 1 < CommandLine.arguments.count {
     /* nativeJournal for one stopped machine folder (tests; also by hand). */
     do {
-        let changed = try nativeJournal(URL(fileURLWithPath: CommandLine.arguments[i + 1]).appendingPathComponent("Tiger.sparsebundle"))
+        let folder = URL(fileURLWithPath: CommandLine.arguments[i + 1])
+        let lease = try ProductLock(folder)
+        defer { withExtendedLifetime(lease) {} }
+        let disk = folder.appendingPathComponent("Tiger.sparsebundle")
+        try ImageMount.requireDetached(disk)
+        let changed = try nativeJournal(disk)
         print(changed ? "The journal header was little-endian: written back big-endian" : "The journal header needs no change")
     } catch {
         fputs("Journal check failed: \(error)\n", stderr)

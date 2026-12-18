@@ -443,11 +443,15 @@ int main(void) {
     write_reg(0x64, 0x31);
     write_reg(0x38, 4);
     uint32_t fill = 0xcc000105;
+    pt_vsa100_boot_display(&card); /* the display on: a fill that waits for the retrace (commandExtra bit 2) waits */
     assert(pt_vsa100_mmio(&card, 0, 0x100070, 4, 1, &fill) == PT_VSA_WAIT);
     assert(ram[0] == 0);
     card.retraces++;
     assert(pt_vsa100_mmio(&card, 0, 0x100070, 4, 1, &fill) == PT_VSA_OK);
     assert(ram[0] == 0x31);
+    write_reg(0x64, 0x47); /* the display off, no retrace will come (b6-0106): it does not wait */
+    card.io[0x5c / 4] &= ~1u;
+    assert(pt_vsa100_mmio(&card, 0, 0x100070, 4, 1, &fill) == PT_VSA_OK && ram[0] == 0x47);
     state();
     rops();
     keys_patterns();

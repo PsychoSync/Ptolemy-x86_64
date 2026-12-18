@@ -151,6 +151,12 @@ PT_VSA_FN int pt_vsa_rect(uint32_t xx, uint32_t yy, int x, int y) {
 PT_VSA_FN int pt_vsa_owns_line(uint32_t sli, int y) {
     return !(sli & (1u << 26)) || (((unsigned)y & (sli & 255)) == ((sli >> 8) & 255));
 }
+/* The row of a chip's memory that holds row `row` of a buffer (sliCtrl, Napalm 8.76): in SLI a chip stores only its own
+ * lines, one band under the other - bits 23:16 of the row stay, the bits above move down by bits 25:24. */
+PT_VSA_FN unsigned pt_vsa_sli_row(uint32_t sli, unsigned row) {
+    unsigned keep = (sli >> 16) & 255;
+    return sli & (1u << 26) ? ((row >> ((sli >> 24) & 3)) & ~keep) + (row & keep) : row;
+}
 PT_VSA_FN int pt_vsa_second_clip(PT_VSA_IN(PtVsaState) s, int x, int y) {
     return !(s->clip_x1 >> 31) || (pt_vsa_rect(s->clip_x1, s->clip_y1, x, y) != (int)(s->clip_y1 >> 31));
 }
@@ -368,6 +374,8 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_pixel(PT_VSA_IN(PtVsaState) s, int x, int y, ui
         return out;
     if (!pt_vsa_second_clip(s, x, y) || !pt_vsa_owns_line(s->sli, y))
         return out;
+    /* The guard band (renderMode bit 21). Napalm 8.45 asks for its left and right edges on even pixels; 3dfx's Glide
+     * for Mac OS 9 sets the left one to 1 under 4-sample anti-aliasing (b6-135e): taken as written. */
     if (!lfb && (s->render & (1u << 21)) && !pt_vsa_rect(s->clip_x1, s->clip_y1, x, y))
         return out;
     if (x < 0 || y < 0 || x >= 4096 || y >= 4096)
@@ -385,8 +393,13 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_pixel(PT_VSA_IN(PtVsaState) s, int x, int y, ui
     }
     out.flags |= PT_VSA_PX_LIVE;
     unsigned n = pt_vsa_bytes(s->render), dz = rm == 2 ? 0xffffff : 65535, wz = pt_vsa_w16(w), depth = fbz & 8 ? wz : z;
-    if ((fbz & 8) && (fbz & (1u << 21)))
-        depth = pt_vsa_w16((int64_t)z << 16);
+    if (fbz & 8) {
+        if (fbz & (1u << 21))
+            depth = pt_vsa_w16((int64_t)z << (rm == 2 ? 8 : 16));
+        /* Approximate W24 by expanding W16 before bias and compare. Fog still uses W16. */
+        if (rm == 2)
+            depth = (depth << 8) | (depth >> 8);
+    }
     if (fbz & (1u << 16)) {
         unsigned bias = s->za & dz;
         int sb = bias & (dz / 2 + 1) ? (int)bias - (int)dz - 1 : (int)bias;
@@ -1159,7 +1172,9 @@ PT_VSA_FN PtVsaPixel pt_vsa_pipe_triangle(PT_VSA_IN(PtVsaTri) t, PT_VSA_IN(PtVsa
     return p;
 }
 /* What a state needs that only the walk on the CPU has: 0 when the pipeline can run per pixel in any order. A
- * stipple register that rotates pixel by pixel while it masks, the two passes of AA and the line mapping of SLI;
+ * stipple register that rotates pixel by pixel while it masks and the two passes of AA; PT_VSA_CPU_SLI: a line
+ * mapping that puts two of the chip's lines into one row of its memory (vsa100_gpu.c finds it; the lines of SLI
+ * proper are skipped by the pipeline and lie apart in the memory, pt_vsa_sli_row);
  * PT_VSA_CPU_TEXTURE: a textured triangle the sampler may refuse a pixel of, or one whose texels lie in the pixels
  * it draws (vsa100_gpu.c finds those); PT_VSA_CPU_RANGE: a triangle outside the buffers. */
 enum {
@@ -1175,8 +1190,6 @@ PT_VSA_FN unsigned pt_vsa_pipe_cpu(PT_VSA_IN(PtVsaState) s) {
         return PT_VSA_CPU_STIPPLE;
     if (s->aa & (1u << 28))
         return PT_VSA_CPU_AA;
-    if (s->sli & (1u << 26))
-        return PT_VSA_CPU_SLI;
     return 0;
 }
 /* FASTFILL at a pixel (Napalm 8.26): colour1 and zaColor - and the stencil's reference - into the words of the buffers

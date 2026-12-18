@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+cmake_minimum_required(VERSION 3.9)
+project(AntiochusC C)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "RetroPPC")
+    message(FATAL_ERROR "RetroPPC required")
+endif()
+add_application(AntiochusC main.c size.r CREATOR AnC1)
+target_compile_options(AntiochusC PRIVATE -std=gnu99 -O2 -Wall -Wextra -Werror -mcpu=750 -fno-fast-math -ffp-contract=off)
+target_link_libraries(AntiochusC m)
+if(EXCEPTION_PROBE)
+    target_compile_definitions(AntiochusC PRIVATE EXCEPTION_PROBE=1)
+endif()

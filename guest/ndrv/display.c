@@ -22,7 +22,8 @@
  *   - VSLPrepareCursorForHardwareCursor converts to colour encodings, one per entry of the cursor's colour table
  *     (up to 256; with none, as IOFramebuffer takes it, it refuses every cursor), and returns their colours: the
  *     driver turns them into the ARGB pixels the engine shows;
- *   - one more mode, the Mac's own screen (the engine tells its size), which may be larger than the boot mode;
+ *   - one more mode, the Mac's own screen (the engine tells its size), which may be larger than the boot mode; for
+ *     Mac OS X the other display profile's mode (a window's for a full screen, a full screen's for a window: GitHub #17);
  *   - the engine keeps 8 and 16 bits in the card's other aperture, so the framebuffer's address depends on the depth,
  *     and the ROM (disassembled) takes it two ways. The startup code sets depth mode 128 and makes cscSetMode's
  *     csBaseAddr the screen's base. QuickDraw's InitGDevice builds the PixMap before it sets a depth: its base is
@@ -38,13 +39,12 @@ enum {
     BAD_ARGUMENT = -50, /* paramErr */
     CONTROL_ERR = -17,
     STATUS_ERR = -18,
-    HOST_MODE = 118, /* the Mac's screen */
-    LAST_MODE = 118,
 #else
     UNSUPPORTED = (int)0xe00002c7,
     BAD_ARGUMENT = (int)0xe00002c2,
-    LAST_MODE = 117,
 #endif
+    HOST_MODE = 118, /* the size the engine tells (PT_HOST_SCREEN): the Mac's screen, the other profile's mode */
+    LAST_MODE = 118,
     BOOT_MODE = 100,
     DEPTH8 = 128,
     DEPTH32 = 130
@@ -80,8 +80,8 @@ struct Data {
     u32 mmio; /* 20036 logical address of the registers (BAR 0x18), 0 until found */
     u32 isr[2]; /* 20040 the interrupt handler's TVector: isr_entry, this data section */
     u32 ist[6]; /* 20048 driver-ist: the interrupt set member records (set, member), the first one is ours */
+    u32 host; /* 20072 HOST_MODE's size, width << 16 | height; 0 when the engine does not tell */
 #ifdef CLASSIC
-    u32 host; /* the Mac's screen, width << 16 | height; 0 when the engine does not tell */
     u32 delta; /* the framebuffer of 8 and 16 bits lies this far from the one of 32 bits */
     u32 opened; /* the Time Manager task is installed */
     u32 running; /* open: the task primes itself again */
@@ -105,7 +105,7 @@ _Static_assert(__builtin_offsetof(struct Data, prepare) == 136 && __builtin_offs
                        __builtin_offsetof(struct Data, name) == 160 && __builtin_offsetof(struct Data, hw) == 220 &&
                        __builtin_offsetof(struct Data, entry) == 320 && __builtin_offsetof(struct Data, image) == 400 &&
                        __builtin_offsetof(struct Data, gamma) == 17820 &&
-                       sizeof(struct Data) == 17820 + 1024 + 780 + 4 + 64 + 320 + 20 + 40,
+                       sizeof(struct Data) == 17820 + 1024 + 780 + 4 + 64 + 320 + 20 + 40 + 4,
                "mkpef.py layout");
 #endif
 
@@ -239,23 +239,19 @@ static int mode_size(const struct Data *d, u32 mode, u32 *w, u32 *h) {
     case 117: /* 16:9, UHD */
         size = 3840 << 16 | 2160;
         break;
-#ifdef CLASSIC
     case HOST_MODE: /* a size the engine takes: at least 320x200, a width of whole 8-pixel CRTC units */
         *w = d->host >> 16;
         *h = d->host & 0xffff;
         return *w >= 320 && *h >= 200 && !(*w & 7) && (*w != d->geo[2] || *h != d->geo[3]);
-#endif
     default:
         return 0;
     }
     *w = size >> 16;
     *h = size & 0xffff;
-#ifdef CLASSIC
-    u32 hw, hh; /* up to the larger of the boot mode and the Mac's screen, and neither of them */
+    u32 hw, hh; /* up to the larger of the boot mode and HOST_MODE, and neither of them */
     if (mode_size(d, HOST_MODE, &hw, &hh))
         return *w <= (hw > d->geo[2] ? hw : d->geo[2]) && *h <= (hh > d->geo[3] ? hh : d->geo[3]) &&
                (*w != hw || *h != hh) && (*w != d->geo[2] || *h != d->geo[3]);
-#endif
     return *w <= d->geo[2] && *h <= d->geo[3] && (*w < d->geo[2] || *h < d->geo[3]);
 }
 /* Bits per pixel of a depth mode (128, 129, 130); 0 for any other. */
@@ -927,6 +923,7 @@ int ndrv_io(u32 space, u32 id, u8 *contents, u32 code, u32 kind, struct Data *d)
     (void)kind;
     switch (code) {
     case 0:
+        d->host = host(6, 0, 0, 0); /* HOST_MODE's size; an engine without the call answers 1, no size (mode_size) */
         vbl_open(d);
         return 0; /* open */
     case 1:

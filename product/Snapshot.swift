@@ -71,21 +71,23 @@ func productSnapshot(_ directory: String) throws {
     func row(_ i: Installation, _ state: String, running: Bool = false) -> RowModel {
         RowModel(
             guest: Guest(i.installerIdentity), name: i.name,
-            system: "\(Art.fullName(i.installerIdentity)) (\(i.installerIdentity.build))", state: state, running: running)
+            system: Art.systemLabel(i.installerIdentity), state: state, running: running)
     }
     func pane(_ i: Installation, running: Bool) -> StageModel {
         let s = i.installerIdentity.system
+        let cpu = cpus.first { $0.id == i.cpu }?.name ?? i.cpu
+        let card = gpuChoices(i, all: true).first { $0.id == i.card }?.name ?? i.card
         return StageModel(
-            guest: Guest(i.installerIdentity), status: running ? "Running for 12 minutes" : "Ready", name: i.name,
-            system: "\(Art.fullName(i.installerIdentity)) (\(i.installerIdentity.build))",
-            specs: "PowerPC G4 7447A · 2 GB memory · \(i.diskGiB) GB disk",
-            note: running ? "To stop, shut down from \(s)’s Apple menu." : "",
-            primary: running ? "Show \(s)’s Window" : "Start \(s)", primaryEnabled: true, actionsEnabled: !running, busy: false)
+            guest: Guest(i.installerIdentity), status: running ? PTMinutes(12) : PT("Ready"), name: i.name,
+            system: Art.systemLabel(i.installerIdentity),
+            specs: PT("PowerPC %@ · %@ · %@ memory · %@ GB disk", cpu, card, i.ram < 1024 ? PT("%@ MB", i.ram) : PT("%@ GB", i.ram / 1024), i.diskGiB),
+            note: running ? PT("To stop, shut down from %@’s Apple menu.", s) : "",
+            primary: running ? PT("Show %@’s Window", s) : PT("Start %@", s), primaryEnabled: true, actionsEnabled: !running, busy: false)
     }
     let empty = StageModel(
-        guest: nil, status: "Welcome", name: "No machines yet", system: "",
-        specs: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto this window, or choose New Machine…", note: "",
-        primary: "New Machine…", primaryEnabled: true, actionsEnabled: false, busy: false)
+        guest: nil, status: PT("Welcome"), name: PT("No machines yet"), system: "",
+        specs: PT("Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto this window, or choose New Machine…"), note: "",
+        primary: PT("New Machine…"), primaryEnabled: true, actionsEnabled: false, busy: false)
     var written = 0, list = ""
     for dark in [false, true] {
         for opaque in [false, true] {
@@ -123,30 +125,30 @@ func productSnapshot(_ directory: String) throws {
             ui.stage.dropTarget = false
             let form = NewMachineForm()
             form.window.appearance = look
-            form.chosen.stringValue = "\(Art.fullName(tiger.installerIdentity)) (\(tiger.installerIdentity.build)) for PowerPC · Tiger.iso"
+            form.chosen.stringValue = PT("%@ (%@) for PowerPC · %@", Art.fullName(tiger.installerIdentity), tiger.installerIdentity.build, "Tiger.iso")
             form.slider.doubleValue = 40
             try write("3-new-machine-disk-size", sheet: form.window.contentView)
-            let rows = [row(ready, "Stopped"), row(leopard, "Running", running: true)]
+            let rows = [row(ready, PT("Stopped")), row(leopard, PT("Running"), running: true)]
             ui.sidebar.set(rows, selected: 0)
             ui.stage.show(pane(ready, running: false))
-            ui.setPrimary("Start Tiger", showsWindow: false)
+            ui.setPrimary(PT("Start %@", "Tiger"), showsWindow: false)
             try write("4-list-tiger-selected")
             list = ui.sidebar.geometry
             ui.sidebar.set(rows, selected: 1)
             ui.stage.show(pane(leopard, running: true))
-            ui.setPrimary("Show Leopard’s Window", showsWindow: true)
+            ui.setPrimary(PT("Show %@’s Window", "Leopard"), showsWindow: true)
             try write("5-list-leopard-running")
-            ui.sidebar.set([row(ready, "Stopped"), row(leopard, "Stopped")], selected: 1)
+            ui.sidebar.set([row(ready, PT("Stopped")), row(leopard, PT("Stopped"))], selected: 1)
             ui.stage.show(pane(leopard, running: false))
-            ui.setPrimary("Start Leopard", showsWindow: false)
+            ui.setPrimary(PT("Start %@", "Leopard"), showsWindow: false)
             try write("6-leopard-stopped")
             var installing = tiger
-            installing.name = "Tiger (new)"
-            ui.sidebar.set([row(ready, "Stopped"), row(installing, "Installing: step 1 of 3")], selected: 1)
+            installing.name = "Tiger 2"
+            ui.sidebar.set([row(ready, PT("Stopped")), row(installing, PT("Installing: step 1 of 3"))], selected: 1)
             var m = pane(installing, running: false)
-            m.status = "Installation not finished"
-            m.primary = "Continue Installation"
-            m.note = "Installation paused. Continue Installation resumes it."
+            m.status = PT("Installation not finished")
+            m.primary = PT("Continue Installation")
+            m.note = PT("Installation paused. Continue Installation resumes it.")
             ui.stage.show(m)
             ui.setPrimary(m.primary, showsWindow: false)
             try write("7-tiger-installing")
@@ -159,15 +161,33 @@ func productSnapshot(_ directory: String) throws {
             for (version, build) in [("10.3.9", "7W98"), ("10.2.8", "6R73"), ("9.2.2", "Mac OS 9.2.2")] {
                 var i = Installation(installer: "/CD.iso", installerIdentity: InstallerIdentity(version: version, build: build))
                 i.name = i.installerIdentity.system
+                i.cpu = i.installerIdentity.classic ? "7455" : "7400"
+                i.ram = i.installerIdentity.classic ? 512 : 1024
                 i.phase = .ready
-                ui.sidebar.set([row(ready, "Stopped"), row(leopard, "Stopped"), row(i, "Stopped")], selected: 2)
+                ui.sidebar.set([row(ready, PT("Stopped")), row(leopard, PT("Stopped")), row(i, PT("Stopped"))], selected: 2)
                 ui.stage.show(pane(i, running: false))
-                ui.setPrimary("Start \(i.name)", showsWindow: false)
+                ui.setPrimary(PT("Start %@", i.name), showsWindow: false)
                 try write("9-" + i.name.lowercased().replacingOccurrences(of: " ", with: "-"))
             }
+            /* A machine without a system (owner 14.12): its sheet, then its pane - Ptolemy's emblem, no support said */
+            let bareForm = BareMachineForm()
+            bareForm.window.appearance = look
+            bareForm.cd = URL(fileURLWithPath: "/morphos-3.22.iso")
+            try write("9-bare-machine-sheet", sheet: bareForm.window.contentView)
+            var bare = bareForm.item
+            bare.name = "MorphOS"
+            var bm = pane(bare, running: false)
+            bm.specs = PT("PowerPC %@ · %@ · %@ memory · %@ GB disk", "G4 7447A", "ATI Radeon 9700", PT("%@ GB", 1), 16)
+            bm.note = PT("Experimental: Ptolemy does not support systems started this way.")
+            bm.shared = PT("Nothing: no Ptolemy Tools")
+            bm.network = PT("On · Web gateway off")
+            ui.sidebar.set([row(ready, PT("Stopped")), row(bare, PT("Stopped"))], selected: 1)
+            ui.stage.show(bm)
+            ui.setPrimary(PT("Start %@", "PtolemyBIOS"), showsWindow: false)
+            try write("9-bare-machine")
             /* About Ptolemy, then a click on its icon: the puzzle. Its window is moved off screen as soon as it shows. */
-            (NSClassFromString("PTAboutView") as AnyObject?)?.perform(NSSelectorFromString("showPtolemy:"), with: "1.0 beta 6 · dev1")
-            guard let about = NSApp.windows.first(where: { $0.title == "About Ptolemy" }), let view = about.contentView else {
+            (NSClassFromString("PTAboutView") as AnyObject?)?.perform(NSSelectorFromString("showPtolemy:"), with: "1.0 RC dev1")
+            guard let about = NSApp.windows.first(where: { $0.title == PT("About Ptolemy") }), let view = about.contentView else {
                 throw InstallError("No About window (guest/agent/about.h not linked)")
             }
             about.setFrameOrigin(NSPoint(x: -30000, y: -29000))

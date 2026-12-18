@@ -109,6 +109,8 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
     PYTHONDONTWRITEBYTECODE=1 python3 tools/check_S4.py
     clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/pointer-math.c -o build/test-pointer-math
     ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-pointer-math
+    clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/gamma-target.c -o build/test-gamma-target
+    ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-gamma-target
     clang -std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/pointer-tools.c src/agent.c src/export.c "$P/diagnostics.c" -pthread -o build/test-pointer-tools
     ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-pointer-tools
     # The video calls of the agent's hypercall on a made-up guest (pages, limits, sessions, queue), then the sessions

@@ -394,6 +394,43 @@ static int host_word(PtVsa100 *v, uint32_t data) {
     }
     return 1;
 }
+/* The bytes of the memory the pixels of columns x0..x1 of rows y0..y1 of the destination lie in (address()), n bytes
+ * a pixel; 0 where they are not in one piece of the memory. */
+static int reach(const uint32_t *r, unsigned n, int x0, int y0, int x1, int y1, uint32_t *lo, uint32_t *hi) {
+    unsigned tile = r[DB] >> 31, first = (unsigned)x0 * n, last = (unsigned)x1 * n + n - 1;
+    if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0)
+        return 0;
+    uint64_t from = address(r[DB], r[DF], tile ? first & ~127u : first, tile ? (unsigned)y0 & ~31u : (unsigned)y0);
+    uint64_t to = address(r[DB], r[DF], tile ? last | 127 : last, tile ? (unsigned)y1 | 31 : (unsigned)y1) + 1;
+    *lo = (uint32_t)from;
+    *hi = (uint32_t)to;
+    return from < to && to <= PT_VSA_RAM;
+}
+/* What a rectangle fill (op 5) or a host blit (3, 4) writes, its rectangle inside the clip rectangle, is all of the
+ * memory the operation touches: the batches that hold other bytes go on. A fill that only stores its colour - the
+ * source copied, no pattern bit left out, no key, no 1555 mask, no wait - goes among the batch's records where the
+ * batches take it (pt_vsa100_gpu_words): 1, it is done. Any other operation has the batches drawn first. */
+static int batches(PtVsa100 *v, unsigned op) {
+    uint32_t *r = v->r2, cmd = r[CMD], lo, hi;
+    unsigned n = bytes(fmt(r[DF])), clip = cmd & (1u << 23) ? CL1 : CL0, w = xsize(r[DS]), h = ysize(r[DS]);
+    int up = op != 5 && (cmd & (1u << 15)), x0 = coord(r[DXY]), y0 = coord(r[DXY] >> 16) - (up ? (int)h - 1 : 0);
+    int x1 = x0 + (int)w - 1, y1 = y0 + (int)h - 1, cx = (int)(r[clip + 1] & 4095),
+        cy = (int)(r[clip + 1] >> 16 & 4095);
+    x0 = x0 < (int)(r[clip] & 4095) ? (int)(r[clip] & 4095) : x0;
+    y0 = y0 < (int)(r[clip] >> 16 & 4095) ? (int)(r[clip] >> 16 & 4095) : y0;
+    x1 = x1 < cx ? x1 : cx - 1;
+    y1 = y1 < cy ? y1 : cy - 1;
+    if ((op != 3 && op != 4 && op != 5) || !n || !reach(r, n, x0, y0, x1, y1, &lo, &hi)) {
+        pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_2D);
+        return 0;
+    }
+    if (op == 5 && cmd >> 24 == 0xcc && !(cmd & (1u << 16)) && !(r[EXTRA] & (2 | 4 | 1u << 28)) &&
+        pt_vsa100_gpu_words(v, r[DB] & 0x3ffffff, r[DB] >> 31 ? 0x8000 | (r[DF] & 127) : r[DF] & 0x3fff, n, x0, y0, x1,
+                            y1, r[FG]))
+        return 1;
+    pt_vsa100_gpu_touch_for(v, lo, hi - lo, PT_VSA_FLUSH_2D);
+    return 0;
+}
 /* A 2D register access: the registers as written, and the side effects - a command's start, launch area words, host
  * blit data. dram_port: through I/O register 30h. */
 static int access_2d(PtVsa100 *v, uint32_t off, unsigned size, int write, uint32_t *value, int dram_port) {
@@ -444,9 +481,15 @@ static int access_2d(PtVsa100 *v, uint32_t off, unsigned size, int write, uint32
     }
     if (!op)
         return 1;
-    /* An operation reads or writes the memory: the batch first. Any 2D write drew it, colours and coordinates too -
-     * Unreal's flyby spent 60 % of the vCPU in draws waiting for the GPU, nearly all from here (b6-027b sample). */
-    pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_2D);
+    /* An operation reads or writes the memory: the batches that hold its bytes are drawn first, and a fill that only
+     * stores a word goes among the batch's records (batches). Drawing every batch here cost Unreal's flyby 60 % of the
+     * vCPU (b6-027b sample) and Unreal Tournament in SLI 41 % (b6-135s). */
+    if (launch && op == 5)
+        r[DXY] = data;
+    if (batches(v, op)) {
+        advance(r);
+        return 1;
+    }
     unsigned sf = fmt(r[SF]);
     /* The 1555 path is a post-ROP write mask. Conversion and key comparison lack a 1555 encoding. */
     if (op <= 8 && (r[EXTRA] & (1u << 28)) &&
@@ -461,7 +504,7 @@ static int access_2d(PtVsa100 *v, uint32_t off, unsigned size, int write, uint32
             v->blt.wait_retrace = v->retraces;
             v->blt.wait_vblank = 1;
         }
-        if (v->retraces == v->blt.wait_retrace)
+        if (v->retraces == v->blt.wait_retrace && pt_vsa100_retracing(v)) /* no retrace will come: not waited for */
             return PT_VSA_WAIT;
         v->blt.wait_vblank = 0;
     }

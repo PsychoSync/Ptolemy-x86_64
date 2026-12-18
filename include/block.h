@@ -63,11 +63,11 @@ int pt_block_submit(PtBlock *, const PtBlockRequest *);
  * completion may already be queued behind the briefly contended mutex.
  * Result.error is a positive errno. Caller owns submit/take/close sequencing. */
 int pt_block_take(PtBlock *, PtBlockRequest *);
-/* Drain and join, discarding untaken results (not an implicit FLUSH CACHE).
+/* Drain and join, discarding untaken results. Flush a writable sparse bundle.
  * Stop submissions first; event and buffers must remain alive.
  * Reset cannot undo a write already issued to the host. Do not reuse its
  * buffer just because the controller generation has changed.
- * Returns 0, or for an overlay: the errno of a failed save (nothing is
+ * Returns 0, a bundle sync error, or for an overlay: the errno of a failed save (nothing is
  * published), else ENOSPC if a write was refused by the page budget. */
 int pt_block_close(PtBlock *);
 #endif

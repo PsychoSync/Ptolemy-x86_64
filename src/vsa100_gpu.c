@@ -15,6 +15,11 @@ _Static_assert(sizeof(PtVsaTri) == 328 && sizeof(PtVsaState) == 408 && sizeof(Pt
                "the records of a batch and the card's memory are shared with the GPU");
 typedef struct {
     uint32_t base, stride; /* the registers */
+    /* SLI (sliCtrl): the chip draws its own lines only, and its memory holds them row under row (pt_vsa_sli_row).
+     * The copies stay whole pictures - a pixel of row y at row y - and the rows of the other chip's lines in them are
+     * never drawn, read or written back. top: the line of buffer row 0 when the origin is at the bottom, else -1. */
+    uint32_t sli;
+    int top;
     unsigned width, rows; /* the pixels a row holds before it runs into the next, the rows inside the memory */
     unsigned used, lo, hi; /* by the batch: the bytes of the memory its pixels lie in */
     PtVsaBox box; /* the pixels of the triangles that use the buffer: columns and buffer rows */
@@ -49,15 +54,65 @@ struct PtVsaGpu {
     unsigned flight_turns; /* a triangle of the batches since the sync steps the stipple register */
     Texels flight; /* the texels they read */
     uint32_t add[PT_VSA_ADDS]; /* their counters */
+    uint32_t apart_sli; /* the last line mapping asked about (rows_apart) and the answer */
+    int apart_top, apart_is;
+    /* AA (aaCtrl bit 28): a triangle is drawn twice, the second time into the secondary buffers. Those passes collect
+     * in batches of their own, drawn by a backend of their own into copies of their own - `second`, made by `make`
+     * at the first such triangle. The two draw other bytes of the memory and add to the same counters, so the order
+     * between them does not show; where one reads what the other draws, the other is drawn first (yields). */
+    struct PtVsaGpu *second, *first; /* of the first: the second's; of the second: the first's */
+    int (*make)(PtVsaGpuBackend *);
+    int two; /* AA's second pass in batches (pt_vsa100_gpu_second) */
 };
 static int resides(const struct PtVsaGpu *g) {
     return !g->backend.draw || g->backend.submit;
 }
 
+/* Whether the chip draws buffer row y. */
+static int owned(const Buffer *b, int y) {
+    return pt_vsa_owns_line(b->sli, b->top < 0 ? y : b->top - y);
+}
+/* The line mapping of a state as the buffers have it. */
+static void lines(Buffer *b, const PtVsaState *s) {
+    b->sli = s->sli & (1u << 26) ? s->sli & 0x7ffffff : 0;
+    b->top = b->sli && (s->fbz & (1u << 17)) ? (int)s->y_origin : -1;
+}
+/* Whether the rows the chip draws lie apart in its memory, in their order: then a copy's rows and the memory's are
+ * one to one. Not so for a mapping that is not SLI's (a mask that does not match the bits dropped, an origin that
+ * turns the bands over unevenly): two lines share a row, each pixel reads what the other line wrote - the walk's. */
+static int rows_apart(struct PtVsaGpu *g, const Buffer *b) {
+    if (!b->sli)
+        return 1;
+    if (g->apart_sli != b->sli || g->apart_top != b->top) {
+        int last = -1, ok = 1;
+        for (int y = 0; y <= (b->top < 0 ? 4095 : b->top) && ok; y++)
+            if (owned(b, y)) {
+                ok = (int)pt_vsa_sli_row(b->sli, (unsigned)y) > last;
+                last = (int)pt_vsa_sli_row(b->sli, (unsigned)y);
+            }
+        g->apart_sli = b->sli;
+        g->apart_top = b->top;
+        g->apart_is = ok;
+    }
+    return g->apart_is;
+}
+/* The first and the last of rows y0..y1 the chip draws; 0: none. */
+static int span(const Buffer *b, int *y0, int *y1) {
+    while (*y0 <= *y1 && !owned(b, *y0))
+        ++*y0;
+    while (*y1 >= *y0 && !owned(b, *y1))
+        --*y1;
+    return *y0 <= *y1;
+}
+/* A stride register as the addresses read it (pt_vsa_addr). */
+static uint32_t pitch(uint32_t stride) {
+    return stride & 0x8000 ? 0x8000 | (stride & 127) : stride & 0x3ff0;
+}
 /* A register pair as a buffer: its width in pixels and the rows that lie wholly inside the memory. */
-static void describe(Buffer *b, uint32_t base, uint32_t stride, unsigned n) {
+static void describe(Buffer *b, uint32_t base, uint32_t stride, unsigned n, const PtVsaState *s) {
     uint32_t at = base & 0x3fffff0, left = PT_VSA_RAM - at;
     *b = (Buffer){.base = base, .stride = stride};
+    lines(b, s);
     if (stride & 0x8000) {
         unsigned tiles = stride & 127;
         b->width = tiles * 128 / n;
@@ -83,8 +138,14 @@ static PtVsaBox join(PtVsaBox a, PtVsaBox b) {
 static void include(Buffer *b, PtVsaBox box, unsigned n) {
     b->box = b->used ? join(b->box, box) : box;
     b->used = 1;
-    /* the bytes from the first row of the box (of its tiles) to the end of the last */
-    unsigned at = b->base & 0x3fffff0, y0 = (unsigned)b->box.y0, y1 = (unsigned)b->box.y1;
+    /* the bytes from the first row of the box (of its tiles) to the end of the last - of the rows the chip draws */
+    unsigned at = b->base & 0x3fffff0;
+    int first = b->box.y0, last = b->box.y1;
+    if (!span(b, &first, &last)) {
+        b->lo = b->hi = at; /* none of them: no byte */
+        return;
+    }
+    unsigned y0 = pt_vsa_sli_row(b->sli, (unsigned)first), y1 = pt_vsa_sli_row(b->sli, (unsigned)last);
     if (b->stride & 0x8000) {
         unsigned band = (b->stride & 127) * 4096;
         b->lo = at + y0 / 32 * band;
@@ -98,9 +159,9 @@ static void include(Buffer *b, PtVsaBox box, unsigned n) {
 static void transfer_box(PtVsa100 *v, const Buffer *b, PtVsaBox box, unsigned n, uint8_t *linear, unsigned width,
                          int to_card) {
     for (int y = box.y0; y <= box.y1; y++)
-        for (int x = box.x0; x <= box.x1;) {
+        for (int x = box.x0; x <= box.x1 && owned(b, y);) {
             unsigned at = 0, run = (unsigned)(box.x1 - x + 1);
-            pt_vsa_addr(b->base, b->stride, n, 0, x, y, &at);
+            pt_vsa_addr(b->base, b->stride, n, b->sli, x, y, &at);
             if (b->stride & 0x8000) {
                 unsigned room = (128 - (unsigned)x * n % 128) / n;
                 run = run < room ? run : room;
@@ -169,6 +230,34 @@ static void settle(struct PtVsaGpu *g) {
     g->pending = 0;
 }
 /* The batches submitted done, their counters in the registers and the resident pixels back in the card's memory. */
+static void flush_one(PtVsa100 *v, struct PtVsaGpu *g, unsigned why);
+static void gpu_sync(PtVsa100 *v, struct PtVsaGpu *g);
+static int overlap(Texels t, uint32_t lo, uint32_t hi);
+static int sampled(const struct PtVsaGpu *g, uint32_t lo, uint32_t hi);
+/* The bytes of the memory context g has pixels of buffer i for that are not in the memory yet, or is to have: the
+ * open batch's and the resident copy's - the copy grows into the box around both (bring). */
+static int holds(const struct PtVsaGpu *g, unsigned i, uint32_t *lo, uint32_t *hi) {
+    const Buffer *b = &g->buffer[i], *r = &g->res[i];
+    int batch = g->tris && b->used, copy = g->resident && r->used;
+    *lo = batch && (!copy || b->lo < r->lo) ? b->lo : r->lo;
+    *hi = batch && (!copy || b->hi > r->hi) ? b->hi : r->hi;
+    return batch || copy;
+}
+/* The two passes of AA are two contexts, each with batches and copies of its own. Before context g reads texels from
+ * bytes lo..hi-1 of the memory, or (writes) comes to hold them: what the other context holds there is drawn and in
+ * the memory, and so are its batches that read texels there. The contexts never hold the same bytes. */
+static void yields(PtVsa100 *v, struct PtVsaGpu *g, uint32_t lo, uint32_t hi, int writes) {
+    struct PtVsaGpu *o = g->first ? g->first : g->second;
+    if (!o || lo >= hi)
+        return;
+    int due = writes && ((o->tris && sampled(o, lo, hi)) || (o->pending && overlap(o->flight, lo, hi)));
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t from, to;
+        due |= holds(o, i, &from, &to) && lo < to && hi > from;
+    }
+    if (due)
+        flush_one(v, o, PT_VSA_FLUSH_CHANGE);
+}
 static void gpu_sync(PtVsa100 *v, struct PtVsaGpu *g) {
     settle(g);
     if (g->resident) {
@@ -184,8 +273,9 @@ static void gpu_sync(PtVsa100 *v, struct PtVsaGpu *g) {
     g->flight_turns = 0;
 }
 void pt_vsa100_gpu_sync(PtVsa100 *v) {
-    if (v->gpu && resides(v->gpu))
-        gpu_sync(v, v->gpu);
+    for (struct PtVsaGpu *g = v->gpu; g; g = g->second)
+        if (resides(g))
+            gpu_sync(v, g);
 }
 static int meets(const Buffer *a, const Buffer *b) {
     return a->used && b->used && a->lo < b->hi && b->lo < a->hi;
@@ -216,7 +306,8 @@ static void submit(PtVsa100 *v, struct PtVsaGpu *g, PtVsaBatch *batch) {
     for (unsigned i = 0; i < 2 && g->resident; i++) {
         const Buffer *b = &g->buffer[i], *r = &g->res[i];
         if (meets(b, &g->res[1 - i]) ||
-            (b->used && r->used && (b->base != r->base || b->stride != r->stride)))
+            (b->used && r->used &&
+             (b->base != r->base || b->stride != r->stride || b->sli != r->sli || b->top != r->top)))
             gpu_sync(v, g);
     }
     if (g->resident && (batch->width != g->res_width || batch->bytes != g->res_bytes || batch->rows > g->res_rows))
@@ -301,9 +392,10 @@ void pt_vsa100_gpu_flush(PtVsa100 *v) {
 /* The open batch drawn; but for a full batch and a swap (the display syncs at its period, vsa_present), the memory and
  * the counters whole again. */
 void pt_vsa100_gpu_flush_for(PtVsa100 *v, unsigned why) {
-    struct PtVsaGpu *g = v->gpu;
-    if (!g)
-        return;
+    for (struct PtVsaGpu *g = v->gpu; g; g = g->second)
+        flush_one(v, g, why);
+}
+static void flush_one(PtVsa100 *v, struct PtVsaGpu *g, unsigned why) {
     if (g->tris) {
         g->stats.flushes[why < PT_VSA_FLUSH_REASONS ? why : PT_VSA_FLUSH_OTHER]++;
         Buffer *c = &g->buffer[0], *a = &g->buffer[1];
@@ -414,18 +506,22 @@ static void tables(struct PtVsaGpu *g, const PtVsaTmuTable *const table[2], PtVs
 void pt_vsa100_gpu_touch(PtVsa100 *v, uint32_t address, unsigned bytes) {
     pt_vsa100_gpu_touch_for(v, address, bytes, PT_VSA_FLUSH_TOUCH);
 }
+static void touch_one(PtVsa100 *v, struct PtVsaGpu *g, uint32_t address, unsigned bytes, unsigned why);
 void pt_vsa100_gpu_touch_for(PtVsa100 *v, uint32_t address, unsigned bytes, unsigned why) {
-    struct PtVsaGpu *g = v->gpu;
-    if (!g || (!g->tris && !g->resident && !g->pending))
+    for (struct PtVsaGpu *g = v->gpu; g; g = g->second)
+        touch_one(v, g, address, bytes, why);
+}
+static void touch_one(PtVsa100 *v, struct PtVsaGpu *g, uint32_t address, unsigned bytes, unsigned why) {
+    if (!g->tris && !g->resident && !g->pending)
         return;
     uint32_t end = address + bytes;
     for (unsigned i = 0; i < 2 && g->tris; i++)
         if (g->buffer[i].used && address < g->buffer[i].hi && end > g->buffer[i].lo) {
-            pt_vsa100_gpu_flush_for(v, why);
+            flush_one(v, g, why);
             return;
         }
     if (g->tris && address < g->all.hi && end > g->all.lo && sampled(g, address, end)) {
-        pt_vsa100_gpu_flush_for(v, why);
+        flush_one(v, g, why);
         return;
     }
     /* pixels the copies hold for the card's memory, texels submitted batches have still to read */
@@ -435,18 +531,49 @@ void pt_vsa100_gpu_touch_for(PtVsa100 *v, uint32_t address, unsigned bytes, unsi
     if (due)
         gpu_sync(v, g);
 }
+/* Whether a batch drawn or to be drawn steps the stipple register: its value is not known before. */
+static int turning(const PtVsa100 *v) {
+    for (const struct PtVsaGpu *g = v->gpu; g; g = g->second)
+        if ((g->tris && g->turns) || g->flight_turns)
+            return 1;
+    return 0;
+}
 void pt_vsa100_gpu_stipple(PtVsa100 *v) {
-    if (v->gpu && ((v->gpu->tris && v->gpu->turns) || v->gpu->flight_turns))
+    if (turning(v))
         pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_STIPPLE);
 }
+/* The context of AA's second pass; NULL without a backend for it. */
+static struct PtVsaGpu *second(struct PtVsaGpu *g) {
+    if (!g->second && g->two) {
+        PtVsaGpuBackend backend = {0};
+        struct PtVsaGpu *o = !g->make || g->make(&backend) ? calloc(1, sizeof *o) : NULL;
+        if (o) {
+            o->backend = backend;
+            o->first = g;
+            g->second = o;
+        } else
+            g->two = 0; /* not asked again */
+    }
+    return g->second;
+}
 int pt_vsa_gpu_triangle(PtVsa100 *v, const PtVsaTri *t, const PtVsaState *s) {
-    struct PtVsaGpu *g = v->gpu;
+    struct PtVsaGpu *first = v->gpu, *g = first;
     if (!g)
         return 0;
     unsigned why = pt_vsa_pipe_cpu(s), n = pt_vsa_bytes(s->render);
+    /* AA: each pass into the batches of its own context, the second pass into the secondary buffers */
+    int pass = (int)v->raster.secondary_pass;
+    if (why == PT_VSA_CPU_AA && second(first)) {
+        why = 0;
+        g = pass ? first->second : first;
+    }
+    uint32_t base[2] = {pass ? v->raster.secondary[0] : v->r3[COLOR_BASE],
+                        pass ? v->raster.secondary[1] : v->r3[AUX_BASE]};
     Buffer now[2];
-    describe(&now[0], v->r3[COLOR_BASE], v->r3[COLOR_STRIDE], n);
-    describe(&now[1], v->r3[AUX_BASE], v->r3[AUX_STRIDE], n);
+    describe(&now[0], base[0], v->r3[COLOR_STRIDE], n, s);
+    describe(&now[1], base[1], v->r3[AUX_STRIDE], n, s);
+    if (!why && !rows_apart(g, &now[1]))
+        why = PT_VSA_CPU_SLI;
     PtVsaBox box = pt_vsa_tri_rows(t, s);
     /* A fill writes the stencil by its mask alone and reads no texels. One whose colour buffer is the aux buffer -
      * Glide clears the depth so, UT once a frame, and sets the colour buffer back before its triangles - is a fill
@@ -462,9 +589,12 @@ int pt_vsa_gpu_triangle(PtVsa100 *v, const PtVsaTri *t, const PtVsaState *s) {
      * command stream at the first one outside the memory, and a row wider than the buffer runs into the next */
     if (!why && (box.y0 < 0 || box.x1 >= 4096 || box.y1 >= 4096))
         why = PT_VSA_CPU_RANGE;
-    for (unsigned i = 0; i < 2 && !why; i++)
-        if (uses[i] && (box.x1 >= (int)now[i].width || box.y1 >= (int)now[i].rows))
+    for (unsigned i = 0; i < 2 && !why; i++) {
+        int first = box.y0, last = box.y1; /* the last row the chip draws is the lowest in its memory */
+        if (uses[i] && (box.x1 >= (int)now[i].width ||
+                        (span(&now[i], &first, &last) && pt_vsa_sli_row(now[i].sli, (unsigned)last) >= now[i].rows)))
             why = PT_VSA_CPU_RANGE;
+    }
     /* the bytes the triangle draws, and those its texels lie in: apart, or each pixel reads what the one before it
      * wrote, which only the walk does */
     Texels tex[2] = {{0, 0}, {0, 0}};
@@ -481,12 +611,18 @@ int pt_vsa_gpu_triangle(PtVsa100 *v, const PtVsaTri *t, const PtVsaState *s) {
         if (now[i].used && (overlap(tex[0], now[i].lo, now[i].hi) || overlap(tex[1], now[i].lo, now[i].hi)))
             why = PT_VSA_CPU_TEXTURE;
     if (why) {
-        g->stats.cpu[why]++;
+        first->stats.cpu[why]++;
         pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_WALK);
         return 0;
     }
     if (empty)
         return 1;
+    /* AA's other pass: its pixels where this triangle's texels lie, and its steps of the stipple register */
+    struct PtVsaGpu *other = g->first ? g->first : g->second;
+    yields(v, g, tex[0].lo, tex[0].hi, 0);
+    yields(v, g, tex[1].lo, tex[1].hi, 0);
+    if (other && (s->fbz & 4) && ((other->tris && other->turns) || other->flight_turns))
+        flush_one(v, other, PT_VSA_FLUSH_CHANGE);
     const PtVsaTmuTable *table[2] = {NULL, NULL};
     unsigned missing = 0;
     for (unsigned i = 0; textured && i <= pt_vsa_tex_first(s); i++)
@@ -509,19 +645,23 @@ int pt_vsa_gpu_triangle(PtVsa100 *v, const PtVsaTri *t, const PtVsaState *s) {
         if (g->res[i].used && (overlap(tex[0], g->res[i].lo, g->res[i].hi) || overlap(tex[1], g->res[i].lo, g->res[i].hi)))
             stale = 1;
     if (stale)
-        pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_CHANGE);
+        flush_one(v, g, PT_VSA_FLUSH_CHANGE);
     /* a stipple pattern is read from the register: the steps of the batch have to be in it */
     if (g->tris &&
         (g->bytes != n || (!g->open && (g->buffer[0].base != now[0].base || g->buffer[0].stride != now[0].stride)) ||
-         g->buffer[1].base != now[1].base || g->buffer[1].stride != now[1].stride || (g->turns && (s->fbz & 4)) ||
-         g->tables + missing > PT_VSA_BATCH_TABLES || !apart))
-        pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_CHANGE);
+         g->buffer[1].base != now[1].base || g->buffer[1].stride != now[1].stride || g->buffer[1].sli != now[1].sli ||
+         g->buffer[1].top != now[1].top || (g->turns && (s->fbz & 4)) || !apart))
+        flush_one(v, g, PT_VSA_FLUSH_CHANGE);
+    /* More palettes and NCC tables than a batch holds: the batch is full. It is drawn while the next one is gathered -
+     * nothing of it is waited for. (As a change it was a sync: a wait for the GPU in the middle of the frame.) */
+    if (g->tris && g->tables + missing > PT_VSA_BATCH_TABLES)
+        flush_one(v, g, PT_VSA_FLUSH_FULL);
     PtVsaState fresh = *s;
     fresh.stipple = v->r3[STIPPLE];
     tables(g, table, &fresh);
     int known = g->states && !memcmp(&g->state[g->states - 1], &fresh, sizeof fresh);
     if (g->tris == PT_VSA_BATCH_TRIS || (g->states == PT_VSA_BATCH_STATES && !known)) {
-        pt_vsa100_gpu_flush_for(v, PT_VSA_FLUSH_FULL);
+        flush_one(v, g, PT_VSA_FLUSH_FULL);
         fresh.stipple = v->r3[STIPPLE];
         tables(g, table, &fresh);
         known = 0;
@@ -529,11 +669,11 @@ int pt_vsa_gpu_triangle(PtVsa100 *v, const PtVsaTri *t, const PtVsaState *s) {
     if (!g->tris) {
         g->bytes = n;
         g->open = 1;
-        describe(&g->buffer[1], v->r3[AUX_BASE], v->r3[AUX_STRIDE], n);
+        describe(&g->buffer[1], base[1], v->r3[AUX_STRIDE], n, s);
     }
     if (g->open && !aux) {
         g->open = 0;
-        describe(&g->buffer[0], v->r3[COLOR_BASE], v->r3[COLOR_STRIDE], n);
+        describe(&g->buffer[0], base[0], v->r3[COLOR_STRIDE], n, s);
     }
     if (!known) {
         g->texels[g->states][0] = tex[0];
@@ -553,6 +693,60 @@ int pt_vsa_gpu_triangle(PtVsa100 *v, const PtVsaTri *t, const PtVsaState *s) {
     for (unsigned i = 0; i < 2; i++)
         if (uses[i])
             include(&g->buffer[i], box, n);
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t lo, hi;
+        if (holds(g, i, &lo, &hi))
+            yields(v, g, lo, hi, 1);
+    }
+    return 1;
+}
+/* Glide in SLI clears the colour and the depth with 2D fills before every frame's triangles. Done by the 2D code each
+ * was a sync of the batches, a walk over the memory on the CPU and the copy sent anew: 41 % of the vCPU thread in
+ * Unreal Tournament (b6-135s). Among the batch's records it is a fill (FASTFILL's record, nothing new for a backend)
+ * of the lines whose rows of the memory these are, its colour the one that packs into the word; the pixels a fill
+ * counts as drawn, which a 2D fill does not, are taken off the counter. */
+int pt_vsa100_gpu_words(PtVsa100 *v, uint32_t base, uint32_t stride, unsigned n, int x0, int y0, int x1, int y1,
+                        uint32_t word) {
+    struct PtVsaGpu *g = v->gpu;
+    const uint32_t *r = v->r3;
+    PtVsaState now, s = {0};
+    if (!g)
+        return 0;
+    pt_vsa_state(v, &now);
+    int aux = base == (r[AUX_BASE] & 0x3fffff0) && stride == pitch(r[AUX_STRIDE]);
+    if ((!aux && (base != (r[COLOR_BASE] & 0x3fffff0) || stride != pitch(r[COLOR_STRIDE]))) ||
+        n != pt_vsa_bytes(now.render))
+        return 0;
+    s.fbz = (now.fbz & (1u << 17)) | 512 | 1u << 12; /* the origin; the colour word; no step of the stipple */
+    /* every byte of a 32-bit word as it is; a 16-bit one from 5, 6 and 5 bits (pt_vsa_pack) */
+    s.render = n == 4 ? now.render | 15u << 17 : now.render & ~3u;
+    s.color1 = n == 4 ? word : (word & 31) << 3 | (word >> 5 & 63) << 10 | (word >> 11 & 31) << 19;
+    s.sli = now.sli;
+    s.y_origin = now.y_origin;
+    Buffer b;
+    describe(&b, r[aux ? AUX_BASE : COLOR_BASE], r[aux ? AUX_STRIDE : COLOR_STRIDE], n, &s);
+    /* the rows of the buffer whose rows of the memory are y0..y1: every one of these the row of a line the chip
+     * draws (two lines in one row: pt_vsa_gpu_triangle leaves it to the walk) */
+    int lo = 0, hi = 0, count = 0;
+    for (int row = 0; row < 4096; row++)
+        if (owned(&b, row)) {
+            int at = (int)pt_vsa_sli_row(b.sli, (unsigned)row);
+            lo = at == y0 ? row : lo;
+            hi = at == y1 ? row : hi;
+            count += at >= y0 && at <= y1;
+        }
+    if (count != y1 - y0 + 1 || x0 < 0 || x1 >= 4095)
+        return 0;
+    int top = s.fbz & (1u << 17) ? (int)s.y_origin - hi : lo, bottom = s.fbz & (1u << 17) ? (int)s.y_origin - lo : hi;
+    if (top < 0 || bottom >= 4095)
+        return 0;
+    s.clip_x = (uint32_t)x0 << 16 | (uint32_t)(x1 + 1);
+    s.clip_y = (uint32_t)top << 16 | (uint32_t)(bottom + 1);
+    PtVsaTri fill = {.flags = PT_VSA_TRI_FILL | (aux ? PT_VSA_TRI_AUX : 0)};
+    if (!pt_vsa_gpu_triangle(v, &fill, &s))
+        return 0;
+    /* a read of the counter draws the batch first (PT_VSA_FLUSH_READ): it never sees the pixels taken off alone */
+    v->r3[PIX_OUT] = (v->r3[PIX_OUT] - (uint32_t)(x1 - x0 + 1) * (uint32_t)count) & 0xffffff;
     return 1;
 }
 int pt_vsa100_gpu_attach(PtVsa100 *v, const PtVsaGpuBackend *backend) {
@@ -562,15 +756,33 @@ int pt_vsa100_gpu_attach(PtVsa100 *v, const PtVsaGpuBackend *backend) {
         v->gpu->backend = *backend;
     return v->gpu != NULL;
 }
+void pt_vsa100_gpu_second(PtVsa100 *v, int (*make)(PtVsaGpuBackend *)) {
+    if (v->gpu && !v->gpu->second) {
+        v->gpu->make = make;
+        v->gpu->two = 1;
+    }
+}
 void pt_vsa100_gpu_detach(PtVsa100 *v) {
     if (!v->gpu)
         return;
     pt_vsa100_gpu_flush(v); /* and synced */
-    free(v->gpu->own[0]);
-    free(v->gpu->own[1]);
-    free(v->gpu);
+    for (struct PtVsaGpu *g = v->gpu, *next; g; g = next) {
+        next = g->second;
+        free(g->own[0]);
+        free(g->own[1]);
+        free(g);
+    }
     v->gpu = NULL;
 }
 void pt_vsa100_gpu_stats(const PtVsa100 *v, PtVsaGpuStats *out) {
     *out = v->gpu ? v->gpu->stats : (PtVsaGpuStats){0};
+    const struct PtVsaGpu *o = v->gpu ? v->gpu->second : NULL;
+    if (!o)
+        return;
+    out->triangles += o->stats.triangles; /* the reasons for the walk are counted by the first */
+    out->batches += o->stats.batches;
+    out->cpu_batches += o->stats.cpu_batches;
+    out->textured += o->stats.textured;
+    for (unsigned k = 0; k < PT_VSA_FLUSH_REASONS; k++)
+        out->flushes[k] += o->stats.flushes[k];
 }

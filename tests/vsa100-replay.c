@@ -67,8 +67,10 @@ int main(int argc, char **argv) {
         if ((PT_VSA_GPU == 2 && !pt_vsa100_metal(&metal)) ||
             !pt_vsa100_gpu_attach(&chip[c], PT_VSA_GPU == 2 ? &metal : NULL))
             return 1;
+        pt_vsa100_gpu_second(&chip[c], PT_VSA_GPU == 2 ? pt_vsa100_metal : NULL);
     }
 #endif
+    chip[0].preview_filter4 = chip[1].preview_filter4 = 1; /* the overlay's 4-tap filter point-sampled, as the engine */
     pt_vsa100_boot_display(&chip[0]);
     unsigned long long writes = 0, steps = 0, frames = 0, differ = 0, short_service = 0;
     int type;

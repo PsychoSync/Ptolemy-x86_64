@@ -74,6 +74,9 @@ enum {
  * before leaves r6 as it was, and a call an engine does not know is an illegal instruction in the guest. The mark
  * says the engine knows PTA_CLASSIC_HOST; bit 0, that it has an agent, so HELLO and the rest are answered. */
 #define PTA_PROBE_TOOLS 0x50544300u
+/* PROBE's r7 (left as the caller had it by an engine of before, which r6 must not show: an older extension compares
+ * r6): this engine takes PTA_CLASSIC_POINTER. */
+#define PTA_PROBE_POINTER 0x50544350u
 #define PTA_CAP_INPUT 1u
 #define PTA_CAP_EXPORT 2u
 #define PTA_CAP_POINTER 4u
@@ -124,12 +127,16 @@ int pt_agent_hypercall(struct CPU *, uint32_t instruction, PtAgent *);
  * token. PULSE: r4 its count, once a second. TEXT: r4 0 a DebugStr, 1 a note of the extension; r5, r6 the characters
  * (Mac Roman, up to 255). ERROR: r4 the system error. HOST: -> r4 the host's clock as Mac OS keeps it (seconds since
  * 1904, local time). Answers 1 with a line for the host's log (empty: nothing to say), 0 when the call is not one of
- * these. The extension's agent (guest/tools-classic/agent.c) makes the agent's calls above as well. */
+ * these. The extension's agent (guest/tools-classic/agent.c) makes the agent's calls above as well.
+ * POINTER (only after PROBE's r7 said PTA_PROBE_POINTER; the engine answers it itself, pt_devices_classic_target):
+ * -> r4 h, r5 v, where the Mac's pointer is in Mac OS 9's global pixels, for the extension's own cursor device to
+ * move the cursor there; PTA_AGAIN while there is nowhere to go. */
 enum {
     PTA_CLASSIC_PULSE = 64,
     PTA_CLASSIC_TEXT,
     PTA_CLASSIC_ERROR,
-    PTA_CLASSIC_HOST
+    PTA_CLASSIC_HOST,
+    PTA_CLASSIC_POINTER
 };
 #define PTA_CLASSIC_LINE 320
 int pt_classic_hypercall(struct CPU *, uint32_t instruction, char line[PTA_CLASSIC_LINE]);

@@ -342,6 +342,18 @@ int pt_gui2d_write(PtGui2d *s, PtGui2dMemory m, unsigned reg, uint32_t v, PtGui2
     case 0x1590:
         s->src_xy = swap_xy(v);
         break;
+    case 0x1640: /* SC_LEFT */
+        s->clip_tl = (s->clip_tl & 0xffff0000u) | (v & 0x3fff);
+        break;
+    case 0x1644: /* SC_RIGHT */
+        s->clip_br = (s->clip_br & 0xffff0000u) | (v & 0x3fff);
+        break;
+    case 0x1648: /* SC_TOP */
+        s->clip_tl = (s->clip_tl & 0xffffu) | ((v & 0x3fff) << 16);
+        break;
+    case 0x164c: /* SC_BOTTOM */
+        s->clip_br = (s->clip_br & 0xffffu) | ((v & 0x3fff) << 16);
+        break;
     case 0x16ec:
         s->clip_tl = v;
         break;

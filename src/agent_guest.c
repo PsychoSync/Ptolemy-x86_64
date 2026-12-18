@@ -138,8 +138,10 @@ int pt_classic_hypercall(CPU *c, uint32_t instruction, char line[PTA_CLASSIC_LIN
         uint8_t b[255];
         uint32_t ea = c->gpr[5], n = c->gpr[6], physical[2], k = 0;
         int wr, bad = n > sizeof b || (uint64_t)ea + n > 0x100000000ull || !c->npreg || c->preg[0].base || !c->preg[0].host;
-        for (uint32_t at = ea; !bad && at < ea + n; at = (at | 4095) + 1, k++)
-            bad = pt_xlate(c, at, 0, (c->msr & MSR_PR) != 0, &physical[k], &wr) ||
+        /* F-01: 64-bit, a text ending at 2^32 has its pages checked too (the 32-bit end was 0: none were, and
+         * the copy below read through physical[] as the stack left it). */
+        for (uint64_t at = ea; !bad && at < (uint64_t)ea + n; at = (at | 4095) + 1, k++)
+            bad = pt_xlate(c, (uint32_t)at, 0, (c->msr & MSR_PR) != 0, &physical[k], &wr) ||
                   (uint64_t)physical[k] + 4096 - (at & 4095) > c->preg[0].size;
         if (bad) {
             c->gpr[3] = PTA_FAULT;
@@ -172,8 +174,10 @@ int pt_agent_hypercall(CPU *c, uint32_t instruction, PtAgent *a) {
     }
     if (is_video) {
         c->gpr[3] = (uint32_t)video(c, op);
-        if (op == PTA_VIDEO_PROBE)
+        if (op == PTA_VIDEO_PROBE) {
             c->gpr[6] = PTA_PROBE_TOOLS | (a != NULL);
+            c->gpr[7] = PTA_PROBE_POINTER;
+        }
         return 1;
     }
     uint8_t b[PTA_MAX_REQUEST];

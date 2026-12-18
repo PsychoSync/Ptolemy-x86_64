@@ -149,13 +149,11 @@ int pt_devices_disk(PtDevices *d, PtBlock *block, _Atomic uint32_t *kick) {
 int pt_devices_close(PtDevices *d) {
     pt_ata_log(&d->ata[0], 0);
     pt_ata_log(&d->ata[1], 1);
-    if (d->audio) {
-        if (pt_audio_close(d->audio))
-            return EIO;
+    /* A failed audio stop must not strand writes in the disk worker. */
+    int error = d->audio && pt_audio_close(d->audio) ? EIO : 0;
+    if (!error)
         d->audio = NULL;
-    }
     PtBlock *blocks[] = {d->block, d->optical.block, d->storage.scsi.block};
-    int error = 0;
     for (unsigned k = 0; k < 3; k++)
         if (blocks[k]) {
             int e = pt_block_close(blocks[k]);
@@ -300,8 +298,34 @@ static void nd_classic_reset(PtDevices *d) {
     if (d->classic_on || d->classic_sent || d->classic_queued)
         pt_hid_release(&d->hid[1]);
     d->classic_on = d->classic_queued = d->classic_sent = d->classic_buttons = 0;
-    d->classic_next = d->classic_since = 0;
+    d->classic_next = d->classic_since = d->classic_moved = 0;
     d->classic_best = UINT32_MAX;
+}
+/* Mac OS 9 counts HideCursor in CrsrState (0x8d0) and clears CrsrCouple (0x8cf) while the cursor does not follow the
+ * mouse: a game that reads the mouse itself. Steering the cursor then sends the game endless motion and holds its
+ * clicks until the cursor arrives, which it never does (Quake 3, 13.12). After 150 ms of it - QuickDraw hides the cursor
+ * for a moment while it draws under it - the classic pointer lets go, and the window is told so that it captures the
+ * pointer and the game gets the mouse's own motion. */
+static int nd_classic_hidden(PtDevices *d, uint64_t now) {
+    uint8_t *low = d->classic_phys > UINT32_MAX - 0x900
+                           ? NULL
+                           : pt_ram_use(d->dma[0].ram, d->classic_phys + 0x800, 0x100, 1, NULL);
+    if (!low)
+        return 0;
+    int hidden = pt_read_be(low + 0xd0, 2) != 0 || low[0xcf] != 0xff;
+    if (!hidden)
+        d->classic_hidden_since = 0;
+    else if (!d->classic_hidden_since)
+        d->classic_hidden_since = now;
+    hidden = hidden && now - d->classic_hidden_since >= 150000000;
+    if (hidden != d->classic_hidden && nd_classic_log())
+        fprintf(stderr, "classic pointer: %.3f s cursor %s (CrsrState %d, CrsrCouple %02x)\n", now / 1e9,
+                hidden ? "hidden" : "shown", (int16_t)pt_read_be(low + 0xd0, 2), low[0xcf]);
+    if (d->classic_cursor && (hidden != d->classic_hidden || now - d->classic_cursor_at >= 20000000)) {
+        d->classic_cursor_at = now;
+        d->classic_cursor(hidden);
+    }
+    return hidden;
 }
 /* An absolute event for classic Mac OS becomes the pointer's target; so does a relative one (capture) while the cursor
  * shows: the cursor moves as many pixels as the Mac pointer, not through Mac OS 9's acceleration, which takes 1-8 counts
@@ -313,7 +337,7 @@ static int nd_classic_take(PtDevices *d, const PtInputEvent *e, uint64_t now) {
     uint64_t pin = low ? pt_read_be(low + 0x34, 8) : 0;
     if (d->classic_pin != pin)
         nd_classic_reset(d);
-    int tracked = low != NULL;
+    int tracked = low != NULL && !d->classic_hidden;
     if (tracked && e->type == PT_INPUT_ABSOLUTE && e->classic_axis_x && e->classic_axis_y) {
         x = e->classic_axis_x - 1;
         y = e->classic_axis_y - 1;
@@ -321,7 +345,8 @@ static int nd_classic_take(PtDevices *d, const PtInputEvent *e, uint64_t now) {
     if (tracked && e->type == PT_INPUT_RELATIVE) {
         x = d->classic_x;
         y = d->classic_y;
-        tracked = pt_classic_move(low, d->classic_on, e->x, e->y, &x, &y) == 0;
+        uint32_t screen = atomic_load_explicit(&classic_screen, memory_order_relaxed);
+        tracked = pt_classic_move_on(low, screen >> 16, screen & 0xffff, d->classic_on, e->x, e->y, &x, &y) == 0;
     }
     unsigned route = (e->type == PT_INPUT_ABSOLUTE ? 1u : 2u) + (tracked ? 0u : 2u);
     if (nd_classic_log() && (d->classic_route != route || d->classic_pin != pin))
@@ -375,7 +400,33 @@ static int nd_classic_retarget_delta(int step, int error) {
     int limit = extent - 4;
     return step > limit ? limit : step < -limit ? -limit : step;
 }
-/* One step toward the classic pointer's target through the relative mouse, once the guest shows the last one (or 20 ms
+/* Ptolemy Tools Classic places the cursor itself (PTA_CLASSIC_POINTER, about 60 times a second): where the classic
+ * pointer is going - a queued button edge's own position first - in Mac OS 9's global pixels, for its cursor device's
+ * CursorDeviceMoveTo, as a tablet's driver moves the cursor: at once, without the steps through Mac OS 9's acceleration
+ * that take the last few pixels a frame each (b6-125k: 181 ms to stop on a target). While these calls come, the classic
+ * pointer only sends the buttons, each once the cursor shows at its edge's position. 0: nowhere to go - no target, a
+ * hidden cursor (a game reads the mouse), or a button not yet read by the guest, which must find the cursor where the
+ * edge was before it moves on. */
+int pt_devices_classic_target(PtDevices *d, uint64_t now, int32_t *h, int32_t *v) {
+    int32_t ex, ey;
+    d->classic_placed_at = now;
+    if (!d->classic_on || d->classic_hidden || d->hid[1].count)
+        return 0;
+    uint8_t *low = nd_classic_low800(d);
+    if (!low)
+        return 0;
+    uint32_t x = d->classic_queued ? d->classic_queue[0].x : d->classic_x;
+    uint32_t y = d->classic_queued ? d->classic_queue[0].y : d->classic_y;
+    if (pt_classic_error_on(low, d->classic_screen >> 16, d->classic_screen & 0xffff, x, y, &ex, &ey) < 0)
+        return 0;
+    *h = (int16_t)pt_read_be(low + 0x32, 2) + ex;
+    *v = (int16_t)pt_read_be(low + 0x30, 2) + ey;
+    if (nd_classic_log() && (ex || ey))
+        fprintf(stderr, "classic pointer: %.3f s target %u,%u mouse %d,%d placed %d,%d\n", now / 1e9, x, y,
+                (int16_t)pt_read_be(low + 0x32, 2), (int16_t)pt_read_be(low + 0x30, 2), *h, *v);
+    return 1;
+}
+/* One step toward the classic pointer's target through the relative mouse, once the guest shows the last one (or 28 ms
  * passed); far steps are scaled by the gain the guest showed on the last one (its acceleration). The buttons go once the
  * cursor is at each button edge's own position. Cancel a stalled edge instead of clicking elsewhere. */
 static void nd_classic_pointer(PtDevices *d, uint64_t now) {
@@ -392,6 +443,10 @@ static void nd_classic_pointer(PtDevices *d, uint64_t now) {
     }
     d->classic_screen = screen;
     if (!d->classic_on) return;
+    if (d->classic_hidden) {
+        nd_classic_reset(d);
+        return;
+    }
     uint8_t *low = nd_classic_low800(d);
     if (!low || pt_read_be(low + 0x34, 8) != d->classic_pin ||
         (d->classic_route == 2 && pt_read_be(low + 0xd0, 2))) {
@@ -417,7 +472,8 @@ static void nd_classic_pointer(PtDevices *d, uint64_t now) {
         nd_classic_reset(d);
         return;
     }
-    if (d->hid[1].count) {
+    int placed = now - d->classic_placed_at < 100000000; /* Ptolemy Tools Classic places the cursor */
+    if (d->hid[1].count && !placed) {
         /* The host can cross several pixels before the guest polls USB. Replace only our unread motion.
          * A queued button edge must keep the movement which puts it at its own coordinates. */
         if (!d->classic_queued && (x != d->classic_report_x || y != d->classic_report_y)) {
@@ -450,9 +506,11 @@ static void nd_classic_pointer(PtDevices *d, uint64_t now) {
         d->classic_on = d->classic_queued != 0;
         return;
     }
+    if (placed)
+        return; /* Ptolemy Tools Classic moves the cursor there itself */
     uint32_t mouse = (uint32_t)pt_read_be(low + 0x30, 4);
-    if (mouse == d->classic_mouse && now < d->classic_next + 20000000)
-        return; /* the guest has not shown the last step yet */
+    if (mouse == d->classic_mouse && now < d->classic_next + 27000000)
+        return; /* the guest has not shown the last step yet: its poll and its next frame can take 27 ms */
     int h = abs(d->classic_ex) >= abs(d->classic_ey), asked = h ? d->classic_ex : d->classic_ey;
     if (d->classic_mouse != UINT32_MAX && (asked > 1 || asked < -1)) { /* what the last step did: Mouse is v, h */
         int moved = h ? (int16_t)mouse - (int16_t)d->classic_mouse : (int16_t)(mouse >> 16) - (int16_t)(d->classic_mouse >> 16);
@@ -460,9 +518,15 @@ static void nd_classic_pointer(PtDevices *d, uint64_t now) {
         d->classic_gain = g < 16 ? 16 : g > 256 ? 256 : g;
     }
     pt_classic_step_by(ex, ey, d->classic_gain, &dx, &dy);
-    /* Some Classic mouse drivers round isolated single counts to zero. Nudge the same axis only after no motion. */
-    if (distance <= 4 && mouse == d->classic_mouse && now - d->classic_since >= 100000000) {
-        int extra = (int)((now - d->classic_since) / 100000000);
+    /* Some Classic mouse drivers round isolated single counts to zero. Nudge the same axis only after no motion: one
+     * count more for every two frames without it (b6-125c: waiting 100 ms per count left a quarter of the last few pixels
+     * taking 150 ms or more, the cursor creeping onto its target). Counted from the cursor's last move, not from the
+     * nearest approach: so counted, every nudge grew past the target and back (b6-125h: 4, 5, 6, 7, 9 counts, the
+     * cursor swinging round it for 300 ms). */
+    if (mouse != d->classic_mouse)
+        d->classic_moved = now;
+    if (distance <= 4 && mouse == d->classic_mouse && now - d->classic_moved >= 34000000) {
+        int extra = (int)((now - d->classic_moved) / 34000000);
         if (extra > 7) extra = 7;
         if (ex && abs(ex) <= 4) dx = ex + (ex > 0 ? extra : -extra);
         if (ey && abs(ey) <= 4) dy = ey + (ey > 0 ? extra : -extra);
@@ -476,12 +540,16 @@ static void nd_classic_pointer(PtDevices *d, uint64_t now) {
     d->classic_ex = dx;
     d->classic_ey = dy;
     d->classic_mouse = mouse;
-    d->classic_next = now + 8000000;
+    /* The next step may go as soon as the guest shows this one. Waiting 8 ms more made a step miss the guest's next
+     * poll before its next frame about one time in ten (b6-125c: the cursor stood still for a frame, 37 ms between moves
+     * at the 90th percentile on the Radeon desktop); while a step waits unread, the code above retargets it. */
+    d->classic_next = now + 1000000;
 }
 /* Periodic device work: queued host input to the HID devices, then the PMU, ATA, USB (mass storage, the camera, OHCI
  * frames), DMA and audio. */
 void pt_devices_service(PtDevices *d, uint64_t now) {
     PtInputEvent event;
+    d->classic_hidden = nd_classic_hidden(d, now);
     for (unsigned budget = 0; budget < 128 && pt_input_take(&d->input, &event); budget++) {
         if (event.type == PT_INPUT_KEY)
             pt_hid_key(&d->hid[0], event.usage, event.pressed);

@@ -346,7 +346,10 @@ static PtR2ShaderStatus decode_pvs(PtR2ShaderIR *p, PtR2ShaderError *e) {
         if ((dst == 2 || dst == 3) && v->mask)
             p->outputs |= 1u << v->dst;
         /* Operands the op does not read (the driver fills them with copies of others, observed: DP4/ADD naming input 18,
-         * input 68) are zero: neither decoded nor counted by the interface check or the input/constant counts. */
+         * input 68) are zero: neither decoded nor counted by the interface check or the input/constant counts. The power
+         * functions read the base in the first source and the exponent in the third ("IN_B.W is from IN_C.W", R5xx 7.5),
+         * not the second: there the driver leaves the exponent's constant index as an input with SPARE_0, beyond the VAP
+         * inputs once lights push it past 15 (UT2004's lit models in Leopard: inputs 16 to 33, the draws refused). */
         unsigned used = typed_op == PT_R2_OP_NOP ? 0
                         : typed_op == PT_R2_OP_MAD || typed_op == PT_R2_OP_M2ADD || typed_op == PT_R2_OP_LIT ||
                                         typed_op == PT_R2_OP_POW || typed_op == PT_R2_OP_POW01
@@ -357,7 +360,7 @@ static PtR2ShaderStatus decode_pvs(PtR2ShaderIR *p, PtR2ShaderError *e) {
                                 : 2;
         for (unsigned j = 0; j < (dual ? 2u : 3u); ++j) {
             uint32_t x = w[at + 1 + (j == 0 && !dual && typed_op == PT_R2_OP_EXPE ? 2 : j)];
-            if (j >= used) {
+            if (j >= used || (j == 1 && (typed_op == PT_R2_OP_POW || typed_op == PT_R2_OP_POW01))) {
                 v->arg[j] = ref(math ? PT_R2_F32 : PT_R2_F32X4, PT_R2_ZERO, 0);
                 continue;
             }

@@ -43,6 +43,9 @@ struct PtDevices {
      * guest: the board answers from the CPU's translation. Unset: no such guest. */
     uint32_t (*classic_low)(void *);
     void *classic_opaque;
+    /* Told every 20 ms whether a classic Mac OS guest keeps its cursor hidden (a game reads the mouse itself), so the
+     * window can capture the pointer as it does on the Mac OS X agent's report. Unset: nobody listens. */
+    void (*classic_cursor)(int hidden);
     /* The absolute pointer of classic Mac OS (pt_classic_step): the asked position and buttons, the buttons the mouse
      * reported, the cursor seen at the last step and that step, the guest's gain (x16), when the buttons last changed, the
      * next step's time. */
@@ -55,7 +58,10 @@ struct PtDevices {
     unsigned classic_queued;
     int classic_on, classic_gain, classic_ex, classic_ey;
     uint32_t classic_screen; /* pt_devices_classic_screen: the screen the cursor was sent to last */
-    uint64_t classic_since, classic_next;
+    uint64_t classic_since, classic_next, classic_moved; /* moved: the guest's cursor last moved */
+    uint64_t classic_hidden_since, classic_cursor_at; /* nd_classic_hidden */
+    uint64_t classic_placed_at; /* pt_devices_classic_target: when Ptolemy Tools Classic last asked where to place it */
+    int classic_hidden;
     uint64_t audio_last_ns, audio_max_gap_ns, audio_gaps_5ms; /* service gaps while PCM plays */
 };
 /* Disk is deliberately read-only in this harness. Write-capable ATA is tested
@@ -79,6 +85,7 @@ void pt_devices_service(PtDevices *, uint64_t now_ns);
 /* Any thread: the screen the classic Mac OS pointer works on (View > Voodoo5 Screen): 0 the main one, else one of
  * width x height to its right. */
 void pt_devices_classic_screen(unsigned width, unsigned height);
+int pt_devices_classic_target(PtDevices *, uint64_t now, int32_t *h, int32_t *v);
 uint64_t pt_devices_deadline(PtDevices *);
 void pt_devices_audio_stats(PtDevices *); /* one line of audio deltas since the last call (PT_STATS) */
 #endif

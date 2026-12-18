@@ -3,7 +3,8 @@
  * descriptor in front of a PEF container (mkpef.py), so the system runs this PowerPC code at startup without a line
  * of 68k. It keeps itself loaded, sends the engine a pulse a second and tells it of DebugStr texts and system errors,
  * and it is the frame of the agent (agent.c): it calls agent_init at startup, agent_tick with every pulse and
- * agent_event from the system's event filter, and gives the C code call_tv and engine.
+ * agent_event from the system's event filter, and gives the C code call_tv and engine. When the engine places the
+ * cursor (agent_init says so), a second Time Manager task calls agent_pointer once a frame of the display's 60 Hz.
  *
  * The code follows the Code Fragment Manager's conventions: r2 is this fragment's data section (the TOC), functions
  * are entered through transition vectors (code address, TOC), a caller keeps a 24-byte linkage area and 32 bytes for
@@ -24,6 +25,7 @@
     .set FRAME, 64
     .set DEBUGSTR, 0xABFF
     .set SYSERROR, 0xA9C9
+    .set POINTER_PERIOD, -16667 /* PrimeTime: negative, microseconds - one frame of 60 Hz (ptick) */
 
     .macro ENGINE op
     li 3, \op
@@ -95,7 +97,16 @@ main:
     CALL imp_PrimeTime
     mr 3, 2
     bl agent_init
-    NOTE s_ready, 5
+    cmpwi 3, 0                  /* 1: our cursor device is there, the pointer's task starts */
+    beq 2f
+    addi 0, 2, (rd_ptick - toc)
+    stw 0, (ptask - toc + 6)(2)
+    addi 3, 2, (ptask - toc)
+    CALL imp_InsXTime
+    addi 3, 2, (ptask - toc)
+    li 4, POINTER_PERIOD
+    CALL imp_PrimeTime
+2:  NOTE s_ready, 5
     LEAVE
 
 /* Time Manager task (r3: the task), at interrupt time: counts, tells the engine, asks for the next second. */
@@ -111,6 +122,21 @@ tick:
     li 4, 1000
     CALL imp_PrimeTime
     LEAVE
+
+/* The pointer's Time Manager task (r3: the task), at interrupt time: agent_pointer, then again a frame later while it
+ * answers 1. -16667: microseconds, primed from the task itself so without drift (InsXTime) - the display's vertical
+ * blank comes every 16 666 667 ns of the same guest time, so each frame of the cursor gets one move (at 16 ms, one frame
+ * in 24 got two: a hitch every 0.4 s). */
+ptick:
+    ENTER
+    mr 3, 2
+    bl agent_pointer
+    cmpwi 3, 0
+    beq 1f
+    addi 3, 2, (ptask - toc)
+    li 4, POINTER_PERIOD
+    CALL imp_PrimeTime
+1:  LEAVE
 
 /* The event filter's native part (rd_event; the 68k part is stub, below): the agent's turn. */
 event:
@@ -143,8 +169,8 @@ call_tv:
     mtlr 0
     blr
 
-/* For agent.c: u32 engine(u32 op, u32 token, W a, W b, W c, u32 reply[3]), the agent's call to the engine: the
- * result, and r4-r6 into reply. */
+/* For agent.c: u32 engine(u32 op, u32 token, W a, W b, W c, u32 reply[4]), the agent's call to the engine: the
+ * result, and r4-r7 into reply. */
     .globl engine
 engine:
     lis 0, 0x5054
@@ -154,6 +180,7 @@ engine:
     stw 4, 0(8)
     stw 5, 4(8)
     stw 6, 8(8)
+    stw 7, 12(8)
     blr
 
 /* pascal void DebugStr(ConstStr255Param): the text to the engine's log, and back to the caller. */
@@ -188,6 +215,7 @@ imp_Get1Resource:      .long 0
 imp_DetachResource:    .long 0
 imp_CallUniversalProc: .long 0
 imp_DebugStr:          .long 0
+    .globl imp_GetToolTrapAddress, imp_CallUniversalProc /* agent.c reaches the Cursor Device Manager's trap too */
     .macro IMPORT name          /* for agent.c, which names them itself */
     .globl imp_\name
 imp_\name: .long 0
@@ -230,6 +258,7 @@ tv_tick:               .long tick - code, 0
 tv_debugstr:           .long debugstr - code, 0
 tv_syserror:           .long syserror - code, 0
 tv_event:              .long event - code, 0
+tv_ptick:              .long ptick - code, 0
 
 /* Routine descriptors, so 68k callers reach the code above: _MixedModeMagic, version 7, one routine; its record: the
  * procedure information, PowerPC, flags 4 (native, prepared, absolute), the transition vector. */
@@ -251,6 +280,7 @@ ptr_\name:
     DESCRIPTOR rd_debugstr, 0x000000C0, tv_debugstr   /* pascal, one parameter of four bytes */
     DESCRIPTOR rd_syserror, 0x00001002, tv_syserror   /* register based: D0, two bytes */
     DESCRIPTOR rd_event, 0x00000000, tv_event         /* pascal, no parameters: as this resource's own entry */
+    DESCRIPTOR rd_ptick, 0x0000B802, tv_ptick         /* register based: A1, four bytes */
 
 /* The event filter (jGNEFilter), 68k code: the registers a filter is given (A1 the event, D0 the result) are kept
  * around the call into rd_event, then it goes on to the filter that was there before. agent_init stores that one's
@@ -271,6 +301,13 @@ task:                           /* TMTask: qLink, qType, tmAddr, tmCount, tmWake
     .long 0
     .short 0
     .short 0                    /* tmAddr, unaligned in the record: main stores rd_tick's address */
+    .short 0
+    .long 0, 0, 0
+    .short 0
+ptask:                          /* the pointer's TMTask, as task */
+    .long 0
+    .short 0
+    .short 0
     .short 0
     .long 0, 0, 0
     .short 0

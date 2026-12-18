@@ -7,9 +7,10 @@ import UniformTypeIdentifiers
 final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDraggingDestination, NSUserInterfaceValidations,
     NSMenuDelegate
 {
-    private var window: NSWindow!, library: ProductLibrary!, ui: MainWindow!, form: NewMachineForm?
+    private var window: NSWindow!, library: ProductLibrary!, ui: MainWindow!, form: NewMachineForm?, bare: BareMachineForm?
     private var urls = [URL](), items = [Installation?](), index = 0, installer: URL?, identity: InstallerIdentity?,
         message = ""
+    private var pendingPackage: URL?
     private var busy = false, quitting = false, running: URL?, started: Date?
     private let lock = NSLock()
     private var process: Process?, cancelled = false
@@ -17,10 +18,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     func applicationDidFinishLaunching(_ n: Notification) {
         if let chosen = PtolemyApp.machinesFolderChosen, !directoryExists(chosen) {  // its disk is not connected
             let a = NSAlert()
-            a.messageText = "The machines folder is not available"
-            a.informativeText = "\(chosen.path)\n\nConnect the disk it is on and open Ptolemy again, or use the default folder."
-            a.addButton(withTitle: "Quit")
-            a.addButton(withTitle: "Use the Default Folder")
+            a.messageText = PT("The machines folder is not available")
+            a.informativeText = PT("%@\n\nConnect the disk it is on and open Ptolemy again, or use the default folder.", chosen.path)
+            a.addButton(withTitle: PT("Quit"))
+            a.addButton(withTitle: PT("Use the Default Folder"))
             if a.runModal() == .alertFirstButtonReturn {
                 NSApp.terminate(nil)
                 return
@@ -47,12 +48,37 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             [weak self] _ in
             defer { displays = NSScreen.screens.count }
             guard NSScreen.screens.count > displays, let name = NSScreen.screens.last?.localizedName else { return }
-            self?.state("\(name) connected: a machine shows on it when its Settings say so (Show On).")
+            self?.state(PT("%@ connected: a machine shows on it when its Settings say so (Show On).", name))
         }
         _ = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.updateCard() }
         reload()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if let url = pendingPackage {
+            pendingPackage = nil
+            revealPackage(url)
+        }
+    }
+    // Finder may deliver open documents before applicationDidFinishLaunching.
+    // Select one known machine. Starting, importing and changing libraries remain explicit actions.
+    func application(_ app: NSApplication, open documents: [URL]) {
+        guard let url = documents.first(where: { $0.isFileURL && $0.pathExtension == "ptolemy" }) else { return }
+        guard window != nil else { pendingPackage = url; return }
+        window.makeKeyAndOrderFront(nil)
+        guard window.attachedSheet == nil, !quitting else { return }
+        if !busy { reload() }
+        revealPackage(url)
+    }
+    private func revealPackage(_ url: URL) {
+        guard let i = ProductLibrary.packageIndex(url, in: urls) else {
+            let key = url.deletingLastPathComponent().standardizedFileURL.path == library.root.path
+                ? "This machine’s settings could not be read." : "Installation is outside this library"
+            show(InstallError(Bundle.main.localizedString(forKey: key, value: key, table: nil)))
+            return
+        }
+        index = i
+        message = ""
+        refresh()
     }
     private func reload() {
         do {
@@ -84,12 +110,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 let live = running == urls[i]
                 let state =
                     live
-                    ? "Running"
+                    ? PT("Running")
                     : item?.phase == .ready
-                        ? "Stopped" : item?.phase == .toolsPending ? "Setup: step 2 of 3" : "Installing: step 1 of 3"
+                        ? PT("Stopped") : item?.phase == .toolsPending ? PT("Setup: step 2 of 3") : PT("Installing: step 1 of 3")
                 return RowModel(
-                    guest: item.map { Guest($0.installerIdentity) }, name: item?.name ?? "Unreadable machine",
-                    system: item.map { "\(Art.fullName($0.shownIdentity)) (\($0.shownIdentity.build))" } ?? "",
+                    guest: item.map { Guest($0.installerIdentity) }, name: item?.name ?? PT("Unreadable machine"),
+                    system: item.map { Art.systemLabel($0.shownIdentity) } ?? "",
                     state: state, running: live)
             }, selected: index)
         updateCard()
@@ -110,52 +136,57 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             m.guest = Guest(item.installerIdentity)  // the look follows the selected machine's system
             m.status =
                 live
-                ? (minutes < 1 ? "Running" : "Running for \(minutes) minute\(minutes == 1 ? "" : "s")")
+                ? (minutes < 1 ? PT("Running") : PTMinutes(minutes))
                 : item.phase == .ready
-                    ? "Ready"
-                    : item.phase == .toolsPending ? "Setup: Ptolemy Tools are next" : "Installation not finished"
+                    ? PT("Ready")
+                    : item.phase == .toolsPending ? PT("Setup: Ptolemy Tools are next") : PT("Installation not finished")
             m.name = item.name
-            m.system = "\(Art.fullName(item.shownIdentity)) (\(item.shownIdentity.build))"
+            m.system = Art.systemLabel(item.shownIdentity)
             m.specs =
-                "PowerPC \(cpu) · \(card) · \(item.ram >= 1024 && item.ram % 1024 == 0 ? "\(item.ram / 1024) GB" : "\(item.ram) MB") memory · \(item.diskGiB) GB disk"
+                PT("PowerPC %@ · %@ · %@ memory · %@ GB disk", cpu, card, item.ram >= 1024 && item.ram % 1024 == 0 ? PT("%@ GB", item.ram / 1024) : PT("%@ MB", item.ram), item.diskGiB)
             m.primary =
                 live
-                ? "Show \(sys)’s Window"
+                ? PT("Show %@’s Window", sys)
                 : item.phase == .ready
-                    ? "Start \(sys)" : item.phase == .toolsPending ? "Finish Setup" : "Continue Installation"
+                    ? PT("Start %@", sys) : item.phase == .toolsPending ? PT("Finish Setup") : PT("Continue Installation")
             m.primaryEnabled = live ? process != nil : !busy
+            let bios = item.installerIdentity.bios
             m.note =
                 live
-                ? "To stop, shut down from \(sys)’s Apple menu."
-                : busy && running != nil ? "Another machine is running." : message
+                ? (bios ? PT("To stop, shut its system down, or choose Machine › Shut Down.") : PT("To stop, shut down from %@’s Apple menu.", sys))
+                : busy && running != nil
+                    ? PT("Another machine is running.")
+                    : message.isEmpty && bios ? PT("Experimental: Ptolemy does not support systems started this way.") : message
+            m.shared = bios ? PT("Nothing: no Ptolemy Tools") : m.shared
+            m.network = item.networkMode.title
         } else if has {
             m.guest = .tiger
-            m.status = "Unreadable"
-            m.name = "Unreadable machine"
-            m.specs = "This machine’s settings could not be read."
+            m.status = PT("Unreadable")
+            m.name = PT("Unreadable machine")
+            m.specs = PT("This machine’s settings could not be read.")
             m.note = message
-            m.primary = "Start"
+            m.primary = PT("Start")
             m.primaryEnabled = false
             m.actionsEnabled = false
         } else {
-            m.status = "Welcome"
-            m.name = "No machines yet"
-            m.specs = "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto this window, or choose New Machine…"
+            m.status = PT("Welcome")
+            m.name = PT("No machines yet")
+            m.specs = PT("Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto this window, or choose New Machine…")
             m.note = message
-            m.primary = "New Machine…"
+            m.primary = PT("New Machine…")
             m.primaryEnabled = !busy
         }
         primaryEnabled = m.primaryEnabled
         ui.stage.show(m)
         ui.setPrimary(m.primary, showsWindow: live)
-        NSApp.mainMenu?.item(withTitle: "Machine")?.submenu?.item(at: 0)?.title = m.primary
+        NSApp.mainMenu?.item(withTitle: PT("Machine"))?.submenu?.item(at: 0)?.title = m.primary
     }
     private var primaryEnabled = true
     /* Menu commands and toolbar items are enabled as the stage's buttons are. */
     func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         case #selector(primaryAction): return primaryEnabled
-        case #selector(newMachine): return !busy && form == nil
+        case #selector(newMachine), #selector(newBareMachine): return !busy && form == nil && bare == nil
         case #selector(settings), #selector(remove): return selected != nil && !busy
         case #selector(duplicate): return selected != nil && !busy && running != selected
         case #selector(reveal): return selected != nil
@@ -237,10 +268,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             let panel = NSOpenPanel()
             panel.allowsMultipleSelection = name == "files"
             panel.canChooseDirectories = name == "files"
-            panel.prompt = name == "insert" ? "Insert" : "Send"
+            panel.prompt = name == "insert" ? PT("Insert") : PT("Send")
             panel.message = name == "insert"
-                ? "Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive for \(system(running))."
-                : "Choose files or folders to send to \(system(running))."
+                ? PT("Choose a disk image (.dmg, .img, .iso, .toast, .cdr, .sparseimage) or a .zip archive for %@.", system(running))
+                : PT("Choose files or folders to send to %@.", system(running))
             guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
             info["paths"] = panel.urls.map { $0.path }
         }
@@ -258,7 +289,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             i.toolTip = p
             menu.addItem(i)
         }
-        if paths.isEmpty { menu.addItem(NSMenuItem(title: "No Recent Disk Images", action: nil, keyEquivalent: "")) }
+        if paths.isEmpty { menu.addItem(NSMenuItem(title: PT("No Recent Disk Images"), action: nil, keyEquivalent: "")) }
     }
     /// Machine > Recent Disk Images: asks the running machine's engine to insert this image again.
     @objc func insertRecent(_ sender: NSMenuItem) {
@@ -279,8 +310,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard live else { return nil }
         let m = NSMenu()
         for (title, name) in [
-            ("Show the Machine", "show"), ("Pause or Resume", "pause"), ("Take Screenshot", "screenshot"),
-            ("Mute or Unmute Sound", "mute"), ("Full Screen On or Off", "fullscreen"), ("Shut Down", "shutdown"),
+            (PT("Show the Machine"), "show"), (PT("Pause or Resume"), "pause"), (PT("CPU Speed…"), "cpu-speed"),
+            (PT("Take Screenshot"), "screenshot"),
+            (PT("Mute or Unmute Sound"), "mute"), (PT("Full Screen On or Off"), "fullscreen"), (PT("Shut Down"), "shutdown"),
         ] {
             let i = NSMenuItem(title: title, action: #selector(machineCommand(_:)), keyEquivalent: "")
             i.target = self
@@ -300,7 +332,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             order.insert(copy.lastPathComponent, at: (order.firstIndex(of: folder.lastPathComponent) ?? order.count - 1) + 1)
             UserDefaults.standard.set(order, forKey: "MachineOrder")
             DispatchQueue.main.async { self.index = at + 1 }
-            self.state("Duplicated: the copy shares the disk's space until either machine changes it.")
+            self.state(PT("Duplicated: the copy shares the disk's space until either machine changes it."))
         }
     }
     /* Report a Problem: a zip on the Desktop with the selected machine's session logs and settings and this Mac's model
@@ -335,14 +367,25 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             return
         }
         let a = NSAlert()
-        a.messageText = "The report is on your Desktop"
-        a.informativeText = "\(zip.lastPathComponent) holds the selected machine’s session logs and settings and this Mac’s model and macOS version. Nothing has been sent: attach it to a new issue on GitHub and describe what happened."
-        a.addButton(withTitle: "Open GitHub")
-        a.addButton(withTitle: "Show in Finder")
-        a.addButton(withTitle: "Done")
+        a.messageText = PT("The report is on your Desktop")
+        a.informativeText = PT("%@ holds the selected machine’s session logs and settings and this Mac’s model and macOS version. Nothing has been sent: attach it to a new issue on GitHub and describe what happened.", zip.lastPathComponent)
+        a.addButton(withTitle: PT("Open GitHub"))
+        a.addButton(withTitle: PT("Show in Finder"))
+        a.addButton(withTitle: PT("Done"))
         a.beginSheetModal(for: window) {
             if $0 == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "https://github.com/dadanobel/ptolemy/issues/new")!) }
             if $0 == .alertSecondButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([zip]) }
+        }
+    }
+    @objc func chooseLanguage(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String else { return }
+        if code.isEmpty {
+            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+        } else {
+            UserDefaults.standard.set([code], forKey: "AppleLanguages")
+        }
+        for i in sender.menu?.items ?? [] where i.action == sender.action {
+            i.state = i === sender ? .on : .off
         }
     }
     @objc func about() {
@@ -350,9 +393,9 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     }
     @objc func aboutWeb() {
         let a = NSAlert()
-        a.messageText = "Web pages in older systems"
+        a.messageText = PT("Web pages in older systems")
         a.informativeText =
-            "The browsers of older Mac systems can no longer open most of today’s secure sites. To help them, your Mac fetches http:// pages for them over a secure HTTPS connection whenever the site offers one, and adjusts them a little (links, newer picture formats) so the old browsers can show them. All of this happens on this Mac and nothing is sent anywhere else: the sites are reached the same way as when you browse on your Mac. Browsers that handle https:// themselves, such as PowerFox, connect directly."
+            PT("The browsers of older Mac systems can no longer open most of today’s secure sites. To help them, your Mac fetches http:// pages for them over a secure HTTPS connection whenever the site offers one, and adjusts them a little (links, newer picture formats) so the old browsers can show them. All of this happens on this Mac and nothing is sent anywhere else: the sites are reached the same way as when you browse on your Mac. Browsers that handle https:// themselves, such as PowerFox, connect directly.")
         a.beginSheetModal(for: window)
     }
     @objc func reveal() { if let f = selected { NSWorkspace.shared.activateFileViewerSelecting([f]) } }
@@ -367,14 +410,12 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     @objc func machinesFolder() {
         guard !busy, running == nil, form == nil else { return }
         let a = NSAlert()
-        a.messageText = "Machines Folder"
+        a.messageText = PT("Machines Folder")
         a.informativeText =
-            "Ptolemy lists the machines in this folder and makes new ones in it:\n\(library.root.path)\n\n"
-            + "It can be on an external disk: keep that disk connected while its machines run. Machines already made "
-            + "stay where they are; to move one, quit Ptolemy and drag its .ptolemy folder to the new folder in the Finder."
-        a.addButton(withTitle: "Choose Another Folder…")
-        a.addButton(withTitle: "Cancel")
-        if PtolemyApp.machinesFolderChosen != nil { a.addButton(withTitle: "Use the Default Folder") }
+            PT("Ptolemy lists the machines in this folder and makes new ones in it:\n%@\n\nIt can be on an external disk: keep that disk connected while its machines run. Machines already made stay where they are; to move one, quit Ptolemy and drag its .ptolemy folder to the new folder in the Finder.", library.root.path)
+        a.addButton(withTitle: PT("Choose Another Folder…"))
+        a.addButton(withTitle: PT("Cancel"))
+        if PtolemyApp.machinesFolderChosen != nil { a.addButton(withTitle: PT("Use the Default Folder")) }
         a.beginSheetModal(for: window) { r in
             if r == .alertThirdButtonReturn { self.useMachinesFolder(nil) }
             guard r == .alertFirstButtonReturn else { return }
@@ -384,8 +425,8 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 p.canChooseDirectories = true
                 p.canCreateDirectories = true
                 p.allowsMultipleSelection = false
-                p.prompt = "Use This Folder"
-                p.message = "Choose the folder for Ptolemy's machines"
+                p.prompt = PT("Use This Folder")
+                p.message = PT("Choose the folder for Ptolemy's machines")
                 p.directoryURL = self.library.root
                 p.beginSheetModal(for: self.window) { if $0 == .OK, let url = p.url { self.useMachinesFolder(url) } }
             }
@@ -399,7 +440,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             library = next
             index = 0
             reload()
-            state("Machines folder: \(next.root.path)")
+            state(PT("Machines folder: %@", next.root.path))
         } catch { show(error) }
     }
     /* Logs: ~/Library/Logs/Ptolemy (Console lists it too) gets a link named after each machine to its session logs,
@@ -413,7 +454,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             try? fm.removeItem(at: dir.appendingPathComponent(name))  // only links: anything else there is not ours
         }
         for (url, item) in zip(urls, items) {
-            let name = (item?.name ?? "Machine").replacingOccurrences(of: "/", with: ":")
+            let name = (item?.name ?? PT("Machine")).replacingOccurrences(of: "/", with: ":")
             for (file, suffix) in [("session.log", ""), ("session-previous.log", " (previous run)")]
             where fm.fileExists(atPath: url.appendingPathComponent(file).path) {
                 let target = url.appendingPathComponent(file)
@@ -442,47 +483,81 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             window.endSheet(f.window)
             form = nil
         }
+        if let b = bare {
+            window.endSheet(b.window)
+            bare = nil
+        }
+    }
+    /* A machine without a system (owner 14.12): its sheet, its CD image, then created and started as it is. */
+    @objc func newBareMachine() {
+        guard !busy, form == nil, bare == nil else { return }
+        let b = BareMachineForm()
+        b.choose = { [weak b] in
+            guard let b else { return }
+            let p = NSOpenPanel()
+            p.title = PT("Choose a Bootable PowerPC CD Image")
+            p.message = PT("A raw image: .iso, .cdr, .img or .toast.")
+            p.allowedContentTypes = ["iso", "cdr", "img", "toast"].compactMap { UTType(filenameExtension: $0) }
+            p.beginSheetModal(for: b.window) { if $0 == .OK, let url = p.url { b.cd = url } }
+        }
+        b.create = { [weak self] in self?.createBare() }
+        b.cancel = { [weak self] in self?.closeSheet() }
+        bare = b
+        window.beginSheet(b.window)
+    }
+    private func createBare() {
+        guard let b = bare else { return }
+        let item = b.item
+        do { try item.validate() } catch {
+            show(error)
+            return
+        }
+        closeSheet()
+        work {
+            try self.resources.validate()
+            self.state(PT("Creating the disk…"))
+            let folder = try self.library.create(item)
+            DispatchQueue.main.async {
+                self.reload()
+                if let i = self.urls.firstIndex(of: folder) {
+                    self.index = i
+                    self.refresh()
+                }
+            }
+            try self.run(folder)
+        }
     }
     private func pick() {
         guard !busy else { return }
         let p = NSOpenPanel()
-        p.title = "Choose a PowerPC Mac OS 9, Jaguar, Panther, Tiger or Leopard Install Disc Image"
+        p.title = PT("Choose a PowerPC Mac OS 9, Jaguar, Panther, Tiger or Leopard Install Disc Image")
         p.allowedContentTypes = [.diskImage, UTType(filenameExtension: "iso") ?? .data]
         p.allowsMultipleSelection = false
         p.beginSheetModal(for: form?.window ?? window) { if $0 == .OK, let url = p.url { self.choose(url) } }
     }
     private func choose(_ url: URL) {
         guard !busy else { return }
-        form?.chosen.stringValue = "Checking \(url.lastPathComponent)…"
+        form?.chosen.stringValue = PT("Checking %@…", url.lastPathComponent)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try regular(url)
-                let identity: InstallerIdentity
-                if let classic = try? os9Installer(url) {
-                    identity = classic  // HFS Standard: never attached (macOS mounts none)
-                } else {
-                    let image = try ImageMount(image: url, readOnly: true)
-                    identity = try validateSystemVolume(image.volume)
-                    try image.close()
-                }
+                let identity = try installerIdentity(url)  // a Mac OS 9 CD read raw, never attached (macOS mounts no HFS Standard)
                 DispatchQueue.main.async {
                     self.installer = url
                     self.identity = identity
                     guard let f = self.form else { return }
                     f.slider.maxValue = Double(maxDiskGiB(identity))  // Mac OS 9: 128
                     f.slider.doubleValue = min(f.slider.doubleValue, f.slider.maxValue)
-                    f.diskLabel.stringValue = "\(Int(f.slider.doubleValue)) GB"
+                    f.diskLabel.stringValue = PT("%@ GB", Int(f.slider.doubleValue))
                     if ["Tiger", "Leopard", "Panther", "Jaguar", "Puma", "Cheetah", "Mac OS 9"].contains(f.name.stringValue) {
                         f.name.stringValue = identity.system
                     }
-                    f.chosen.stringValue = "\(Art.fullName(identity)) (\(identity.build)) for PowerPC · \(url.lastPathComponent)"
+                    f.chosen.stringValue = PT("%@ (%@) for PowerPC · %@", Art.fullName(identity), identity.build, url.lastPathComponent)
                         + (identity.early  // owner 9.12: say so before the machine is made
-                            ? "\nExperimental: not tuned, and not for everyday use - limited acceleration, no Ptolemy Tools." : "")
+                            ? PT("\nExperimental: not tuned, and not for everyday use - limited acceleration, no Ptolemy Tools.") : "")
                 }
             } catch {
-                DispatchQueue.main.async {
-                    self.form?.chosen.stringValue = "Not a PowerPC Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc: \(error)"
-                }
+                DispatchQueue.main.async { self.form?.chosen.stringValue = String(describing: error) }
             }
         }
     }
@@ -492,6 +567,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             return
         }
         var item = Installation(installer: url.path, installerIdentity: identity)
+        item.networkMode = NetworkMode(rawValue: f.network.indexOfSelectedItem) ?? .off
         item.name = f.name.stringValue
         item.diskGiB = min(Int(f.slider.doubleValue), maxDiskGiB(identity))
         if identity.classic || identity.early || ["Panther", "Jaguar"].contains(identity.system) {  // as run: 7455/512 MB, 7400/1024 MB, 7400/512 MB
@@ -501,7 +577,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         closeSheet()
         work {
             try self.resources.validate()
-            self.state("Creating the \(identity.system) disk…")
+            self.state(PT("Creating the %@ disk…", identity.system))
             let folder = try self.library.create(item)
             DispatchQueue.main.async {
                 self.reload()
@@ -523,7 +599,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             lock.unlock()
             if cancel { return }
             if item.phase == .toolsPending && item.installerIdentity.classic {
-                state("Preparing Mac OS 9…")
+                state(PT("Preparing Mac OS 9…"))
                 do {
                     let target = try ImageMount(
                         image: folder.appendingPathComponent("Tiger.sparsebundle"), readOnly: false)
@@ -532,14 +608,17 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                         try resources.installClassic(target.volume)
                         item.toolsDigest = try resources.toolsDigest(item.installerIdentity)
                     }
+                    if FileManager.default.fileExists(atPath: resources.classicDock.path) {
+                        try? installClassicDock(target.volume, resources.classicDock)  // an offer: never stops the start
+                    }
                     item.bootPartition = target.partition ?? item.bootPartition
                     try target.close()
                 } catch {
                     throw InstallError(
-                        "Mac OS 9's disk could not be prepared: \(error). The disk is kept; Settings can resume the installer."
+                        PT("Mac OS 9's disk could not be prepared: %@. The disk is kept; Settings can resume the installer.", error)
                     )
                 }
-                try check(item.bootPartition != nil, "Mac OS 9's disk has no partition to start from")
+                try check(item.bootPartition != nil, PT("Mac OS 9's disk has no partition to start from"))
                 item.phase = .ready
                 try item.save(folder)
                 continue
@@ -550,7 +629,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 continue
             }
             if item.phase == .toolsPending {
-                state("Installing Ptolemy Tools…")
+                state(PT("Installing Ptolemy Tools…"))
                 let medium = try ImageMount(image: resources.medium(item.installerIdentity), readOnly: true)
                 do {
                     let target = try ImageMount(
@@ -562,7 +641,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     try medium.close()
                 } catch {
                     throw InstallError(
-                        "Ptolemy Tools could not be installed: \(error). Finish Setup tries this step again; Settings can resume an unfinished installation; the disk is kept."
+                        PT("Ptolemy Tools could not be installed: %@. Finish Setup tries this step again; Settings can resume an unfinished installation; the disk is kept.", error)
                     )
                 }
                 item.phase = .ready
@@ -572,7 +651,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             var optical: ImageMount?
             let shadow = folder.appendingPathComponent("installer.shadow")
             if item.phase == .installer && !item.installerIdentity.classic {  // Mac OS 9's CD goes to the engine as a file
-                state("Opening the \(item.installerIdentity.system) installer…")
+                state(PT("Opening the %@ installer…", item.installerIdentity.system))
                 optical = try openInstaller(item, shadow: shadow)
                 _ = try validateSystemVolume(optical!.volume)
             }
@@ -581,12 +660,14 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
              * before it starts - the files on the disk now, the guest's own install at the next login, with no question. A
              * failure only leaves the earlier Tools: the machine starts anyway. Before ensureBundleV1: a writable attach. */
             if item.phase == .ready, let digest = try? resources.toolsDigest(item.installerIdentity), item.toolsDigest != digest {
-                state("Updating Ptolemy Tools…")
+                state(PT("Updating Ptolemy Tools…"))
                 do {
                     _ = try updateTools(folder, &item, resources)
                     state("")
                 } catch {
-                    state("Ptolemy Tools were not updated (\(error)); \(item.installerIdentity.system) starts with the Tools it has.")
+                    // A failed detach can leave macOS writing the same disk as the guest.
+                    try ImageMount.requireDetached(folder.appendingPathComponent("Tiger.sparsebundle"))
+                    state(PT("Ptolemy Tools were not updated (%@); %@ starts with the Tools it has.", error, item.installerIdentity.system))
                 }
             }
             if item.phase == .ready, item.installerIdentity.classic, item.displayCard != item.card {  // b6-c322
@@ -598,14 +679,15 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                     item.displayCard = item.card
                     try item.save(folder)
                 } catch {
-                    state("Mac OS 9's display settings were not reset (\(error)); it starts with the ones it has.")
+                    try ImageMount.requireDetached(folder.appendingPathComponent("Tiger.sparsebundle"))
+                    state(PT("Mac OS 9's display settings were not reset (%@); it starts with the ones it has.", error))
                 }
             }
             if item.phase == .ready, try ensureBundleV1(folder.appendingPathComponent("Tiger.sparsebundle")) {
-                state("The disk had been opened in Finder; Ptolemy converted it back.")
+                state(PT("The disk had been opened in Finder; Ptolemy converted it back."))
             }
             if !item.installerIdentity.classic, (try? nativeJournal(folder.appendingPathComponent("Tiger.sparsebundle"))) == true {
-                state("The disk's journal had been written by this Mac; Ptolemy put it back in the PowerPC byte order.")
+                state(PT("The disk's journal had been written by this Mac; Ptolemy put it back in the PowerPC byte order."))
             }
             let child = Process()
             if item.installerIdentity.classic {
@@ -615,10 +697,29 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             child.executableURL = resources.engine
             child.arguments = resources.arguments(
                 item, folder,
-                cd: item.phase == .installer && item.installerIdentity.classic
-                    ? item.installer : optical.map { $0.device.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk") })
+                cd: item.installerIdentity.bios
+                    ? (item.installer.isEmpty ? nil : item.installer)
+                    : item.phase == .installer && item.installerIdentity.classic
+                        ? item.installer : optical.map { $0.device.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk") })
             child.environment = resources.environment(item.phase, item, screen: hostScreen(item.screenName))
+            /* RC debugging (owner 15.12, to catch a Mac OS 9 installer that hangs): when its session stops, the guest's
+             * registers and the last ATA accesses go to the session log and its RAM to stop-ram.bin, removed once the
+             * system is installed. */
+            if item.phase == .installer && item.installerIdentity.classic {
+                child.environment?["PT_STOP_DUMP"] = folder.appendingPathComponent("stop-ram.bin").path
+                child.environment?["PT_ATA_LOG"] = "1"
+            }
+            if item.phase == .ready {  // the window as the machine was left (GitHub #17, #25); the engine writes it at a stop
+                let state = folder.appendingPathComponent("window.state")
+                applyWindowState(try? String(contentsOf: state, encoding: .utf8), &child.environment!, screen: hostScreen(item.screenName))
+                child.environment?["PT_WINDOW_STATE"] = state.path
+            }
+            // Pass the app's language to AppKit, including its regional CJK font cascade.
+            if let language = Bundle.main.preferredLocalizations.first {
+                child.arguments?.append(contentsOf: ["-AppleLanguages", "(\(language))"])
+            }
             child.environment?["PT_GUEST_SYSTEM"] = item.installerIdentity.system  // the engine's menus and messages name it
+            child.environment?["PT_MACHINE_NAME"] = item.name  // the Dock and the menu bar show it (GitHub #46)
             child.environment?["PT_PRODUCT_VERSION"] = Art.version  // the engine's About Ptolemy
             let (logURL, log) = try openSessionLog(folder)
             child.standardOutput = log
@@ -648,7 +749,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             }
             state(
                 item.phase == .installer
-                    ? "Complete the installation in \(item.installerIdentity.system); setup continues after Restart."
+                    ? PT("Complete the installation in %@; setup continues after Restart.", item.installerIdentity.system)
                     : "")
             child.waitUntilExit()
             try log.close()
@@ -667,6 +768,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             if item.phase == .installer && item.installerIdentity.classic && child.terminationReason == .exit
                 && [0, 95].contains(child.terminationStatus) && os9Installed(folder)
             {  // Mac OS 9's installer may end with Shut Down as well as with Restart
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("stop-ram.bin"))
                 item.phase = .toolsPending
                 try item.save(folder)
                 continue
@@ -678,16 +780,16 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             }
             try check(
                 child.terminationReason == .exit && child.terminationStatus == 0,
-                "\(item.installerIdentity.system) stopped unexpectedly. The disk is kept; see \(logURL.lastPathComponent)."
+                PT("%@ stopped unexpectedly. The disk is kept; see %@.", item.installerIdentity.system, logURL.lastPathComponent)
             )
-            if item.phase == .ready, let id = try? installedIdentity(folder),
+            if item.phase == .ready, !item.installerIdentity.bios, let id = try? installedIdentity(folder),
                 id.version != item.systemIdentity?.version || id.build != item.systemIdentity?.build
             {
                 item.systemIdentity = id  // an update installed in the guest shows in the window
                 try? item.save(folder)
             }
             try? FileManager.default.removeItem(at: folder.appendingPathComponent("Tiger-v2.sparsebundle"))  // U1: started and stopped normally
-            state(item.phase == .ready ? "" : "Installation paused. Continue Installation resumes it.")
+            state(item.phase == .ready ? "" : PT("Installation paused. Continue Installation resumes it."))
             return
         }
     }
@@ -695,8 +797,10 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard !busy, let folder = selected else { return }
         do {
             var item = try Installation.load(folder)
-            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale) = settingsAlert(item)
+            let (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, network, speed) = settingsAlert(item)
             alert.beginSheetModal(for: window) { response in
+                // Resume Installer starts immediately and must respect the selected network policy too.
+                item.networkMode = NetworkMode(rawValue: network.indexOfSelectedItem) ?? .off
                 if response == .alertThirdButtonReturn {
                     self.work {
                         do {
@@ -722,23 +826,25 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
                 let shown = screen.titleOfSelectedItem
                 item.screenName = NSScreen.screens.count < 2 || shown == NSScreen.main?.localizedName ? nil : shown
                 item.upscale = upscale.state == .on
+                let pace = speed.percent
+                item.cpuSpeed = pace >= 100 ? nil : pace  // nil: full speed
                 let chosen = renderScales[scale.indexOfSelectedItem]
                 item.renderScale = chosen == defaultRenderScale ? nil : chosen  // nil follows the default
                 let limit = max(maxDiskGiB(item.installerIdentity), item.diskGiB)
                 guard let size = Int(disk.stringValue), size >= item.diskGiB && size <= limit else {
-                    self.show(InstallError("Disk size must stay the same or increase, up to \(limit) GB"))
+                    self.show(InstallError(PT("Disk size must stay the same or increase, up to %@ GB", limit)))
                     return
                 }
                 self.work {
                     if size > item.diskGiB {
-                        self.state("Growing a cloned disk; keeping a recovery copy…")
+                        self.state(PT("Growing a cloned disk; keeping a recovery copy…"))
                         try self.library.resize(folder, to: size, settings: item)
                     } else {
                         let lease = try ProductLock(folder)
                         defer { withExtendedLifetime(lease) {} }
                         try item.save(folder)
                     }
-                    self.state("Settings saved.")
+                    self.state(PT("Settings saved."))
                 }
             }
         } catch { show(error) }
@@ -746,15 +852,15 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
     @objc func remove() {
         guard !busy, let folder = selected else { return }
         let a = NSAlert()
-        a.messageText = "Move this \(system(folder)) machine to the Trash?"
-        a.informativeText = "Its disk and saved files go to the Mac’s Trash. Your install DVD image is kept."
-        a.addButton(withTitle: "Move to Trash")
-        a.addButton(withTitle: "Cancel")
+        a.messageText = PT("Move this %@ machine to the Trash?", system(folder))
+        a.informativeText = PT("Its disk and saved files go to the Mac’s Trash. Your install DVD image is kept.")
+        a.addButton(withTitle: PT("Move to Trash"))
+        a.addButton(withTitle: PT("Cancel"))
         a.beginSheetModal(for: window) {
             if $0 == .alertFirstButtonReturn {
                 self.work {
                     try self.library.trash(folder)
-                    self.state("Moved to the Trash.")
+                    self.state(PT("Moved to the Trash."))
                 }
             }
         }
@@ -763,11 +869,11 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
         guard busy else { return .terminateNow }
         let sys = system(running)
         let a = NSAlert()
-        a.messageText = "Shut down \(sys) and quit Ptolemy?"
+        a.messageText = PT("Shut down %@ and quit Ptolemy?", sys)
         a.informativeText =
-            "\(sys) shuts down as from its Apple menu; its applications may ask you to save first. Ptolemy quits when \(sys) has stopped."
-        a.addButton(withTitle: "Shut Down and Quit")
-        a.addButton(withTitle: "Cancel")
+            PT("%@ shuts down as from its Apple menu; its applications may ask you to save first. Ptolemy quits when %@ has stopped.", sys, sys)
+        a.addButton(withTitle: PT("Shut Down and Quit"))
+        a.addButton(withTitle: PT("Cancel"))
         // SIGHUP asks Tiger to shut down (stand_window_macos.m); SIGTERM would stop it at once and lose its unwritten data.
         if a.runModal() == .alertFirstButtonReturn {
             quitting = true
@@ -776,7 +882,7 @@ final class PtolemyApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSDra
             let child = process
             lock.unlock()
             if child?.isRunning == true { kill(child!.processIdentifier, SIGHUP) }
-            state("Waiting for \(sys) to shut down…")
+            state(PT("Waiting for %@ to shut down…", sys))
         }
         return .terminateCancel
     }

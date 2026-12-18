@@ -16,6 +16,7 @@ enum {
     VECTORS = 0x200
 };
 struct OpticsR200 {
+    int r100_fog;
     float vector[VECTORS][4]; /* TCL vector state */
     uint32_t sat, sstride, scalar[2]; /* the scalar index and its stride, scalars 0x100-0x101 (materials' shininess) */
     uint32_t range[8]; /* scalars 0x28+: a light's range cutoff, squared */
@@ -35,6 +36,10 @@ OpticsR200 *optics_r200_create(void) {
         r = NULL;
     }
     return r;
+}
+void optics_r200_r100_fog(OpticsR200 *r, int enabled) {
+    r->r100_fog = enabled;
+    r->gen++;
 }
 void optics_r200_destroy(OpticsR200 *r) {
     if (r)
@@ -88,6 +93,11 @@ static uint32_t bits(float f) {
     uint32_t v;
     memcpy(&v, &f, 4);
     return v;
+}
+static float flt(uint32_t v) {
+    float f;
+    memcpy(&f, &v, 4);
+    return f;
 }
 /* A PVS source: register type (1 input, 2 constant), index, swizzle (0-3 xyzw, 4 zero, 5 one). */
 static uint32_t src(unsigned type, unsigned index, unsigned x, unsigned y, unsigned z, unsigned ww) {
@@ -490,15 +500,20 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
     uint32_t planes = cntl & 2 ? G(0x1d84) & (format == 6 ? 0xffffffffu : 0xffff) : 1;
     unsigned channels = planes ? 15 : 0;
     if (planes && (cntl & 2) && planes != (format == 6 ? 0xffffffffu : 0xffff)) {
-        static const uint8_t bit[4] = {2, 1, 0, 3}; /* bytes B, G, R, A */
+        /* F-02: the 16-bit targets by their fields too (ARGB1555, RGB565, ARGB4444; a Mac's Thousands is 1555, where
+         * glColorMask without alpha leaves 0x7fff): every draw under such a mask was refused. Fields B, G, R, A. */
+        static const uint8_t bit[4] = {2, 1, 0, 3};
+        static const uint32_t field[16][4] = {[3] = {0x001f, 0x03e0, 0x7c00, 0x8000},
+                                              [4] = {0x001f, 0x07e0, 0xf800, 0},
+                                              [6] = {0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000},
+                                              [15] = {0x000f, 0x00f0, 0x0f00, 0xf000}};
         channels = 0;
-        for (unsigned k = 0; format == 6 && k < 4; k++)
-            channels |= (planes >> (8 * k) & 0xff) == 0xff ? 1u << bit[k] : 0;
-        for (unsigned k = 0; format == 6 && k < 4; k++)
-            if ((planes >> (8 * k) & 0xff) != 0 && (planes >> (8 * k) & 0xff) != 0xff)
-                channels = 16;
-        if (format != 6 || channels == 16)
-            return refuse(reason, "R200 partial plane mask");
+        for (unsigned k = 0; k < 4; k++) {
+            uint32_t part = planes & field[format][k];
+            if (part && part != field[format][k])
+                return refuse(reason, "R200 partial plane mask"); /* part of a channel */
+            channels |= part ? 1u << bit[k] : 0;
+        }
     }
     w(r, 0x4e0c, channels);
     /* Clip rectangle: RE_TOP_LEFT and RE_WIDTH_HEIGHT (right and bottom inclusive) as SC_SCISSORS (offset 1440). */
@@ -532,6 +547,20 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
     w(r, 0x42b8, ((se >> 3 & 3) != 3 ? 1u : 0) | ((se >> 1 & 3) != 3 ? 2u : 0) | (se & 1 ? 0 : 4u));
     if ((se >> 8 & 3) == 1) /* flat: GL's provoking vertex, the last (PROVOKING_VERTEX 17:16 = 3; shade.flat, u399) */
         w(r, 0x4278, 1 | 3u << 16);
+    /* Polygon offset: SE_CNTL ZBIAS_ENABLE_TRI 18 (POINT 16 and LINE 17 too, but draw.c offsets triangles only) with
+     * SE_ZBIAS_FACTOR 0x1db0 and SE_ZBIAS_CONSTANT 0x1db4, floats: GL's factor, and GL's units in the setup engine's
+     * depth of 0 to 1 (Mesa's r200 driver writes units / 0xffff or / 0xffffff after the depth format) -> the R300's
+     * SU_POLY_OFFSET_ENABLE 0x42b4 front and back, FRONT/BACK_SCALE 0x42a4/0x42ac (factor x 12) and FRONT/BACK_OFFSET
+     * 0x42a8/0x42b0 (units x 4), as draw.c reads them. Quake 3's marks on the 9000 flickered without it (owner 13.12:
+     * soot, blood and lava decals). */
+    if (se >> 18 & 1) {
+        float factor = flt(G(0x1db0)), units = flt(G(0x1db4)) * (depth_format == 0 ? 65535.0f : 16777215.0f);
+        w(r, 0x42b4, 3);
+        w(r, 0x42a4, bits(factor * 12));
+        w(r, 0x42ac, bits(factor * 12));
+        w(r, 0x42a8, bits(units * 4));
+        w(r, 0x42b0, bits(units * 4));
+    }
     /* Vertex format: SE_VTX_FMT_0 Z0 0, W0 1, N0 6, POINT_SIZE 7, DISCRETE_FOG 8, COLOR_n 12:11 + 2n (2 RGB, 3 RGBA
      * floats); SE_VTX_FMT_1 three bits of components per texture set, six sets. One array per component group, in the
      * order of the bits (VAP_VTX_AOS from 3D_LOAD_VBPNTR; u430, the Bump demo: 1843 / 24 with arrays of 4, 3, 4, 4, 4
@@ -635,9 +664,11 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
     unsigned have = 0;
     for (unsigned k = 0; k < (G(0x20c0) & 31) && k < 16; k++)
         have += G(0x20c4 + 12 * (k / 2)) >> (16 * (k & 1)) & 0x7f;
+    unsigned discrete_fog = 0;
     if (f0 >> 8 & 1 && (opcode == 0x35 || have > dwords + color_words[color] + color_words[color1] + color_words[color2] +
                                                    color_words[color3] + texdwords)) {
-        stream[ns] = (uint16_t)(0 | (vp ? 15 : 3) << 8); /* fog: FLOAT_1 into input 3, unused */
+        stream[ns] = (uint16_t)(0 | (vp ? 15 : 3) << 8); /* FLOAT_1 */
+        discrete_fog = (pp >> 22 & 1) && !(G(0x2080) & 1) && !vp;
         ext[ns++] = sel[1];
         dwords++;
     }
@@ -848,7 +879,7 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
      * by SE_TCL_UCP_VERT_BLEND_CTL 9:8 (1 exp, 2 exp2, 3 linear) and vector 0x5d (u403: 0, end / (end - start),
      * -1 / (end - start) linear; 0, 0, -density exp, -density^2 exp2) and blends PP_FOG_COLOR 23:0 by it. Here the
      * factor goes into colour 1's alpha and the R300's fog unit takes it with scale -1 and offset 1.
-     * ponytail: without TCL (the factor in a vertex colour's alpha) the draw goes unfogged; add when a case needs it. */
+     * RAVE without TCL supplies the factor directly in the discrete fog stream. */
     if (vp && (pp >> 22 & 1))
         return refuse(reason, "R200 vertex program with fog not translated");
     unsigned fog = (pp >> 22 & 1) && (G(0x2080) & 1) ? G(0x22c0) >> 8 & 3 : 0;
@@ -906,7 +937,7 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
     }
     if (secondary && !vp && (lit ? (!sepspec || ((secondary & 2) && !fog)) : !color1))
         return refuse(reason, "R200 secondary combiner input has no source");
-    unsigned col1 = fog || sepspec || (!vp && secondary); /* colour 1 leaves the program: the fog factor in its alpha, the specular sum */
+    unsigned col1 = fog || discrete_fog || sepspec || (!vp && secondary); /* colour 1 leaves the program: the fog factor in its alpha, the specular sum */
     uint32_t code[224][4];
     unsigned ni = 0;
 #define I(op, dst, a, b, c) (code[ni][0] = (uint32_t)(op) | (dst), code[ni][1] = (a), code[ni][2] = (b), code[ni++][3] = (c))
@@ -1124,7 +1155,7 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
             I(2, OUT((col1 ? 3u : 2u) + j++, 15), coord, src(2, 200 + t, 0, 1, 2, 3), Zs);
         }
     if (fog) {
-        uint32_t t0 = src(0, 0, 0, 0, 0, 0), zero = src(0, 0, 4, 4, 4, 4), fc = G(0x1c18);
+        uint32_t t0 = src(0, 0, 0, 0, 0, 0), zero = src(0, 0, 4, 4, 4, 4);
         code[ni][0] = 1 | 1u << 20; /* DP4 t0.x = in0 . c5: the eye z */
         code[ni][1] = src(1, 0, 0, 1, 2, 3);
         code[ni][2] = src(2, 5, 0, 1, 2, 3);
@@ -1147,6 +1178,11 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
             code[ni][1] = code[ni][2] = zero;
             code[ni++][3] = t0;
         }
+    } else if (discrete_fog) {
+        I(3, OUT(2, 8), src(1, 3, 0, 0, 0, 0), Zs, Zs);
+    }
+    if (fog || discrete_fog) {
+        uint32_t fc = G(0x1c18);
         w(r, 0x4bc0, 1);
         for (unsigned c = 0; c < 3; c++) /* FG_FOG_COLOR_R, G, B: ten bits */
             w(r, 0x4bc8 + 4 * c, ((fc >> (16 - 8 * c) & 255) * 1023 + 127) / 255);
@@ -1184,7 +1220,8 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
     for (unsigned c = 0; c < 4; c++) /* c5: the modelview's third row */
         put(r, 0x2208, bits(fog ? r->vector[eye + 2][c] : 0));
     for (unsigned c = 0; c < 4; c++) /* c6: the fog parameters */
-        put(r, 0x2208, bits(r->vector[0x5d][c]));
+        /* Jaguar on R100 uploads +1 for linear fog from 0 to 1 at negative eye z. This path uses |z|. */
+        put(r, 0x2208, bits(r->vector[0x5d][c]) ^ (r->r100_fog && fog == 3 && c == 2 ? 0x80000000u : 0));
     if (lit) {
         float view[4] = {0, 0, 1, 0};
         memcpy(&view[3], &r->scalar[back], 4);
@@ -1285,6 +1322,29 @@ int optics_r200_translate(OpticsR200 *r, const uint32_t *reg, uint8_t opcode, co
     r->done_key = key;
     return 1;
 #undef G
+}
+/* ATI's 2D driver emits RECT_LIST copies both with and without ST_DENORMALIZED.
+ * Only infer missing units for a complete one-to-one XY/ST copy of a pitched texture.
+ * Normalized ST, repeated textures, projected geometry and explicit scaling stay intact. */
+void optics_r200_rect_copy(const uint32_t *reg, uint32_t *p, unsigned words) {
+    if (words != 13 || (p[0] & 0xffff003f) != 0x30038 || reg[0x20b0 / 4] != 0x100 ||
+        (reg[0x2080 / 4] & 5) || reg[0x2088 / 4] || reg[0x208c / 4] != 2)
+        return;
+    unsigned pp = reg[0x1c38 / 4], mask = pp >> 4 & 63;
+    if (!mask || (mask & (mask - 1)) || (pp & (1u << 19)))
+        return;
+    unsigned n = __builtin_ctz(mask), tf = tx(reg, n, TX_FORMAT), size = tx(reg, n, TX_SIZE);
+    if ((tf & 0x0f000080) != 0x80 || (tx(reg, n, TX_FILTER) & 0x3f800000) != 0x11000000)
+        return;
+    for (unsigned axis = 0; axis < 2; axis++) {
+        float len = 1 + ((size >> (16 * axis)) & 2047);
+        float origin = flt(p[5 + axis]);
+        if (flt(p[7 + axis]) != 0 || flt(p[3 + axis]) != (axis ? 0 : len) ||
+            flt(p[11 + axis]) != (axis ? len : 0) || flt(p[1 + axis]) - origin != (axis ? 0 : len) ||
+            flt(p[9 + axis]) - origin != (axis ? len : 0))
+            return;
+    }
+    p[3] = p[12] = bits(1);
 }
 unsigned optics_r200_primitive(uint32_t *payload, unsigned words) {
     uint32_t vf = payload[0], count = vf >> 16;

@@ -345,11 +345,9 @@ static int coord(double f, int *out) {
 static double fixed(double a, unsigned frac) {
     return ldexp(trunc(ldexp(a, (int)frac)), -(int)frac);
 }
-static unsigned attr_frac(unsigned k, const PtVsa100 *v) {
-    if (k < 4)
+static unsigned attr_frac(unsigned k) {
+    if (k <= 4)
         return 12;
-    if (k == 4)
-        return (v->r3[RENDER] & 3) == 2 ? 4 : 12;
     return 32; /* W, and S and T since b6-c371 (the texture units take 18 at the pixel) */
 }
 static int grad_write(PtVsa100 *v, unsigned reg, unsigned chips, uint32_t data) {
@@ -432,7 +430,7 @@ static int walk_once(PtVsa100 *v, Point a, Point b, Point c, int sign) {
     if (path & (1u << 26)) {
         double dx = ax + .5 - a.x / 16., dy = ay + .5 - a.y / 16.;
         for (unsigned j = 0; j < 12; j++)
-            p[0][j] += ldexp(floor(ldexp(p[1][j] * dx + p[2][j] * dy, (int)attr_frac(j, v))), -(int)attr_frac(j, v));
+            p[0][j] += ldexp(floor(ldexp(p[1][j] * dx + p[2][j] * dy, (int)attr_frac(j))), -(int)attr_frac(j));
     }
     int x0 = (int)fmax(0, ceil((fmin(a.x, fmin(b.x, c.x)) - 8) / 16.));
     int y0 = (int)fmax(0, ceil((fmin(a.y, fmin(b.y, c.y)) - 8) / 16.));
@@ -551,7 +549,7 @@ static int setup(PtVsa100 *v, int begin) {
         if (!(m & mode))
             continue;
         double p = b.attr[i] - a.attr[i], q = c.attr[i] - a.attr[i];
-        unsigned frac = attr_frac(i, v);
+        unsigned frac = attr_frac(i);
         old_plane[0][i] = fixed(a.attr[i], frac);
         old_plane[1][i] = fixed((p * ey - q * dy) / area, frac);
         old_plane[2][i] = fixed((q * dx - p * ex) / area, frac);

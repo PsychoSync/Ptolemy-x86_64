@@ -47,7 +47,7 @@ SOURCE_DATE_EPOCH=1792972800 make
 ```
 
 The ROM is `obj-ppc/openbios-qemu.elf`. With that epoch and toolchain its SHA-256 is
-`31e616d290e636209276e5d73e6d3af673f68d65d5c4f1050dbb1d1ad4195921`, the ROM of Ptolemy 1.0 beta 6. Earlier betas
+`31e616d290e636209276e5d73e6d3af673f68d65d5c4f1050dbb1d1ad4195921`, the ROM of Ptolemy 1.0 and of beta 6. Earlier betas
 carried `6fd4f3bf753324de355a465c87a9435548585be373b0d6f10d475d79cccaea91` (beta 3),
 `288c1874bc849d5cad6c19ccc7ef4671582a79a1c26e445a44cecccd4f1c95a8` (beta 2) and
 `cf9e57a70b6c9df10a4019d5d5df64e537fa157fa88bd26fb041b6db73229bda` (beta 1, before the cpu node's AltiVec properties).

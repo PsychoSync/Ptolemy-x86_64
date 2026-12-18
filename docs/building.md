@@ -65,7 +65,8 @@ config/scripts/switch-arch ppc
 SOURCE_DATE_EPOCH=1792972800 make
 ```
 
-The ROM is `obj-ppc/openbios-qemu.elf`, built byte for byte the same every time. The ROM of Ptolemy 1.0 beta 6 has
+The ROM is `obj-ppc/openbios-qemu.elf`, built byte for byte the same every time. The ROM of Ptolemy 1.0, the same as
+beta 6's, has
 SHA-256 `31e616d290e636209276e5d73e6d3af673f68d65d5c4f1050dbb1d1ad4195921`; the app carries it as `openbios-ppc` and,
 for Mac OS 9 machines, as `openbios-ppc-v5`. [firmware/README.md](../firmware/README.md) lists what the fork changes.
 
@@ -114,7 +115,8 @@ test. `add-icon.py` adds the Finder icon.
 PT_PRODUCT_ENGINE=build/ptolemy-engine PT_PRODUCT_ROM=openbios-ppc \
 PT_PRODUCT_TOOLS=PtolemyTools.dmg PT_PRODUCT_TOOLS_LEGACY=PtolemyTools-legacy.dmg \
 PT_PRODUCT_TOOLS_CLASSIC=PtolemyToolsClassic.rsrc PT_PRODUCT_V5_OPENBIOS=openbios-ppc \
-PT_PRODUCT_V5_CD=3dfx_Voodoo_5_for_Macintosh.toast PT_PRODUCT_SEED=optics-programs.bin \
+PT_PRODUCT_V5_CD=3dfx_Voodoo_5_for_Macintosh.toast PT_PRODUCT_ATI_IMAGE=emac-ati-drivers.img \
+PT_PRODUCT_DOCK=PtolemyDock.bin PT_PRODUCT_SEED=optics-programs.bin \
     sh tools/build-product.sh --test
 ```
 
@@ -126,6 +128,11 @@ cannot start a machine.
   machines and an image of 3dfx's Voodoo 5 CD for Macintosh. `tools/pack-3dfx-classic.py` checks the CD against
   known hashes and takes 3dfx's drivers, ROM and NDRV from it (`3dfx-drivers.plist`, `Voodoo5.rom`,
   `Voodoo5.ndrv`); they are 3dfx's, so they are not in the repository.
+- `PT_PRODUCT_ATI_IMAGE` is the eMac's ATI driver image: `tools/pack-ati-classic.py` checks it by SHA-256 and takes
+  ATI's Mac OS 9 drivers for the Radeon 9000 (`ati-drivers.plist`), which a new Mac OS 9 gets in place of the older set
+  of its CD. They are ATI's, so they are not in the repository either.
+- `PT_PRODUCT_DOCK` is Ptolemy Dock for Mac OS 9 ([its own repository](https://github.com/dadanobel/ptolemy-dock)),
+  as MacBinary: a new Mac OS 9 offers it once.
 - `PT_PRODUCT_SEED` is a program store the engine writes as it runs
   (`~/Library/Application Support/Ptolemy/optics-programs.bin`): shipped with the app, its shaders are compiled at a
   machine's first start, before the systems ask for them.

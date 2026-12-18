@@ -19,7 +19,7 @@ enum Env {
 }
 
 enum Guest: String {  // the raw value: the system's name in the design kit (beta6 plan/design-kit)
-    case tiger, leopard, panther, jaguar, puma, cheetah, os9 = "mac-os-9"
+    case tiger, leopard, panther, jaguar, puma, cheetah, os9 = "mac-os-9", bios = "ptolemy"
     init(_ identity: InstallerIdentity) {
         switch identity.system {
         case "Leopard": self = .leopard
@@ -28,11 +28,13 @@ enum Guest: String {  // the raw value: the system's name in the design kit (bet
         case "Puma": self = .puma
         case "Cheetah": self = .cheetah
         case "Mac OS 9": self = .os9
+        case "PtolemyBIOS": self = .bios
         default: self = .tiger
         }
     }
-    /* The pane's manner: 10.0 and 10.1 have their own emblems (design kit) but Jaguar's Aqua pinstripes. */
-    var look: Guest { self == .puma || self == .cheetah ? .jaguar : self }
+    /* The pane's manner: 10.0 and 10.1 have their own emblems (design kit) but Jaguar's Aqua pinstripes; a machine
+     * without a system Ptolemy's own emblem and the metal. */
+    var look: Guest { self == .puma || self == .cheetah ? .jaguar : self == .bios ? .tiger : self }
 }
 
 enum Art {
@@ -41,10 +43,13 @@ enum Art {
     }
     static let metal = image("launcher-metal.jpg")
     /* The system's emblem: assets/guest-<name>.png, 256 px (NSImage(named:) keeps it once loaded). */
-    static func tile(_ guest: Guest) -> NSImage? { NSImage(named: "guest-\(guest.rawValue)") }
+    static func tile(_ guest: Guest) -> NSImage? { guest == .bios ? NSApp.applicationIconImage : NSImage(named: "guest-\(guest.rawValue)") }
     /* Inside the stage: Lucida Grande, the system font of both guests (it is still installed on macOS), else the system's. */
+    static let cjk = ["ja", "zh-Hans"].contains(Bundle.main.preferredLocalizations.first ?? "")
     static func font(_ size: CGFloat, bold: Bool = false) -> NSFont {
-        NSFont(name: bold ? "LucidaGrande-Bold" : "LucidaGrande", size: size)
+        // AppKit selects the regional glyph forms for mixed CJK and Latin text.
+        if cjk { return .systemFont(ofSize: size, weight: bold ? .bold : .regular) }
+        return NSFont(name: bold ? "LucidaGrande-Bold" : "LucidaGrande", size: size)
             ?? (bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size))
     }
     static func rgb(_ v: UInt32, _ a: CGFloat = 1) -> NSColor {
@@ -52,17 +57,20 @@ enum Art {
             srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255,
             alpha: a)
     }
-    /* "1.0 beta 6 · dev1": the bundle's version and the build label that tools/build-product.sh writes (PT_PRODUCT_LABEL).
+    /* "1.0 RC dev1": the bundle's version and the build label that tools/build-product.sh writes (PT_PRODUCT_LABEL).
      * The window's subtitle shows it. */
     static let version: String = {
         let info = Bundle.main.infoDictionary ?? [:]
         var s = (info["CFBundleShortVersionString"] as? String ?? "").replacingOccurrences(of: "b", with: " beta ")
-        if let l = info["PtolemyBuildLabel"] as? String, !l.isEmpty { s += (s.isEmpty ? "" : " · ") + l }
+        if let l = info["PtolemyBuildLabel"] as? String, !l.isEmpty { s += (s.isEmpty ? "" : " ") + l }  // "1.0 RC dev1"
         return s
     }()
     /* "Mac OS X Tiger 10.4.11": a system's full name, as the list and the pane show it. */
     static func fullName(_ identity: InstallerIdentity) -> String {
-        identity.classic ? "Mac OS 9" : identity.early ? "Mac OS X \(identity.version)" : "Mac OS X \(identity.system) \(identity.version)"
+        identity.bios ? "PtolemyBIOS" : identity.classic ? "Mac OS 9" : identity.early ? "Mac OS X \(identity.version)" : "Mac OS X \(identity.system) \(identity.version)"
+    }
+    static func systemLabel(_ id: InstallerIdentity) -> String {
+        id.bios ? PT("PtolemyBIOS (experimental)") : "\(fullName(id)) (\(id.build))"
     }
     /* Aspect-fill an image into r (cropped by the current clip). */
     static func fill(_ image: NSImage?, _ r: NSRect, fraction: CGFloat = 1) {
@@ -157,7 +165,7 @@ struct Look {
         switch guest {
         case .jaguar, .puma, .cheetah: Art.stripes(r, 0xffffff, 0xf1f1f1, 2)
         case .panther: NSGradient(colors: [Art.rgb(0xffffff), Art.rgb(0xf2f2f2)])?.draw(in: r, angle: 90)
-        case .tiger:
+        case .tiger, .bios:
             NSGradient(colors: [0xfdfdfd, 0xefefef, 0xe1e1e1, 0xececec].map { Art.rgb($0) }, atLocations: [0, 0.5, 0.51, 1],
                 colorSpace: .sRGB)?.draw(in: r, angle: 90)
         case .leopard:  // translucent over the slate
@@ -200,7 +208,7 @@ struct Look {
         shape.addClip()
         switch guest {
         case .jaguar, .puma, .cheetah: Art.stripes(r, 0xf6f6f6, 0xececec, 2)
-        case .panther, .tiger:
+        case .panther, .tiger, .bios:
             Art.rgb(guest == .panther ? 0xdcdfe3 : 0xc4c8cd).setFill()
             r.fill()
             Art.fill(Art.metal, r, fraction: guest == .panther ? 0.35 : 0.55)
@@ -275,7 +283,7 @@ struct Look {
             for y in stride(from: r.minY, to: guest == .os9 ? min(r.maxY, r.minY + 22) : r.maxY, by: step) {
                 NSRect(x: r.minX, y: y, width: r.width, height: 1).fill(using: .sourceOver)
             }
-        case .tiger, .panther:
+        case .tiger, .panther, .bios:
             Art.rgb(dark ? 0x3a3d41 : 0xb9bcc1).setFill()
             r.fill()
             Art.fill(Art.metal, r)
@@ -303,6 +311,7 @@ struct Look {
 struct StageModel {
     var guest: Guest?  // nil: no machine is selected
     var status = "", name = "", system = "", specs = "", note = "", primary = ""
+    var shared = PT("Clipboard, dropped files, sound"), network = PT("On · Web gateway on")
     var primaryEnabled = true, actionsEnabled = false, busy = false
 }
 struct RowModel {
@@ -423,13 +432,13 @@ final class DockView: NSView {
             needsDisplay = true
         }
     }
-    static let itemWidth: CGFloat = 116, height: CGFloat = 84
+    static let itemWidth: CGFloat = 120, height: CGFloat = 84
     init(_ items: [DockItem]) {
         self.items = items
         super.init(frame: .zero)
         items.forEach(addSubview)
         setAccessibilityRole(.toolbar)
-        setAccessibilityLabel("Machine actions")
+        setAccessibilityLabel(PT("Machine actions"))
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     override var isFlipped: Bool { true }
@@ -505,26 +514,26 @@ final class StageView: NSView {
     }
     let primary: PillButton, dock: DockView
     private let status = NSTextField(labelWithString: ""), name = NSTextField(labelWithString: ""),
-        system = NSTextField(labelWithString: ""), specs = NSTextField(labelWithString: ""),
-        note = NSTextField(wrappingLabelWithString: ""), sharedHead = NSTextField(labelWithString: "SHARED WITH THE MAC"),
-        sharedText = NSTextField(labelWithString: "Clipboard, dropped files, sound"),
-        netHead = NSTextField(labelWithString: "NETWORK"), netText = NSTextField(labelWithString: "On · Web gateway on"),
-        hint = NSTextField(wrappingLabelWithString: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image here"),
+        system = NSTextField(labelWithString: ""), specs = NSTextField(wrappingLabelWithString: ""),
+        note = NSTextField(wrappingLabelWithString: ""), sharedHead = NSTextField(labelWithString: PT("SHARED WITH THE MAC")),
+        sharedText = NSTextField(wrappingLabelWithString: PT("Clipboard, dropped files, sound")),
+        netHead = NSTextField(labelWithString: PT("NETWORK")), netText = NSTextField(labelWithString: PT("On · Web gateway on")),
+        hint = NSTextField(wrappingLabelWithString: PT("Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image here")),
         spinner = NSProgressIndicator(), plate = NSImageView()
     private let badge: NSView
     init(target: AnyObject?) {
-        primary = PillButton("New Machine…", primary: true, target: target, action: #selector(PtolemyApp.primaryAction))
+        primary = PillButton(PT("New Machine…"), primary: true, target: target, action: #selector(PtolemyApp.primaryAction))
         dock = DockView([
-            DockItem("Settings…", symbol: "gearshape", target: target, action: #selector(PtolemyApp.settings)),
-            DockItem("Show in Finder", symbol: "folder", target: target, action: #selector(PtolemyApp.reveal)),
-            DockItem("Web Pages…", symbol: "globe", target: target, action: #selector(PtolemyApp.aboutWeb)),
-            DockItem("Move to Trash…", symbol: "trash", target: target, action: #selector(PtolemyApp.remove)),
+            DockItem(PT("Settings…"), symbol: "gearshape", target: target, action: #selector(PtolemyApp.settings)),
+            DockItem(PT("Show in Finder"), symbol: "folder", target: target, action: #selector(PtolemyApp.reveal)),
+            DockItem(PT("Web Pages…"), symbol: "globe", target: target, action: #selector(PtolemyApp.aboutWeb)),
+            DockItem(PT("Move to Trash…"), symbol: "trash", target: target, action: #selector(PtolemyApp.remove)),
         ])
-        let word = NSTextField(labelWithString: "Drop to add a machine")
+        let word = NSTextField(labelWithString: PT("Drop to add a machine"))
         word.font = .systemFont(ofSize: 15, weight: .semibold)
         word.alignment = .center
-        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 44))
-        word.frame = NSRect(x: 0, y: 12, width: 260, height: 20)
+        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 44))
+        word.frame = NSRect(x: 0, y: 12, width: 320, height: 20)
         word.autoresizingMask = [.width]
         holder.addSubview(word)
         badge = GlassPanel.make(holder, radius: 22)
@@ -538,8 +547,10 @@ final class StageView: NSView {
         plate.setAccessibilityElement(false)
         hint.alignment = .center
         note.maximumNumberOfLines = 2
+        specs.maximumNumberOfLines = 2
+        sharedText.maximumNumberOfLines = 2
         [status, name, system, specs, note, sharedHead, sharedText, netHead, netText, hint].forEach {
-            $0.lineBreakMode = $0 === note || $0 === hint ? .byWordWrapping : .byTruncatingTail
+            $0.lineBreakMode = $0 === note || $0 === hint || $0 === specs || $0 === sharedText ? .byWordWrapping : .byTruncatingTail
             addSubview($0)
         }
         [plate, primary, spinner, dock].forEach(addSubview)
@@ -571,6 +582,7 @@ final class StageView: NSView {
         }
         func set(_ l: NSTextField, _ s: String, _ size: CGFloat, _ bold: Bool, _ color: NSColor) {
             l.stringValue = s
+            l.toolTip = s.isEmpty ? nil : s
             l.font = Art.font(size, bold: bold)
             l.textColor = color
         }
@@ -580,9 +592,9 @@ final class StageView: NSView {
         set(specs, model.specs, 12, false, k.dim)
         set(note, model.note, 11, false, k.dim)
         set(sharedHead, sharedHead.stringValue, 10, true, k.dim)
-        set(sharedText, sharedText.stringValue, 12, false, k.text)
+        set(sharedText, model.shared, 12, false, k.text)
         set(netHead, netHead.stringValue, 10, true, k.dim)
-        set(netText, netText.stringValue, 12, false, k.text)
+        set(netText, model.network, 12, false, k.text)
         set(hint, hint.stringValue, 12, false, k.dim)
         primary.title = model.primary
         primary.isEnabled = model.primaryEnabled
@@ -604,11 +616,12 @@ final class StageView: NSView {
      * in the middle of what is left under the safe area. */
     private var well: NSRect {
         let has = model.guest != nil, top = safeAreaInsets.top + (has ? Self.strip : 0), frame = has ? look.titleHeight + 12 : 0
-        let h: CGFloat = has ? 262 : 204, group = h + (has ? frame + 12 + 24 + DockView.height : 0)
+        let h: CGFloat = has ? 286 : 204, group = h + (has ? frame + 12 + 24 + DockView.height : 0)
         return NSRect(
             x: 24, y: top + max(20, ((bounds.height - top - group) / 2).rounded() - 10) + frame, width: bounds.width - 48, height: h)
     }
     static let strip: CGFloat = 22  // the menu strip's height
+    private var showsTile: Bool { well.width >= 594 }
     private var side: NSRect {  // the tile, or the place to drop an image
         let w = well
         return NSRect(x: w.maxX - 24 - 132, y: w.minY + 24, width: 132, height: 132)
@@ -631,8 +644,8 @@ final class StageView: NSView {
         p.stroke()
         if model.guest != nil {
             k.rule.setFill()
-            NSRect(x: w.minX + 24, y: w.minY + 196, width: w.width - 48, height: 1).fill(using: .sourceOver)
-        } else {
+            NSRect(x: w.minX + 24, y: w.minY + 218, width: w.width - 48, height: 1).fill(using: .sourceOver)
+        } else if showsTile {
             let d = NSBezierPath(roundedRect: side.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
             d.setLineDash([5, 4], count: 2, phase: 0)
             k.dim.setStroke()
@@ -649,28 +662,32 @@ final class StageView: NSView {
     override func layout() {
         super.layout()
         let w = well, s = side, x = w.minX + 24
-        let wide = w.width >= 470  // a narrow pane keeps the text and gives up the tile
+        let wide = showsTile  // a narrow pane keeps the text and gives up the tile
         let tw = w.width - 48 - (wide ? s.width + 24 : 0)
         plate.frame = s
         plate.isHidden = !wide || model.guest == nil
-        hint.frame = s.insetBy(dx: 10, dy: 28)
+        let hintSize = hint.cell?.cellSize(forBounds: s.insetBy(dx: 8, dy: 0)) ?? s.size
+        let hintHeight = min(116, ceil(hintSize.height) + 2)
+        hint.frame = NSRect(x: s.minX + 8, y: s.midY - hintHeight / 2, width: 116, height: hintHeight)
         hint.isHidden = !wide || model.guest != nil
-        status.frame = NSRect(x: x, y: w.minY + 22, width: tw, height: 14)
+        status.frame = NSRect(x: x, y: w.minY + 21, width: tw, height: 18)
         name.frame = NSRect(x: x, y: w.minY + 40, width: tw, height: 34)
         system.frame = NSRect(x: x, y: w.minY + 78, width: tw, height: 18)
-        specs.frame = NSRect(x: x, y: w.minY + 98, width: tw, height: 16)
+        let empty = model.guest == nil && model.system.isEmpty
+        let offset: CGFloat = empty ? 0 : 16
+        specs.frame = NSRect(x: x, y: w.minY + (empty ? 78 : 98), width: tw, height: empty ? 46 : 38)
         let ps = primary.intrinsicContentSize
-        primary.frame = NSRect(x: x, y: w.minY + 126, width: ps.width, height: ps.height)
-        spinner.frame = NSRect(x: primary.frame.maxX + 12, y: w.minY + 133, width: 16, height: 16)
-        note.frame = NSRect(x: x, y: w.minY + 162, width: w.width - 48, height: 30)
+        primary.frame = NSRect(x: x, y: w.minY + 126 + offset, width: ps.width, height: ps.height)
+        spinner.frame = NSRect(x: primary.frame.maxX + 12, y: w.minY + 133 + offset, width: 16, height: 16)
+        note.frame = NSRect(x: x, y: w.minY + 162 + offset, width: w.width - 48, height: 36)
         let half = (w.width - 48) / 2
-        sharedHead.frame = NSRect(x: x, y: w.minY + 212, width: half - 12, height: 13)
-        sharedText.frame = NSRect(x: x, y: w.minY + 228, width: half - 12, height: 16)
-        netHead.frame = NSRect(x: x + half, y: w.minY + 212, width: half - 12, height: 13)
-        netText.frame = NSRect(x: x + half, y: w.minY + 228, width: half - 12, height: 16)
+        sharedHead.frame = NSRect(x: x, y: w.minY + 230, width: half - 12, height: 17)
+        sharedText.frame = NSRect(x: x, y: w.minY + 248, width: half - 12, height: 34)
+        netHead.frame = NSRect(x: x + half, y: w.minY + 230, width: half - 12, height: 17)
+        netText.frame = NSRect(x: x + half, y: w.minY + 249, width: half - 12, height: 22)
         let dw = min(dock.fittingWidth, bounds.width - 48)
         dock.frame = NSRect(x: ((bounds.width - dw) / 2).rounded(), y: w.maxY + 36, width: dw, height: DockView.height)
-        badge.frame = NSRect(x: bounds.midX - 130, y: bounds.midY - 22, width: 260, height: 44)
+        badge.frame = NSRect(x: bounds.midX - 160, y: bounds.midY - 22, width: 320, height: 44)
     }
 }
 
@@ -688,7 +705,7 @@ final class MachineCell: NSTableCellView {
         [name, system, state].forEach { $0.lineBreakMode = .byTruncatingTail }
         tile.imageScaling = .scaleProportionallyUpOrDown
         tile.setAccessibilityElement(false)
-        dot.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Running")
+        dot.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: PT("Running"))
         dot.contentTintColor = .systemGreen
         dot.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8, weight: .regular)
         let text = NSStackView(views: [name, system, state])
@@ -723,7 +740,7 @@ final class MachineCell: NSTableCellView {
 /* The sidebar: the machines in the system's source list (selection, arrow keys, VoiceOver are the table's own). */
 final class SidebarController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private let table = NSTableView(), scroll = NSScrollView()
-    private let foot = NSTextField(wrappingLabelWithString: "Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto the window to add a machine.")
+    private let foot = NSTextField(wrappingLabelWithString: PT("Drop a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image onto the window to add a machine."))
     private var rows = [RowModel](), setting = false
     var selected: ((Int) -> Void)?
     var moved: ((Int, Int) -> Void)?  // a row dragged from one place to the gap before another
@@ -743,7 +760,7 @@ final class SidebarController: NSViewController, NSTableViewDataSource, NSTableV
         table.allowsMultipleSelection = false
         table.dataSource = self
         table.delegate = self
-        table.setAccessibilityLabel("Machines")
+        table.setAccessibilityLabel(PT("Machines"))
         table.registerForDraggedTypes([.ptMachineRow])
         table.draggingDestinationFeedbackStyle = .gap
         scroll.documentView = table
@@ -871,10 +888,10 @@ final class MainWindow: NSObject, NSToolbarDelegate {
     ) -> NSToolbarItem? {
         let spec: (label: String, symbol: String, action: Selector)
         switch id {
-        case .ptNew: spec = ("New Machine", "plus", #selector(PtolemyApp.newMachine))
-        case .ptPrimary: spec = ("Start", "play.fill", #selector(PtolemyApp.primaryAction))
-        case .ptSettings: spec = ("Settings", "gearshape", #selector(PtolemyApp.settings))
-        case .ptReport: spec = ("Report a Problem", "exclamationmark.bubble", #selector(PtolemyApp.report))
+        case .ptNew: spec = (PT("New Machine"), "plus", #selector(PtolemyApp.newMachine))
+        case .ptPrimary: spec = (PT("Start"), "play.fill", #selector(PtolemyApp.primaryAction))
+        case .ptSettings: spec = (PT("Settings"), "gearshape", #selector(PtolemyApp.settings))
+        case .ptReport: spec = (PT("Report a Problem"), "exclamationmark.bubble", #selector(PtolemyApp.report))
         default: return nil
         }
         let item = NSToolbarItem(itemIdentifier: id)
@@ -896,28 +913,48 @@ final class MainWindow: NSObject, NSToolbarDelegate {
     }
 }
 
+extension NetworkMode {
+    var title: String {
+        switch self {
+        case .off: return PT("Off · No network adapter")
+        case .direct: return PT("On · Web gateway off")
+        case .gateway: return PT("On · Web gateway on")
+        }
+    }
+}
+
+private func networkPicker(_ mode: NetworkMode) -> NSPopUpButton {
+    let picker = NSPopUpButton()
+    picker.addItems(withTitles: NetworkMode.allCases.map { $0.title })
+    picker.selectItem(at: mode.rawValue)
+    picker.setAccessibilityLabel(PT("Network:"))
+    picker.toolTip = PT("Off removes Ethernet and disables update offers. Both online modes allow network access. Only the web gateway adapts pages for old browsers. File transfers and the clipboard work independently.")
+    return picker
+}
+
 /* The new machine's sheet: install image, name, disk size, in the system's controls. PtolemyApp sets the handlers. */
 final class NewMachineForm: NSObject {
+    let network = networkPicker(.gateway)
     let window: NSWindow
     let name = NSTextField(string: "Tiger"),
-        chosen = NSTextField(wrappingLabelWithString: "Choose a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image, or drop it onto the window."),
-        diskLabel = NSTextField(labelWithString: "40 GB"),
+        chosen = NSTextField(wrappingLabelWithString: PT("Choose a Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc image, or drop it onto the window.")),
+        diskLabel = NSTextField(labelWithString: PT("40 GB")),
         slider = NSSlider(value: 40, minValue: 8, maxValue: 2047, target: nil, action: nil)
     var choose: (() -> Void)?, create: (() -> Void)?, cancel: (() -> Void)?
     override init() {
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 500, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
         super.init()
-        let title = NSTextField(labelWithString: "New Machine")
+        let title = NSTextField(labelWithString: PT("New Machine"))
         title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        let pick = NSButton(title: "Choose Install DVD…", target: self, action: #selector(pressChoose))
-        let no = NSButton(title: "Cancel", target: self, action: #selector(pressCancel))
-        let yes = NSButton(title: "Create and Install", target: self, action: #selector(pressCreate))
+        let pick = NSButton(title: PT("Choose Install DVD…"), target: self, action: #selector(pressChoose))
+        let no = NSButton(title: PT("Cancel"), target: self, action: #selector(pressCancel))
+        let yes = NSButton(title: PT("Create and Install"), target: self, action: #selector(pressCreate))
         yes.keyEquivalent = "\r"
         no.keyEquivalent = "\u{1b}"
         slider.target = self
         slider.action = #selector(slide)
-        slider.setAccessibilityLabel("Disk size")
+        slider.setAccessibilityLabel(PT("Disk size"))
         chosen.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         chosen.textColor = .secondaryLabelColor
         chosen.preferredMaxLayoutWidth = 330
@@ -933,7 +970,7 @@ final class NewMachineForm: NSObject {
         source.orientation = .vertical
         source.alignment = .leading
         source.spacing = 6
-        let grid = NSGridView(views: [[head("Install DVD:"), source], [head("Name:"), name], [head("Disk size:"), disk]])
+        let grid = NSGridView(views: [[head(PT("Install DVD:")), source], [head(PT("Name:")), name], [head(PT("Disk size:")), disk], [head(PT("Network:")), network]])
         grid.rowSpacing = 14
         grid.columnSpacing = 10
         grid.column(at: 0).xPlacement = .trailing
@@ -957,6 +994,7 @@ final class NewMachineForm: NSObject {
             stack.topAnchor.constraint(equalTo: root.topAnchor), stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             buttons.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -24),
         ])
+        window.setContentSize(stack.fittingSize)
         window.initialFirstResponder = name
     }
     @objc private func pressChoose() { choose?() }
@@ -964,14 +1002,129 @@ final class NewMachineForm: NSObject {
     @objc private func pressCancel() { cancel?() }
     @objc private func slide() {
         slider.doubleValue = slider.doubleValue.rounded()
-        diskLabel.stringValue = "\(Int(slider.doubleValue)) GB"
+        diskLabel.stringValue = PT("%@ GB", Int(slider.doubleValue))
+    }
+}
+
+/* A machine without a system (owner 14.12): the hardware and, if wanted, a CD image to start from, in its own sheet.
+ * Experimental, and the sheet says there is no support. PtolemyApp sets the handlers. */
+final class BareMachineForm: NSObject {
+    let network = networkPicker(.direct)
+    let window: NSWindow
+    let name = NSTextField(string: "PtolemyBIOS"), cpu = NSPopUpButton(), gpu = NSPopUpButton(), ram = NSPopUpButton(),
+        chosen = NSTextField(labelWithString: PT("No CD: Open Firmware's prompt")),
+        diskLabel = NSTextField(labelWithString: PT("16 GB")),
+        slider = NSSlider(value: 16, minValue: 8, maxValue: 2047, target: nil, action: nil)
+    let probe = Installation(installer: "", installerIdentity: InstallerIdentity(version: "bios", build: "experimental"))
+    var cd: URL? { didSet { chosen.stringValue = cd.map { $0.lastPathComponent } ?? PT("No CD: Open Firmware's prompt") } }
+    var choose: (() -> Void)?, create: (() -> Void)?, cancel: (() -> Void)?
+    override init() {
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 360), styleMask: [.titled], backing: .buffered, defer: false)
+        super.init()
+        let title = NSTextField(labelWithString: PT("New Machine Without a System"))
+        title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        let warning = NSTextField(wrappingLabelWithString:
+            PT("Experimental: Open Firmware (PtolemyBIOS) on the hardware below, and any bootable PowerPC CD - MorphOS, Linux and others. Ptolemy does not support systems started this way: no Ptolemy Tools, no tuning, no help."))
+        warning.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        warning.textColor = .secondaryLabelColor
+        warning.widthAnchor.constraint(equalToConstant: 448).isActive = true
+        cpu.addItems(withTitles: cpuChoices(probe).map { "PowerPC " + $0.name })
+        cpu.selectItem(at: cpuChoices(probe).firstIndex { $0.id == "7447a" } ?? 0)
+        for c in gpuChoices(probe) {
+            gpu.addItem(withTitle: c.name)
+            gpu.lastItem?.representedObject = c.id
+        }
+        ram.addItems(withTitles: ramChoices(nil).map(String.init))
+        ram.selectItem(withTitle: "1024")
+        let pick = NSButton(title: PT("Choose CD Image…"), target: self, action: #selector(pressChoose))
+        let clear = NSButton(title: PT("No CD"), target: self, action: #selector(pressClear))
+        let no = NSButton(title: PT("Cancel"), target: self, action: #selector(pressCancel))
+        let yes = NSButton(title: PT("Create and Start"), target: self, action: #selector(pressCreate))
+        yes.keyEquivalent = "\r"
+        no.keyEquivalent = "\u{1b}"
+        slider.target = self
+        slider.action = #selector(slide)
+        chosen.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        chosen.textColor = .secondaryLabelColor
+        chosen.lineBreakMode = .byTruncatingMiddle
+        diskLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        func head(_ s: String) -> NSTextField {
+            let l = NSTextField(labelWithString: s)
+            l.alignment = .right
+            return l
+        }
+        func row(_ views: [NSView]) -> NSStackView {
+            let r = NSStackView(views: views)
+            r.spacing = 8
+            return r
+        }
+        let mb = NSTextField(labelWithString: PT("MB"))
+        mb.textColor = .secondaryLabelColor
+        let grid = NSGridView(views: [
+            [head(PT("Name:")), name], [head(PT("Processor:")), cpu], [head(PT("Graphics:")), gpu], [head(PT("Memory:")), row([ram, mb])],
+            [head(PT("Network:")), network], [head(PT("Disk size:")), row([slider, diskLabel])], [head(PT("CD:")), row([pick, clear])], [NSGridCell.emptyContentView, chosen],
+        ])
+        grid.rowSpacing = 10
+        grid.columnSpacing = 10
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowAlignment = .firstBaseline
+        name.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        slider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        chosen.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        let buttons = NSStackView(views: [no, yes])
+        buttons.spacing = 10
+        let stack = NSStackView(views: [title, warning, grid, buttons])
+        warning.trailingAnchor.constraint(lessThanOrEqualTo: stack.trailingAnchor, constant: -24).isActive = true
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let root = NSView()
+        root.addSubview(stack)
+        window.contentView = root
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: root.topAnchor), stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            buttons.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -24),
+        ])
+        window.setContentSize(stack.fittingSize)
+        window.initialFirstResponder = name
+        cpu.setAccessibilityLabel(PT("Processor"))
+        gpu.setAccessibilityLabel(PT("Graphics card"))
+        ram.setAccessibilityLabel(PT("Memory in megabytes"))
+        slider.setAccessibilityLabel(PT("Disk size"))
+    }
+    /* The record the sheet describes: a machine ready to start (it has no installer phase), the CD kept as its installer. */
+    var item: Installation {
+        var i = probe
+        i.networkMode = NetworkMode(rawValue: network.indexOfSelectedItem) ?? .off
+        i.installer = cd?.path ?? ""
+        i.name = name.stringValue.isEmpty ? "PtolemyBIOS" : name.stringValue
+        i.cpu = cpuChoices(probe)[max(0, cpu.indexOfSelectedItem)].id
+        let card = gpu.selectedItem?.representedObject as? String
+        i.gpu = card == gpuChoices(probe)[0].id ? nil : card
+        i.ram = Int(ram.titleOfSelectedItem ?? "1024") ?? 1024
+        i.diskGiB = Int(slider.doubleValue)
+        i.phase = .ready
+        return i
+    }
+    @objc private func pressChoose() { choose?() }
+    @objc private func pressClear() { cd = nil }
+    @objc private func pressCreate() { create?() }
+    @objc private func pressCancel() { cancel?() }
+    @objc private func slide() {
+        slider.doubleValue = slider.doubleValue.rounded()
+        diskLabel.stringValue = PT("%@ GB", Int(slider.doubleValue))
     }
 }
 
 /* A boot display mode as the settings name it: "1280 × 800 (16:10)"; "screen" fits the Mac's screen. */
 func displayName(_ mode: String) -> String {
     let p = mode.split(separator: "x").compactMap { Int($0) }
-    guard p.count == 2 else { return "Fit the Screen" }
+    guard p.count == 2 else { return PT("Fit the Screen") }
     let ratio = p[0] * 3 == p[1] * 4 ? "4:3" : p[0] * 10 == p[1] * 16 ? "16:10" : "16:9"
     return "\(p[0]) × \(p[1]) (\(ratio))"
 }
@@ -995,17 +1148,24 @@ func hostScreen(_ name: String? = nil) -> HostScreen? {
 
 /* The machine's settings: an alert with display profile, processor, graphics, memory, display, picture and disk. Returns
  * the alert and its controls. */
+/// The CPU Speed row of Settings: its value as a percentage and this Mac's G4 equivalent.
+final class SpeedSlider: NSSlider {  // CPU Speed's steps (cpuSpeedSteps): the processor at the knob in its label
+    let label = NSTextField(labelWithString: "")
+    var steps = [(percent: Int, name: String)]()
+    var percent: Int { steps[Int(doubleValue.rounded())].percent }
+    @objc func changed() { label.stringValue = steps[Int(doubleValue.rounded())].name }
+}
 func settingsAlert(_ item: Installation) -> (
     alert: NSAlert, profile: NSPopUpButton, screen: NSPopUpButton, cpu: NSPopUpButton, gpu: NSPopUpButton, vram: NSPopUpButton,
     ram: NSPopUpButton, disk: NSTextField,
-    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton
+    display: NSPopUpButton, upscale: NSButton, scale: NSPopUpButton, network: NSPopUpButton, speed: SpeedSlider
 ) {
     let alert = NSAlert()
-    alert.messageText = "Settings for \(item.name)"
-    alert.informativeText = "\(Art.fullName(item.shownIdentity)) (\(item.shownIdentity.build))"
-    alert.addButton(withTitle: "Save")
-    alert.addButton(withTitle: "Cancel")
-    if item.phase != .ready { alert.addButton(withTitle: "Resume Installer") }
+    alert.messageText = PT("Settings for %@", item.name)
+    alert.informativeText = Art.systemLabel(item.shownIdentity)
+    alert.addButton(withTitle: PT("Save"))
+    alert.addButton(withTitle: PT("Cancel"))
+    if item.phase != .ready { alert.addButton(withTitle: PT("Resume Installer")) }
     let cpu = NSPopUpButton()
     cpu.addItems(withTitles: cpuChoices(item).map { "PowerPC " + $0.name })
     cpu.selectItem(at: cpuChoices(item).firstIndex(where: { $0.id == item.cpu }) ?? 0)
@@ -1020,21 +1180,21 @@ func settingsAlert(_ item: Installation) -> (
     /* Tiger and Leopard: the card's memory (vramChoices); the row is hidden for the other systems. */
     let vram = NSPopUpButton()
     for v in vramChoices(item) {
-        vram.addItem(withTitle: "\(v) MB")
+        vram.addItem(withTitle: PT("%@ MB", v))
         vram.lastItem?.representedObject = v
     }
     if let v = item.videoMemory { vram.selectItem(at: max(0, vram.indexOfItem(withRepresentedObject: v))) }
     let ram = NSPopUpButton()
-    ram.addItems(withTitles: stride(from: 512, through: 2048, by: 64).map(String.init))
-    ram.selectItem(withTitle: String(item.ram))
+    let sizes = ramChoices(item.installerIdentity)
+    ram.addItems(withTitles: sizes.map(String.init))
+    ram.selectItem(withTitle: String(sizes.last { $0 <= item.ram } ?? sizes[0]))
     let display = NSPopUpButton()
     display.addItems(withTitles: displayModes.map(displayName))
     display.selectItem(at: displayModes.firstIndex(of: item.display ?? "screen") ?? 0)
     let profile = ProfilePopUp()
-    profile.addItems(withTitles: ["Recommended (Window)", "Recommended (Full Screen)", "Custom"])
+    profile.addItems(withTitles: [PT("Recommended (Window)"), PT("Recommended (Full Screen)"), PT("Custom")])
     profile.selectItem(at: displayProfiles.firstIndex(of: item.displayProfile) ?? 0)
-    profile.toolTip = "Window: the widest window that fits this screen. Full Screen: its own desktop. Both pick the size "
-        + "and scale for the system and card, sharp at whole scales. Custom: the display mode below, full screen."
+    profile.toolTip = PT("Window: the widest window that fits this screen. Full Screen: its own desktop. Both pick the size and scale for the system and card, sharp at whole scales. Custom: the display mode below, full screen.")
     profile.custom = display
     profile.target = profile
     profile.action = #selector(ProfilePopUp.changed)
@@ -1043,11 +1203,26 @@ func settingsAlert(_ item: Installation) -> (
     let screen = NSPopUpButton()
     screen.addItems(withTitles: NSScreen.screens.map { $0.localizedName })
     screen.selectItem(withTitle: item.screenName ?? NSScreen.main?.localizedName ?? "")
-    let upscale = NSButton(checkboxWithTitle: "Smooth Scaling (MetalFX)", target: nil, action: nil)
+    let upscale = NSButton(checkboxWithTitle: PT("Smooth Scaling (MetalFX)"), target: nil, action: nil)
     upscale.state = item.upscale ?? true ? .on : .off
     let scale = NSPopUpButton()
-    scale.addItems(withTitles: renderScales.map { $0 == "1" ? "As the System Draws" : "\($0)× Sharper" })
+    scale.addItems(withTitles: renderScales.map { $0 == "1" ? PT("As the System Draws") : PT("%@× Sharper", $0.replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")) })
     scale.selectItem(at: renderScales.firstIndex(of: item.renderScale ?? defaultRenderScale) ?? 0)
+    let network = networkPicker(item.networkMode)
+    let speed = SpeedSlider()
+    speed.steps = cpuSpeedSteps(item.cpu)
+    speed.minValue = 0
+    speed.maxValue = Double(speed.steps.count - 1)
+    speed.numberOfTickMarks = speed.steps.count
+    speed.allowsTickMarkValuesOnly = true
+    speed.doubleValue = Double(speed.steps.firstIndex { $0.percent >= item.cpuSpeed ?? 100 } ?? speed.steps.count - 1)
+    speed.isContinuous = true
+    speed.target = speed
+    speed.action = #selector(SpeedSlider.changed)
+    speed.widthAnchor.constraint(equalToConstant: 180).isActive = true
+    speed.changed()
+    let pace = NSStackView(views: [speed, speed.label])
+    pace.spacing = 8
     let disk = NSTextField(string: String(item.diskGiB))
     disk.widthAnchor.constraint(equalToConstant: 64).isActive = true
     func head(_ s: String) -> NSTextField {
@@ -1055,39 +1230,41 @@ func settingsAlert(_ item: Installation) -> (
         l.alignment = .right
         return l
     }
-    let note = NSTextField(labelWithString: "GB (it can only grow, up to \(max(maxDiskGiB(item.installerIdentity), item.diskGiB)))")
+    let note = NSTextField(labelWithString: PT("GB (it can only grow, up to %@)", max(maxDiskGiB(item.installerIdentity), item.diskGiB)))
     note.textColor = .secondaryLabelColor
     let size = NSStackView(views: [disk, note])
     size.spacing = 6
-    let mb = NSTextField(labelWithString: "MB")
+    let mb = NSTextField(labelWithString: PT("MB"))
     mb.textColor = .secondaryLabelColor
     let memory = NSStackView(views: [ram, mb])
     memory.spacing = 6
     let grid = NSGridView(views: [
-        [head("Profile:"), profile], [head("Show On:"), screen], [head("Processor:"), cpu], [head("Graphics:"), gpu],
-        [head("Video Memory:"), vram], [head("Memory:"), memory], [head("Display:"), display], [head("Picture:"), upscale],
-        [head("3D Graphics:"), scale],
-        [head("Disk:"), size],
+        [head(PT("Profile:")), profile], [head(PT("Show On:")), screen], [head(PT("Processor:")), cpu],
+        [head(PT("CPU Speed:")), pace], [head(PT("Graphics:")), gpu],
+        [head(PT("Video Memory:")), vram], [head(PT("Memory:")), memory], [head(PT("Display:")), display], [head(PT("Picture:")), upscale],
+        [head(PT("3D Graphics:")), scale], [head(PT("Network:")), network],
+        [head(PT("Disk:")), size],
     ])
     grid.rowSpacing = 10
     grid.columnSpacing = 8
     grid.column(at: 0).xPlacement = .trailing
     grid.rowAlignment = .firstBaseline
-    grid.row(at: 1).isHidden = NSScreen.screens.count < 2
-    grid.row(at: 4).isHidden = vramChoices(item).isEmpty  // Video Memory
+    // By the control, not the row's index: rows above may come and go (c425 put CPU Speed above Video Memory).
+    grid.cell(for: screen)?.row?.isHidden = NSScreen.screens.count < 2
+    grid.cell(for: vram)?.row?.isHidden = vramChoices(item).isEmpty  // Video Memory: Tiger and Leopard
     grid.frame = NSRect(origin: .zero, size: grid.fittingSize)
-    profile.setAccessibilityLabel("Display profile")
-    screen.setAccessibilityLabel("The Mac display the machine shows on")
-    cpu.setAccessibilityLabel("Processor")
-    gpu.setAccessibilityLabel("Graphics card")
-    vram.setAccessibilityLabel("Video memory of the graphics card in megabytes")
-    ram.setAccessibilityLabel("Memory in megabytes")
-    disk.setAccessibilityLabel("Disk size in gigabytes")
-    display.setAccessibilityLabel("Display mode at startup")
-    upscale.setAccessibilityLabel("Smooth a picture shown larger than the guest draws it, with MetalFX")
-    scale.setAccessibilityLabel("How much larger than the system asks its 3D graphics are drawn")
+    profile.setAccessibilityLabel(PT("Display profile"))
+    screen.setAccessibilityLabel(PT("The Mac display the machine shows on"))
+    cpu.setAccessibilityLabel(PT("Processor"))
+    gpu.setAccessibilityLabel(PT("Graphics card"))
+    vram.setAccessibilityLabel(PT("Video memory of the graphics card in megabytes"))
+    ram.setAccessibilityLabel(PT("Memory in megabytes"))
+    disk.setAccessibilityLabel(PT("Disk size in gigabytes"))
+    display.setAccessibilityLabel(PT("Display mode at startup"))
+    upscale.setAccessibilityLabel(PT("Smooth a picture shown larger than the guest draws it, with MetalFX"))
+    scale.setAccessibilityLabel(PT("How much larger than the system asks its 3D graphics are drawn"))
     alert.accessoryView = grid
-    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale)
+    return (alert, profile, screen, cpu, gpu, vram, ram, disk, display, upscale, scale, network, speed)
 }
 
 /* The menu bar: the commands of the window with their shortcuts, and the standard application, edit, view and window menus. */
@@ -1112,74 +1289,91 @@ func mainMenu(target: AnyObject) -> NSMenu {
         i.representedObject = name
         return i
     }
-    let recent = NSMenuItem(title: "Recent Disk Images", action: nil, keyEquivalent: "")
-    recent.submenu = NSMenu(title: "Recent Disk Images")
+    let languages = [("de", "Deutsch"), ("en", "English"), ("es", "Español"), ("pt-BR", "Português (Brasil)"),
+                     ("ru", "Русский"), ("zh-Hans", "简体中文"), ("ja", "日本語")]
+    // Only an app override counts as a choice. The global list is the system default.
+    let domain = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
+    let override = (domain?["AppleLanguages"] as? [String])?.first
+    let selected = override.flatMap { Bundle.preferredLocalizations(from: languages.map { $0.0 }, forPreferences: [$0]).first } ?? ""
+    func choice(_ code: String, _ name: String) -> NSMenuItem {
+        let i = item(name, #selector(PtolemyApp.chooseLanguage(_:)), to: target)
+        i.representedObject = code
+        i.state = code == selected ? .on : .off
+        return i
+    }
+    let language = menu(PT("Language"), [choice("", PT("System Default")), .separator()]
+        + languages.map { choice($0.0, $0.1) }
+        + [.separator(), item(PT("Changes take effect the next time you open Ptolemy."), nil)])
+    let recent = NSMenuItem(title: PT("Recent Disk Images"), action: nil, keyEquivalent: "")
+    recent.submenu = NSMenu(title: PT("Recent Disk Images"))
     recent.submenu?.delegate = target as? NSMenuDelegate  // PtolemyApp fills it as it opens
     let bar = NSMenu()
     bar.addItem(
         menu(
             "Ptolemy",
             [
-                item("About Ptolemy", #selector(PtolemyApp.about), to: target), .separator(),
-                item("Settings…", #selector(PtolemyApp.settings), ",", to: target), .separator(),
-                item("Hide Ptolemy", #selector(NSApplication.hide(_:)), "h"),
-                item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
-                item("Show All", #selector(NSApplication.unhideAllApplications(_:))), .separator(),
-                item("Quit Ptolemy", #selector(NSApplication.terminate(_:)), "q"),
+                item(PT("About Ptolemy"), #selector(PtolemyApp.about), to: target), .separator(),
+                item(PT("Settings…"), #selector(PtolemyApp.settings), ",", to: target), language, .separator(),
+                item(PT("Hide Ptolemy"), #selector(NSApplication.hide(_:)), "h"),
+                item(PT("Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
+                item(PT("Show All"), #selector(NSApplication.unhideAllApplications(_:))), .separator(),
+                item(PT("Quit Ptolemy"), #selector(NSApplication.terminate(_:)), "q"),
             ]))
     bar.addItem(
         menu(
-            "File",
+            PT("File"),
             [
-                item("New Machine…", #selector(PtolemyApp.newMachine), "n", to: target),
-                item("Duplicate", #selector(PtolemyApp.duplicate), "d", to: target), .separator(),
-                item("Show in Finder", #selector(PtolemyApp.reveal), "r", [.command, .shift], to: target),
-                item("Machines Folder…", #selector(PtolemyApp.machinesFolder), to: target),
-                item("Move to Trash…", #selector(PtolemyApp.remove), "\u{8}", to: target), .separator(),
-                item("Close", #selector(NSWindow.performClose(_:)), "w"),
+                item(PT("New Machine…"), #selector(PtolemyApp.newMachine), "n", to: target),
+                item(PT("New Machine Without a System…"), #selector(PtolemyApp.newBareMachine), "n", [.command, .option], to: target),
+                item(PT("Duplicate"), #selector(PtolemyApp.duplicate), "d", to: target), .separator(),
+                item(PT("Show in Finder"), #selector(PtolemyApp.reveal), "r", [.command, .shift], to: target),
+                item(PT("Machines Folder…"), #selector(PtolemyApp.machinesFolder), to: target),
+                item(PT("Move to Trash…"), #selector(PtolemyApp.remove), "\u{8}", to: target), .separator(),
+                item(PT("Close"), #selector(NSWindow.performClose(_:)), "w"),
             ]))
     bar.addItem(
         menu(
-            "Edit",
+            PT("Edit"),
             [
-                item("Undo", Selector(("undo:")), "z"), item("Redo", Selector(("redo:")), "z", [.command, .shift]),
-                .separator(), item("Cut", #selector(NSText.cut(_:)), "x"), item("Copy", #selector(NSText.copy(_:)), "c"),
-                item("Paste", #selector(NSText.paste(_:)), "v"),
-                item("Select All", #selector(NSText.selectAll(_:)), "a"),
+                item(PT("Undo"), Selector(("undo:")), "z"), item(PT("Redo"), Selector(("redo:")), "z", [.command, .shift]),
+                .separator(), item(PT("Cut"), #selector(NSText.cut(_:)), "x"), item(PT("Copy"), #selector(NSText.copy(_:)), "c"),
+                item(PT("Paste"), #selector(NSText.paste(_:)), "v"),
+                item(PT("Select All"), #selector(NSText.selectAll(_:)), "a"),
             ]))
     bar.addItem(
         menu(
-            "Machine",
+            PT("Machine"),
             [
-                item("Start", #selector(PtolemyApp.primaryAction), "r", to: target), .separator(),
+                item(PT("Start"), #selector(PtolemyApp.primaryAction), "r", to: target), .separator(),
                 // The running machine's own commands (owner 6.12): its window may be in full screen on another desktop,
                 // where the menu bar is the guest's. Each item carries the engine's command (guest_window_macos.m).
-                command("Show the Machine", "show"), command("Pause or Resume", "pause"), command("Restart", "reset"),
-                command("Shut Down", "shutdown"), .separator(), command("Insert Disk Image…", "insert"), recent,
-                command("Eject CD/DVD", "eject-cd"), command("Eject Disk Image", "eject-disk"), .separator(),
-                command("Send Files to the Machine…", "files"), command("Get Files from the Machine", "export"),
-                .separator(), command("Full Screen On or Off", "fullscreen"), command("Move to Other Display", "display"),
-                command("Take Screenshot", "screenshot"), command("Mute or Unmute Sound", "mute"),
+                command(PT("Show the Machine"), "show"), command(PT("Pause or Resume"), "pause"),
+                command(PT("CPU Speed…"), "cpu-speed"), command(PT("Restart"), "reset"),
+                command(PT("Shut Down"), "shutdown"), .separator(), command(PT("Insert Disk Image…"), "insert"), recent,
+                command(PT("Eject CD/DVD"), "eject-cd"), command(PT("Eject Disk Image"), "eject-disk"), .separator(),
+                command(PT("Send Files to the Machine…"), "files"), command(PT("Get Files from the Machine"), "export"),
+                .separator(), command(PT("Full Screen On or Off"), "fullscreen"), command(PT("Move to Other Display"), "display"),
+                command(PT("Take Screenshot"), "screenshot"), command(PT("Mute or Unmute Sound"), "mute"),
             ]))
     bar.addItem(
         menu(
-            "View",
+            PT("View"),
             [
-                item("Show Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]),
-                item("Show Toolbar", #selector(NSWindow.toggleToolbarShown(_:)), "t", [.command, .option]), .separator(),
-                item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+                item(PT("Show Sidebar"), #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]),
+                item(PT("Show Toolbar"), #selector(NSWindow.toggleToolbarShown(_:)), "t", [.command, .option]), .separator(),
+                item(PT("Enter Full Screen"), #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
             ]))
     let windows = menu(
-        "Window",
-        [item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), item("Zoom", #selector(NSWindow.performZoom(_:)))])
+        PT("Window"),
+        [item(PT("Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m"), item(PT("Zoom"), #selector(NSWindow.performZoom(_:)))])
     bar.addItem(windows)
     NSApp.windowsMenu = windows.submenu
     let help = menu(
-        "Help",
+        PT("Help"),
         [
-            item("Web Pages in Older Systems", #selector(PtolemyApp.aboutWeb), to: target), .separator(),
-            item("Report a Problem…", #selector(PtolemyApp.report), to: target),
-            item("Show Session Logs", #selector(PtolemyApp.logs), to: target),
+            item(PT("Web Pages in Older Systems"), #selector(PtolemyApp.aboutWeb), to: target), .separator(),
+            item(PT("Report a Problem…"), #selector(PtolemyApp.report), to: target),
+            item(PT("Show Session Logs"), #selector(PtolemyApp.logs), to: target),
         ])
     bar.addItem(help)
     NSApp.helpMenu = help.submenu

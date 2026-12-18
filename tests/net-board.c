@@ -150,6 +150,29 @@ static void vsa_board(const uint8_t mac[6], int gem) {
     assert(!pt_bus_access(&bus, lfb[0] + 12, b, 4, 0) && pt_read_le(b, 4) == 0xefcdab89);
     memset(b, 0, sizeof b);
     assert(!pt_bus_access(&bus, lfb[0] + 8, b, 8, 0) && !memcmp(b, pattern, 8));
+    /* A status poll on the 3D page must give the reader the same service
+     * as one on page zero. Neither may consume unpublished data. */
+    const unsigned ports[] = {0x200000, 0x100000, 0x300000, 0};
+    for (unsigned i = 0; i < sizeof ports / sizeof ports[0]; ++i) {
+        const uint32_t setup[][2] = {{0x80024, 0}, {0x80020, 2}, {0x8002c, 0x2000},
+                                     {0x80034, 0x1ffc}, {0x8003c, 0x1ffc}, {0x80024, 0x100}};
+        for (unsigned k = 0; k < sizeof setup / sizeof setup[0]; ++k) {
+            pt_write_le(b, 4, setup[k][1]);
+            assert(!pt_bus_access(&bus, mmio[0] + setup[k][0], b, 4, 1));
+        }
+        pt_write_le(b, 4, 2 | (1u << 3)); /* packet 2, clip0Min */
+        assert(!pt_bus_access(&bus, lfb[0] + 0x2000, b, 4, 1));
+        unsigned busy = ports[i] == 0x300000 ? 0x20000 : 0x200;
+        assert(!pt_bus_access(&bus, mmio[0] + ports[i], b, 4, 0) && (pt_read_le(b, 4) & busy));
+        assert(vsa_chip[0].cmd[11] == 0x2000 && vsa_chip[0].cmd[17] == 1);
+        pt_write_le(b, 4, 0x1234 + i);
+        assert(!pt_bus_access(&bus, lfb[0] + 0x2004, b, 4, 1));
+        assert(!pt_bus_access(&bus, mmio[0] + ports[i], b, 4, 0) && !(pt_read_le(b, 4) & busy));
+        assert(vsa_chip[0].cmd[11] == 0x2008 && vsa_chip[0].cmd[17] == 0);
+        assert(!pt_bus_access(&bus, mmio[0] + 0x100008, b, 4, 0) && pt_read_le(b, 4) == 0x1234 + i);
+    }
+    pt_write_le(b, 4, 0);
+    assert(!pt_bus_access(&bus, mmio[0] + 0x80024, b, 4, 1));
     cfg_fn(16, 1, 4, 2, 1, 1); /* Slave memory off, I/O on. */
     assert(pt_bus_access(&bus, mmio[1] + 0x98, b, 4, 0) && pt_read_le(b, 4) == UINT32_MAX);
     assert(!pt_bus_access(&bus, 0xf2000098u + port[1], b, 4, 0) && pt_read_le(b, 4) == size[1]);

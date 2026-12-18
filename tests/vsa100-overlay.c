@@ -202,7 +202,7 @@ int main(void) {
     /* The overlay inside its window goes row by row as well (overlay_rows): every filter, texel format, scale and
      * offset, the dither's phase and thresholds, both CLUT banks and the bypass, tiles, summing with the desktop, the
      * chroma key, texels at the end of the memory - the same picture as sample_at, or none where it gives none. */
-    unsigned inside = 0, boxed = 0, refused = 0;
+    unsigned inside = 0, boxed = 0, refused = 0, lines = 0, halves = 0;
     for (unsigned a = 0; a < 0x90000; a++) {
         seed = seed * 1103515245u + 12345u;
         ram[a] = (uint8_t)(seed >> 16);
@@ -257,11 +257,33 @@ int main(void) {
             }
         assert(ok == all);
         inside += ok, boxed += ok && (m >> 16 & 3) == 1, refused += !ok;
+        /* pt_vsa100_line: a line is its pixels through pt_vsa100_sample, or none where one of them is none - a line
+         * of this picture, and the line of a chip whose memory holds every other line (line y in row y / 2). */
+        for (unsigned half = 0; half < 2; half++)
+            for (unsigned y = 0; y < h; y++) {
+                unsigned line[48][3], wider[49][3], row = half ? y / 2 : y;
+                int got = pt_vsa100_line(&v, row, y, w, line), want = 1;
+                /* a pixel, a row of the memory, a line of the screen outside the picture */
+                assert(!pt_vsa100_line(&v, row, y, w + 1, wider) && !pt_vsa100_line(&v, h, y, w, wider) &&
+                       !pt_vsa100_line(&v, row, h, w, wider));
+                for (unsigned x = 0; x < w && want; x++) {
+                    unsigned c[3];
+                    want = pt_vsa100_sample(&v, x, row, y, c);
+                    assert(!want || !got || !memcmp(c, line[x], sizeof c));
+                }
+                assert(got == want);
+                lines += (unsigned)got;
+                for (unsigned x = 0; x < w && got && row != y; x++) /* the overlay's texels from the row */
+                    halves += line[x][0] || line[x][1] || line[x][2];
+            }
     }
     v.pci[0x80 / 4] &= ~8u;
     v.preview_filter4 = 0;
     printf("vsa100-overlay: overlay rows = sample_at in %u random pictures (%u through the box filter), %u refused\n",
            inside, boxed, refused);
     assert(inside > 2000 && boxed > 500 && refused > 300);
+    printf("vsa100-overlay: lines = their pixels in %u lines; %u lit pixels in lines of every other row\n", lines,
+           halves);
+    assert(lines > 50000 && halves > 5000);
     puts("vsa100-overlay: pass");
 }

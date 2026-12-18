@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "当 Mac OS X 中的程序使用摄像头时，Ptolemy 会将这台 Mac 的摄像头作为 USB 摄像头提供给该程序。";
+"NSRemovableVolumesUsageDescription" = "Ptolemy 需要访问您选取的 Mac OS X 安装器和外置介质。";

@@ -57,11 +57,8 @@ static PtAboutMars pt_about_mars(double days) {
     return m;
 }
 /* "February 2027: Mars in Leo 25;08, retrograde" - the month of the Gregorian calendar, the sign, degrees;minutes. */
-static void pt_about_caption(char *out, size_t size, double days) {
-    static const char *const month[12] = {"January", "February", "March",     "April",   "May",      "June",
-                                          "July",    "August",   "September", "October", "November", "December"};
-    static const char *const sign[12] = {"Aries", "Taurus",  "Gemini",      "Cancer",    "Leo",      "Virgo",
-                                         "Libra", "Scorpio", "Sagittarius", "Capricorn", "Aquarius", "Pisces"};
+typedef struct { long year; int month, sign, degree, minute, retrograde; } PtAboutDate;
+static PtAboutDate pt_about_date(double days) {
     long l = (long)floor(days + PT_ABOUT_EPOCH + 0.5) + 68569, n = 4 * l / 146097, i, j;
     double now = pt_about_mars(days).longitude, back = now - pt_about_mars(days - 1).longitude;
     int minutes = (int)floor(now * 60);
@@ -70,10 +67,21 @@ static void pt_about_caption(char *out, size_t size, double days) {
     l -= 1461 * i / 4 - 31;
     j = 80 * l / 2447;
     back -= 360 * floor(back / 360 + 0.5);
-    snprintf(out, size, "%s %ld: Mars in %s %d;%02d%s", month[(j + 1 - 12 * (j / 11)) % 12],
-             100 * (n - 49) + i + j / 11, sign[minutes / 1800 % 12], minutes / 60 % 30, minutes % 60,
-             back < 0 ? ", retrograde" : "");
+    PtAboutDate date = {100 * (n - 49) + i + j / 11, (int)((j + 1 - 12 * (j / 11)) % 12),
+                        minutes / 1800 % 12, minutes / 60 % 30, minutes % 60, back < 0};
+    return date;
 }
+#if !defined(__OBJC__) || (!defined(__arm64__) && !defined(__x86_64__))
+static void pt_about_caption(char *out, size_t size, double days) {
+    static const char *const month[12] = {"January", "February", "March",     "April",   "May",      "June",
+                                          "July",    "August",   "September", "October", "November", "December"};
+    static const char *const sign[12] = {"Aries", "Taurus",  "Gemini",      "Cancer",    "Leo",      "Virgo",
+                                         "Libra", "Scorpio", "Sagittarius", "Capricorn", "Aquarius", "Pisces"};
+    PtAboutDate d = pt_about_date(days);
+    snprintf(out, size, "%s %ld: Mars in %s %d;%02d%s", month[d.month], d.year, sign[d.sign], d.degree, d.minute,
+             d.retrograde ? ", retrograde" : "");
+}
+#endif
 
 /* The plate: 112 x 112 pixels of one bit, row 0 at the top, a byte a pixel (1 is ink); a piece is 28 pixels wide. The
  * Earth is in the middle, 0.47 pixels to a part of the model. */
@@ -201,6 +209,11 @@ static void pt_about_board(unsigned char *out, const unsigned char *plate, const
 #ifdef __OBJC__
 #import <Cocoa/Cocoa.h>
 
+#if defined(__arm64__) || defined(__x86_64__)
+#import "../../include/pt_localization.h"
+#else
+#define PTL(key) (key)
+#endif
 @interface PTAboutView : NSView {
     NSString *aboutText; /* the name, then the lines, separated by newlines */
     int board[16];       /* the tile at row i / 4, column i % 4; 0 is the gap */
@@ -241,10 +254,10 @@ static void pt_about_line(NSString *s, NSFont *f, NSColor *c, NSRect b, double y
     [window makeKeyAndOrderFront:nil];
 }
 + (void)showPtolemy:(NSString *)version {
-    [self showTitle:@"About Ptolemy"
-               text:[NSString stringWithFormat:@"Ptolemy\nVersion %@\nMac OS for PowerPC on Apple silicon\n"
+    [self showTitle:PTL(@"About Ptolemy")
+               text:[NSString stringWithFormat:PTL(@"Ptolemy\nVersion %@\nMac OS for PowerPC on Apple silicon\n"
                                                 "Firmware: OpenBIOS, Ptolemy's fork (GPL-2.0)\n"
-                                                "Ptolemy is free software (GPL-2.0-or-later)",
+                                                "Ptolemy is free software (GPL-2.0-or-later)"),
                                                version]];
 }
 /* Random slides from the solved board: every board reached this way can be solved. */
@@ -283,7 +296,6 @@ static void pt_about_line(NSString *s, NSFont *f, NSColor *c, NSRect b, double y
     unsigned char plate[PT_ABOUT_SIDE * PT_ABOUT_SIDE], pixels[PT_ABOUT_SIDE * PT_ABOUT_SIDE];
     NSRect all = NSMakeRect(NSMidX(b) - 112, NSMaxY(b) - 234, 224, 224), runs[PT_ABOUT_SIDE / 2];
     NSFont *font = [NSFont fontWithName:@"Geneva" size:9];
-    char caption[80];
     int x, y;
     if (!font)
         font = [NSFont systemFontOfSize:9];
@@ -306,11 +318,21 @@ static void pt_about_line(NSString *s, NSFont *f, NSColor *c, NSRect b, double y
             }
         NSRectFillList(runs, n);
     }
+#if defined(__arm64__) || defined(__x86_64__)
+    PtAboutDate d = pt_about_date(days);
+    NSArray *signs = @[PTL(@"Aries"), PTL(@"Taurus"), PTL(@"Gemini"), PTL(@"Cancer"), PTL(@"Leo"), PTL(@"Virgo"),
+                       PTL(@"Libra"), PTL(@"Scorpio"), PTL(@"Sagittarius"), PTL(@"Capricorn"), PTL(@"Aquarius"), PTL(@"Pisces")];
+    NSString *caption = [NSString stringWithFormat:PTL(@"Almagest · %ld-%02d · Mars · %@ %d°%02d′%@"),
+                         d.year, d.month + 1, signs[d.sign], d.degree, d.minute, d.retrograde ? PTL(@" (retrograde)") : @""];
+    pt_about_line(caption, font, ink, b, NSMaxY(b) - 256);
+#else
+    char caption[80];
     pt_about_caption(caption, sizeof caption, days);
     pt_about_line([NSString stringWithFormat:@"Almagest, %s", caption], font, ink, b, NSMaxY(b) - 256);
+#endif
     pt_about_line(pt_about_solved(board) && moves
-                      ? [NSString stringWithFormat:@"Put together in %d moves. Click outside to go back.", moves]
-                      : @"Click a piece by the gap. Option: numbers. Outside: back.",
+                      ? [NSString stringWithFormat:PTL(@"Put together in %d moves. Click outside to go back."), moves]
+                      : PTL(@"Click a piece by the gap. Option: numbers. Outside: back."),
                   font, ink, b, NSMaxY(b) - 271);
 }
 /* Four days a tick, fifteen ticks a second: Mars goes round in eleven seconds. Stops once the puzzle is gone. */

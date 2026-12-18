@@ -5,6 +5,8 @@
  * Tiger's driver sets SURFACE_CNTL 0x00200001 (observed after every switch) reach the scanout in order; 16-bit ones land
  * little-endian, as its GPU writes them, and the scanout reads them so. */
 #include "frontend.h"
+#include "pt_gpu_memory.h"
+#include <string.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -30,16 +32,38 @@ static void mmio(PtRadeon *d, unsigned a, uint32_t v) {
         b[i] = (uint8_t)(v >> (8 * i));
     assert(!pt_radeon_mmio(d, a, b, 4, 1));
 }
-int main(void) {
+static uint32_t read32(PtRadeon *d, unsigned a) {
+    uint32_t v;
+    assert(!pt_radeon_mmio(d, a, (uint8_t *)&v, 4, 0));
+    return v;
+}
+static void modes(unsigned mib) {
     static uint8_t ram[4096];
-    PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}, .width = 1000, .height = 700};
+    PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}, .width = 1000, .height = 700, .vram_mb = mib};
     PtRadeon *d;
     assert(!pt_radeon_create(&d, &c));
     scanout(d, 1000, 700, 32, 4000, 3); /* boot console */
     uint8_t at[4];
     assert(!pt_radeon_mmio(d, 0x224, at, 4, 0) && (at[0] | at[1] << 8 | at[2] << 16) == 0x8000); /* not VRAM 0 (u495) */
     uint32_t fb = 1;
-    const uint32_t ap1 = 128u << 20;
+    PtGpuMemory mem;
+    assert(pt_gpu_memory(mib, &mem));
+    const uint32_t ap1 = mem.vram;
+    assert(mem.aperture == ap1 * 2 && mem.base % mem.aperture == 0 &&
+           (uint64_t)mem.base + mem.aperture <= 0xd0000000ull);
+    mmio(d, 0x148, ((mem.base + ap1 - 1) & 0xffff0000) | (mem.base >> 16));
+    assert(read32(d, 0x100) == mem.base && read32(d, 0x104) == mem.base + ap1 && read32(d, 0x108) == ap1);
+    printf("VRAM=%u AP0=%08x AP1=%08x MEMSIZE=%u MiB\n", ap1 >> 20, mem.base, mem.base+ap1, read32(d, 0xf8) >> 20);
+    /* The second CPU aperture can be in a different 256 MiB segment. Check
+     * both ends including lane reversal, and prevent wrapping past BAR0. */
+    mmio(d, 0x0b00, 0x00200001);
+    for (uint32_t off = 0; off < ap1; off += ap1 - 4) {
+        uint8_t rev[4], value[] = {1, 2, 3, 4};
+        assert(!pt_radeon_vram(d, ap1 + off, value, 4, 1));
+        assert(!pt_radeon_vram(d, off, rev, 4, 0) && !memcmp(rev, "\4\3\2\1", 4));
+    }
+    assert(pt_radeon_vram(d, 2 * ap1, at, 4, 0) == EFAULT);
+    assert(pt_radeon_vram(d, 2 * ap1 - 2, at, 4, 1) == EFAULT);
     assert(!pt_radeon_display_mode(d, 800, 600, 8, &fb) && fb == ap1 + 0x8000);
     scanout(d, 800, 600, 8, 1024, 0);
     mmio(d, 0x0b00, 0x00200001);
@@ -71,11 +95,18 @@ int main(void) {
     assert(out[1280] == 0x01 && out[1281] == 0x80);
     assert(!pt_radeon_display_mode(d, 1000, 700, 32 | 0x100, &fb) && fb == 0x8000);
     scanout(d, 1000, 700, 32, 4000, 3);
-    assert(pt_radeon_display_mode(d, 1000, 700, 24, NULL) == EINVAL &&
+    assert(pt_radeon_display_mode(d, 1000, 700, 0, NULL) == EINVAL &&
+           pt_radeon_display_mode(d, 1000, 700, 24, NULL) == EINVAL &&
            pt_radeon_display_mode(d, 1004, 700, 32, NULL) == EINVAL &&
            pt_radeon_display_mode(d, 4104, 700, 8, NULL) == EINVAL /* wider than the R300 CRTC */ && pt_radeon_palette(d, 255, 2, rgb) == EINVAL);
     scanout(d, 1000, 700, 32, 4000, 3);
     pt_radeon_close(d);
+}
+int main(void) {
+    modes(0);
+    modes(64);
+    modes(128);
+    modes(256);
     puts("PASS: display modes 8/16/32 bpp, pitch, framebuffer aperture and swap (also all in aperture 0), colour table; bad requests refused");
     return 0;
 }

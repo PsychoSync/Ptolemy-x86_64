@@ -172,6 +172,8 @@ def arith(xo, sgl, fpscr, a, b, c):
     if nans:
         if any(is_snan(ops[k]) for k in use):
             f = raise_(f, VXSNAN)
+            if xo >= 28 and is_snan(b) and {a & ((1 << 63) - 1), c & ((1 << 63) - 1)} == {0, 0x7FF0000000000000}:
+                f = raise_(f, VXIMZ)
         f = summ(f)
         if any(is_snan(ops[k]) for k in use) and f & VE:
             return None, f, origin

@@ -6,6 +6,19 @@ import DiskArbitration
 import Foundation
 import IOKit
 
+// The format is trusted. Paths, guest names and errors are always arguments.
+func PT(_ key: String, _ values: Any...) -> String {
+    let text = Bundle.main.localizedString(forKey: key, value: key, table: nil)
+    return values.isEmpty ? text : String(format: text, arguments: values.map { String(describing: $0) })
+}
+
+func PTMinutes(_ n: Int) -> String {
+    if Bundle.main.preferredLocalizations.first == "en" {
+        return "Running for \(n) minute\(n == 1 ? "" : "s")"
+    }
+    return PT("Running for %@ min", n)
+}
+
 struct InstallError: Error, CustomStringConvertible, LocalizedError {
     let description: String
     var errorDescription: String? { description }
@@ -14,7 +27,7 @@ struct InstallError: Error, CustomStringConvertible, LocalizedError {
 func check(_ value: Bool, _ message: String) throws { if !value { throw InstallError(message) } }
 func plist(_ data: Data) throws -> [String: Any] {
     guard let p = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-        throw InstallError("Invalid property list")
+        throw InstallError(PT("Invalid property list"))
     }
     return p
 }
@@ -24,18 +37,18 @@ func plistData(_ value: [String: Any]) throws -> Data {
 func regular(_ url: URL) throws {
     var s = stat()
     try check(
-        lstat(url.path, &s) == 0 && s.st_mode & S_IFMT == S_IFREG, "Expected a regular file: \(url.lastPathComponent)")
+        lstat(url.path, &s) == 0 && s.st_mode & S_IFMT == S_IFREG, PT("Expected a regular file: %@", url.lastPathComponent))
 }
 func directory(_ url: URL) throws {
     var s = stat()
     try check(
-        lstat(url.path, &s) == 0 && s.st_mode & S_IFMT == S_IFDIR, "Expected a directory, not a link: \(url.path)")
+        lstat(url.path, &s) == 0 && s.st_mode & S_IFMT == S_IFDIR, PT("Expected a directory, not a link: %@", url.path))
 }
 func checkedChild(_ root: URL, _ relative: String) throws -> URL {
     let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
     try check(
         !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") },
-        "Unsafe relative path")
+        PT("Unsafe relative path"))
     return root.appendingPathComponent(relative)
 }
 func sha1(_ data: Data) -> String { Insecure.SHA1.hash(data: data).map { String(format: "%02x", $0) }.joined() }
@@ -49,7 +62,10 @@ func openSessionLog(_ folder: URL) throws -> (URL, FileHandle) {
     }
     try? fm.moveItem(at: log, to: folder.appendingPathComponent("session-previous.log"))
     fm.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-    return (log, try FileHandle(forWritingTo: log))
+    let handle = try FileHandle(forWritingTo: log)
+    // stdout and stderr keep this lock across the engine's exec and a launcher crash.
+    try check(flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0, PT("Cannot lock this installation"))
+    return (log, handle)
 }
 func command(_ path: String, _ arguments: [String]) throws -> Data {
     let p = Process()
@@ -82,20 +98,28 @@ func command(_ path: String, _ arguments: [String]) throws -> Data {
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     group.wait()
-    try check(
-        p.terminationReason == .exit && p.terminationStatus == 0,
-        "\(URL(fileURLWithPath: path).lastPathComponent): \(String(decoding: errorData.prefix(8192), as: UTF8.self))")
+    let name = URL(fileURLWithPath: path).lastPathComponent  // hdiutil names itself: "hdiutil: attach failed - ..."
+    let text = String(decoding: errorData.prefix(8192), as: UTF8.self).split(separator: "\n").filter { !$0.contains("WARNING:") }.joined(separator: "\n")
+    try check(p.terminationReason == .exit && p.terminationStatus == 0, text.hasPrefix(name + ":") ? text : name + ": " + text)
     return data
 }
 final class ProductLock {
     private var fd: Int32 = -1
     init(_ folder: URL) throws {
         fd = open(folder.appendingPathComponent("session.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw InstallError("Cannot lock this installation") }
+        guard fd >= 0 else { throw InstallError(PT("Cannot lock this installation")) }
+        // Check the previous engine only after we own the launcher's lock.
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
             close(fd)
             fd = -1
-            throw InstallError("This installation is already in use")
+            throw InstallError(PT("This installation is already in use"))
+        }
+        let log = open(folder.appendingPathComponent("session.log").path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if log >= 0 {
+            defer { close(log) }
+            try check(flock(log, LOCK_SH | LOCK_NB) == 0, PT("This installation is already in use"))
+        } else {
+            try check(errno == ENOENT, PT("Cannot lock this installation"))
         }
     }
     deinit { if fd >= 0 { close(fd) } }
@@ -104,7 +128,7 @@ struct InstallerIdentity: Codable {
     var version: String
     var build: String
     var system: String {  // the machine's name for the system: words and look follow it
-        version.hasPrefix("10.5")
+        bios ? "PtolemyBIOS" : version.hasPrefix("10.5")
             ? "Leopard"
             : version.hasPrefix("10.3") ? "Panther" : version.hasPrefix("10.2") ? "Jaguar"
             : version.hasPrefix("10.1") ? "Puma" : version.hasPrefix("10.0") ? "Cheetah" : classic ? "Mac OS 9" : "Tiger"
@@ -112,7 +136,57 @@ struct InstallerIdentity: Codable {
     /// Mac OS X 10.0 and 10.1 (owner, 7.12: supported, not tuned in detail): the 7400, the mouse, GMAC, no Tools.
     var early: Bool { ["Cheetah", "Puma"].contains(system) }
     var classic: Bool { version.hasPrefix("9") }  // Mac OS 9 (os9Installer): no Mac OS X volume, kernel or Tools
-    var tools: Bool { !classic }  // Jaguar and Panther get their own build of Ptolemy Tools (ProductResources.medium)
+    /// A machine without a system (owner 14.12, dev1): Open Firmware, the hardware chosen and any bootable CD - MorphOS,
+    /// Linux and the like. No Tools, no tuning, no support (the window says so).
+    var bios: Bool { version == "bios" }
+    var tools: Bool { !classic && !bios }  // Jaguar and Panther get their own build of Ptolemy Tools (ProductResources.medium)
+}
+/// A raw disc image whose Mac volume runs past the end of the file - a cut download or copy (owner 15.12: a Puma image
+/// 62 MB short, which hdiutil only calls "not recognized"): the volumes of its Apple partition map, or the one at its
+/// start, by their own size (HFS Plus: block size x blocks; HFS: first allocation block + blocks x their size).
+func discImageComplete(_ url: URL) throws {
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    let size = try file.seekToEnd()
+    func read(_ at: UInt64, _ n: Int) -> [UInt8] {
+        guard at + UInt64(n) <= size, (try? file.seek(toOffset: at)) != nil, let d = try? file.read(upToCount: n), d.count == n else { return [] }
+        return [UInt8](d)
+    }
+    func be(_ b: [UInt8], _ at: Int, _ n: Int) -> UInt64 { b[at..<at + n].reduce(0) { $0 << 8 | UInt64($1) } }
+    if size >= 512 && read(size - 512, 4) == Array("koly".utf8) { return }  // UDIF: hdiutil checks its own
+    /// Where the data of the volume that starts at `at` ends; a partition's end when its header is past the file. HFS:
+    /// past its last allocated block - a CD's volume may claim more than was pressed (Zork Nemesis's: 75 MB of free
+    /// blocks past the disc's end); an HFS wrapper: its HFS Plus volume; HFS Plus: its size.
+    func end(_ at: UInt64, _ partitionEnd: UInt64, embedded: Bool = false) throws -> UInt64 {
+        let v = read(at + 1024, 130)
+        // a0189: a wrapper must point to HFS Plus, never to itself or another wrapper.
+        if embedded { try check(v.count == 130 && v[0] == 0x48 && (v[1] == 0x2b || v[1] == 0x58), PT("Not a Mac OS 9 CD image")) }
+        guard v.count == 130 else { return partitionEnd }
+        if v[0] == 0x48 && (v[1] == 0x2b || v[1] == 0x58) { return at &+ be(v, 40, 4) &* be(v, 44, 4) }  // "H+", "HX"; wrapping: a damaged header must not stop the program
+        guard v[0] == 0x42 && v[1] == 0x44 else { return at }  // "BD"
+        let size = be(v, 20, 4), first = at + be(v, 28, 2) * 512, blocks = be(v, 18, 2)
+        if v[124] == 0x48 && v[125] == 0x2b { return try end(first + be(v, 126, 2) * size, partitionEnd, embedded: true) }  // drEmbedSigWord, drEmbedExtent
+        let bits = read(at + be(v, 14, 2) * 512, Int((blocks + 7) / 8))  // the volume bitmap
+        let used = bits.lastIndex { $0 != 0 }.map { UInt64($0 * 8 + 8 - bits[$0].trailingZeroBitCount) } ?? 0
+        return first + (bits.isEmpty ? blocks : used) * size
+    }
+    var needed: UInt64 = 0
+    if read(0, 2) == [0x45, 0x52] {  // "ER": the Apple partition map, entries in 512-byte blocks
+        for i in 1..<64 {
+            let e = read(UInt64(512 * i), 512)
+            guard e.count == 512 && e[0] == 0x50 && e[1] == 0x4d else { break }  // "PM"
+            let start = be(e, 8, 4) * 512
+            if ["Apple_HFS", "Apple_HFSX"].contains(String(decoding: e[48..<80].prefix { $0 != 0 }, as: UTF8.self)) {
+                needed = try max(needed, end(start, start + be(e, 12, 4) * 512))
+            }
+        }
+    } else {
+        needed = try end(0, 0)
+    }
+    guard needed <= size else {  // the count only when it is missing: UInt64
+        throw InstallError(PT("This disc image is incomplete: %@ MB at its end are missing (a cut download or copy). Download or copy it again.",
+                              (needed - size - 1) >> 20 + 1))
+    }
 }
 /// A Mac OS 9 install CD image, read raw: macOS 10.15 and later mount no HFS Standard volume. An Apple partition map
 /// (or none) and an HFS Standard volume whose Finder info names a blessed System Folder. Mac OS X discs are HFS Plus,
@@ -125,7 +199,7 @@ func os9Installer(_ url: URL) throws -> InstallerIdentity {
     func block(_ at: UInt64, _ n: Int) throws -> [UInt8] {
         try file.seek(toOffset: at)
         let d = try file.read(upToCount: n) ?? Data()
-        try check(d.count == n, "Not a Mac OS 9 CD image")
+        try check(d.count == n, PT("Not a Mac OS 9 CD image"))
         return [UInt8](d)
     }
     func be(_ b: [UInt8], _ at: Int) -> UInt64 { b[at..<at + 4].reduce(UInt64(0)) { $0 << 8 | UInt64($1) } }
@@ -138,15 +212,43 @@ func os9Installer(_ url: URL) throws -> InstallerIdentity {
             if String(decoding: e[48..<80].prefix { $0 != 0 }, as: UTF8.self) == "Apple_HFS" { starts.append(be(e, 8) * 512) }
         }
     }
+    var plain = false, plus = false  // HFS volumes without a system; HFS Plus ones (Mac OS X's, or in a wrapper)
     for start in starts {
         let mdb = try block(start + 1024, 162)
-        guard mdb[0] == 0x42 && mdb[1] == 0x44 && be(mdb, 92) != 0 && !(mdb[124] == 0x48 && mdb[125] == 0x2b) else {
+        let hfs = mdb[0] == 0x42 && mdb[1] == 0x44, wrapper = mdb[124] == 0x48 && mdb[125] == 0x2b  // "BD"; drEmbedSigWord "H+"
+        plus = plus || hfs && wrapper || mdb[0] == 0x48 && (mdb[1] == 0x2b || mdb[1] == 0x58)
+        guard hfs && !wrapper else { continue }
+        guard be(mdb, 92) != 0 else {  // drFndrInfo[0]: no blessed System Folder
+            plain = true
             continue
-        }  // "BD", drFndrInfo[0]; drEmbedSigWord "H+": a wrapper
+        }
         let name = String(decoding: mdb[37..<37 + min(Int(mdb[36]), 27)], as: UTF8.self)
-        return InstallerIdentity(version: "9", build: name)
+        /* The System file's 'vers' 1 names the release ("9.2.1"; owner 15.12: read what the disc says). */
+        guard let system = try? os9CDFork(url, "", { parent, blessed, name, kind in
+            parent == blessed && name == Array("System".utf8) && kind == Array("zsysMACS".utf8)
+        }), let found = (try? os9Resources(system.fork, ""))?.first(where: { $0.kind == "vers" && $0.id == 1 }).map({ [UInt8]($0.data) }),
+            found.count > 7, Int(found[6]) <= found.count - 7
+        else { return InstallerIdentity(version: "9", build: name) }
+        let release = String(decoding: found[7..<7 + Int(found[6])], as: UTF8.self)
+        try check(found[0] >= 0x09, PT("Mac OS %@ is older than Mac OS 9. Ptolemy installs Mac OS 9 and Mac OS X 10.0-10.5 for PowerPC.", release))
+        return InstallerIdentity(version: "9", build: release.isEmpty ? name : release)
     }
-    throw InstallError("Not a Mac OS 9 CD image")
+    /* An HFS disc without a system (a game's, a driver CD): macOS mounts no HFS Standard volume, so it is said here. */
+    throw InstallError(
+        plain && !plus
+            ? PT("No Mac OS on this disc: no Mac OS 9 System Folder and no Mac OS X SystemVersion.plist.") : PT("Not a Mac OS 9 CD image"))
+}
+/// What the disc image the user chose installs (owner 15.12: read what the disc says): a Mac OS 9 CD read raw - its own
+/// reason when it is no installer for Ptolemy (too old, no system) - else a Mac OS X installer, attached.
+func installerIdentity(_ url: URL) throws -> InstallerIdentity {
+    try discImageComplete(url)
+    do { return try os9Installer(url) } catch let e as InstallError where e.description != PT("Not a Mac OS 9 CD image") { throw e } catch {}
+    let image: ImageMount
+    do { image = try ImageMount(image: url, readOnly: true) } catch {
+        throw InstallError(PT("Not a PowerPC Mac OS 9, Jaguar, Panther, Tiger or Leopard install disc: %@", error))
+    }
+    defer { try? image.close() }
+    return try validateSystemVolume(image.volume)
 }
 /// A file's resource fork on the user's Mac OS 9 CD (HFS Standard, read raw): catalog leaves, then the fork's three
 /// extents. `want` picks the file by its catalog record: parent folder, the CD's blessed folder, name, type and creator.
@@ -274,7 +376,7 @@ func resourceFork(_ items: [(kind: String, id: Int, attributes: UInt8, data: Dat
 /// which Drive Setup itself writes to the first two Apple_Driver_ATA partitions (the second with byte 24 set to 0x44, as
 /// it leaves it there).
 func os9Drivers(_ cd: URL) throws -> (first: Data, second: Data) {
-    let bad = "This Mac OS 9 CD has no Drive Setup to take the disk driver from"
+    let bad = PT("This Mac OS 9 CD has no Drive Setup to take the disk driver from")
     let r = try os9CDFork(cd, bad) { _, _, _, kind in kind == Array("APPLdrst".utf8) }  // "Drive Setup 1.9.2" on MacOS9Lives' CD
     var found = [String: Data]()
     for x in try os9Resources(r.fork, bad) where (x.kind == "ptDR" && x.id == 129) || (x.kind == "MDVR" && x.id == 200) {
@@ -290,7 +392,7 @@ func os9Drivers(_ cd: URL) throws -> (first: Data, second: Data) {
 /// wrapper System - as 'boot' 2, with the System's vers 1 and 2, itlc 0, itlb 0 and KCHR 0, as Drive Setup's has them.
 /// Apple's code comes from the user's CD only.
 func os9WrapperSystem(_ cd: URL) throws -> (system: Data, boot: [UInt8]) {
-    let bad = "This Mac OS 9 CD's System has no HFS Plus start-up ('boot' 22460)"
+    let bad = PT("This Mac OS 9 CD's System has no HFS Plus start-up ('boot' 22460)")
     let r = try os9CDFork(cd, bad) { parent, blessed, name, kind in
         parent == blessed && name == Array("System".utf8) && kind == Array("zsysMACS".utf8)
     }
@@ -445,7 +547,7 @@ func os9Checksum(_ d: [UInt8]) -> UInt32 {
 /// The first 1 MiB of a Mac OS 9 disk of `blocks` 512-byte blocks: block 0 with its driver list, the partition map
 /// (the map, the two ATA drivers at u308's sizes and markers, Apple_HFS to the end) and the drivers. Returns the band and
 /// the HFS partition's entry (Open Firmware's hd:N).
-func os9FirstBand(first: Data, second: Data, blocks total: UInt32) -> (band: Data, hfs: Int) {
+func os9FirstBand(first: Data, second: Data, blocks total: UInt32) throws -> (band: Data, hfs: Int) {
     var out = [UInt8](repeating: 0, count: 1 << 20)
     func put16(_ v: Int, _ o: Int) {
         out[o] = UInt8(v >> 8 & 255)
@@ -456,6 +558,8 @@ func os9FirstBand(first: Data, second: Data, blocks total: UInt32) -> (band: Dat
         put16(Int(v & 0xffff), o + 2)
     }
     func put(_ bytes: [UInt8], _ o: Int) { for (i, c) in bytes.enumerated() { out[o + i] = c } }
+    let bad = PT("This Mac OS 9 CD has no Drive Setup to take the disk driver from")
+    try check(first.count > 24 && second.count > 24, bad)
     var two = [UInt8](second)
     two[24] = 0x44
     let wiki: [UInt8] = [0x77, 0x69, 0x6b, 0x69, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0]
@@ -467,7 +571,10 @@ func os9FirstBand(first: Data, second: Data, blocks total: UInt32) -> (band: Dat
     put32(total, 4)
     put16(drivers.count, 16)
     for (k, d) in drivers.enumerated() {
-        let blocks = (d.0.count + 511) / 512, code = d.0 + [UInt8](repeating: 0, count: blocks * 512 - d.0.count)
+        // a0191: both driver partitions must fit in the first band.
+        let blocks = (d.0.count + 511) / 512
+        try check(Int(at) + max(d.1, blocks) <= out.count / 512, bad)
+        let code = d.0 + [UInt8](repeating: 0, count: blocks * 512 - d.0.count)
         put(code, Int(at) * 512)
         put32(at, 18 + 8 * k)
         put16(blocks, 22 + 8 * k)
@@ -503,7 +610,7 @@ func prepareOS9Disk(
 ) throws -> Int {
     let drivers = try os9Drivers(cd)
     let wrapperSystem = try os9WrapperSystem(cd)
-    let first = os9FirstBand(first: drivers.first, second: drivers.second, blocks: blocks)
+    let first = try os9FirstBand(first: drivers.first, second: drivers.second, blocks: blocks)
     var band = first.band
     let hfs = first.hfs, e = 512 * hfs
     func get32(_ o: Int) -> Int { (0..<4).reduce(0) { $0 << 8 | Int(band[o + $1]) } }
@@ -525,7 +632,7 @@ func prepareOS9Disk(
         let whole = entities.compactMap({ $0["dev-entry"] as? String }).first(where: {
             $0.range(of: "^/dev/disk[0-9]+$", options: .regularExpression) != nil
         })
-    else { throw InstallError("The Mac OS 9 disk could not be attached to format it") }
+    else { throw InstallError(PT("The Mac OS 9 disk could not be attached to format it")) }
     defer { _ = try? execute("/usr/bin/hdiutil", ["detach", whole]) }
     let raw = whole.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
     _ = try execute("/sbin/newfs_hfs", ["-v", "Macintosh HD", raw + "s\(hfs)"])
@@ -540,41 +647,136 @@ func prepareOS9Disk(
     }
     return hfs
 }
+/// A Mac OS file's type and creator from its Finder info ("zsysMACS"); nil without one.
+func finderKind(_ url: URL) -> String? {
+    var info = [UInt8](repeating: 0, count: 32)
+    guard getxattr(url.path, "com.apple.FinderInfo", &info, 32, 0, 0) >= 8 else { return nil }
+    return String(decoding: info[0..<8], as: UTF8.self)
+}
+/// Mac OS 9's System Folder and its special folders in any language (owner 14.12: a Chinese and a Japanese CD install
+/// "系统文件夹" and "システムフォルダ"): the volume's folder holding the System file ('zsys' 'MACS'), else "System Folder";
+/// Extensions, Control Panels, Preferences and Startup Items by the names FindFolder takes - the System's folder
+/// descriptors ('nfd#' 0: Startup Items is only there on the Chinese and Japanese CDs) and its 'fld#' 0, in its script
+/// ('itlc' 0) - else the English ones.
+struct ClassicFolders {
+    let system: URL, extensions: URL, controlPanels: URL, preferences: URL, startupItems: URL
+    let extensionsDisabled: URL, controlPanelsDisabled: URL  // Extensions Manager's folders ('extD', 'ctrD': only in 'nfd#')
+    init(_ volume: URL) {
+        let fm = FileManager.default
+        var system = volume.appendingPathComponent("System Folder"), file: URL? = nil
+        for folder in (try? fm.contentsOfDirectory(at: volume, includingPropertiesForKeys: nil)) ?? [] {
+            if let f = ((try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).first(where: {
+                finderKind($0) == "zsysMACS"
+            }) {
+                system = folder
+                file = f
+                break
+            }
+        }
+        var names = ["extn": "Extensions", "ctrl": "Control Panels", "pref": "Preferences", "strt": "Startup Items",
+                     "extD": "Extensions (Disabled)", "ctrD": "Control Panels (Disabled)"]
+        if let file, let fork = try? Data(contentsOf: file.appendingPathComponent("..namedfork/rsrc")),
+            let all = try? os9Resources([UInt8](fork), "")
+        {
+            let script = all.first { $0.kind == "itlc" && $0.id == 0 && $0.data.count >= 2 }.map {
+                UInt32($0.data[$0.data.startIndex]) << 8 | UInt32($0.data[$0.data.startIndex + 1])
+            } ?? 0  // smRoman; the Mac script codes are the Mac CFStringEncodings
+            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(script))
+            func take(_ kind: String, _ b: [UInt8], _ at: Int, _ n: Int) {
+                if names[kind] != nil, n > 0, let name = String(bytes: b[at..<at + n], encoding: encoding) { names[kind] = name }
+            }
+            if let fld = all.first(where: { $0.kind == "fld#" && $0.id == 0 }) {
+                let b = [UInt8](fld.data)
+                var i = 0
+                while i + 8 <= b.count {  // type, version, length, name, padded to even
+                    let n = Int(b[i + 6]) << 8 | Int(b[i + 7])
+                    guard i + 8 + n <= b.count else { break }
+                    take(String(decoding: b[i..<i + 4], as: UTF8.self), b, i + 8, n)
+                    i += 8 + n + (n & 1)
+                }
+            }
+            if let nfd = all.first(where: { $0.kind == "nfd#" && $0.id == 0 }), nfd.data.count >= 2 {
+                let b = [UInt8](nfd.data)
+                var i = 2  // a count; each: size, type, flags, class, location, badge (8), reserved, the name, padded to even
+                for _ in 0..<(Int(b[0]) << 8 | Int(b[1])) {
+                    guard i + 33 <= b.count, i + 33 + Int(b[i + 32]) <= b.count else { break }
+                    take(String(decoding: b[i + 4..<i + 8], as: UTF8.self), b, i + 33, Int(b[i + 32]))
+                    i += 33 + Int(b[i + 32])
+                    i += i & 1
+                }
+            }
+        }
+        self.system = system
+        extensions = system.appendingPathComponent(names["extn"]!)
+        controlPanels = system.appendingPathComponent(names["ctrl"]!)
+        preferences = system.appendingPathComponent(names["pref"]!)
+        startupItems = system.appendingPathComponent(names["strt"]!)
+        extensionsDisabled = system.appendingPathComponent(names["extD"]!)
+        controlPanelsDisabled = system.appendingPathComponent(names["ctrD"]!)
+    }
+}
 /// True when the disk holds an installed Mac OS 9 - its System Folder has System, Finder and the Mac OS ROM file that Open
 /// Firmware starts (u341: an interrupted install left System alone) - so the installer's session may end with Shut Down.
 func os9Installed(_ folder: URL) -> Bool {
     guard let disk = try? ImageMount(image: folder.appendingPathComponent("Tiger.sparsebundle"), readOnly: true) else { return false }
     defer { try? disk.close() }
-    return ["System", "Finder", "Mac OS ROM"].allSatisfy {
-        FileManager.default.fileExists(atPath: disk.volume.appendingPathComponent("System Folder/" + $0).path)
-    }
+    let system = ClassicFolders(disk.volume).system
+    let kinds = Set(((try? FileManager.default.contentsOfDirectory(at: system, includingPropertiesForKeys: nil)) ?? []).compactMap(finderKind))
+    return ["zsysMACS", "FNDRMACS", "tbxichrp"].allSatisfy(kinds.contains)
 }
 /// Mac OS 9 on this board stops at startup in the Energy Saver control panel (u315-u318); without it nothing else broke
-/// (owner, 1.12: bypass it). After the installer it moves to Control Panels (Disabled), as Extensions Manager would.
-/// ponytail: English folder names only; a localized System Folder keeps Energy Saver (add the names when one is seen).
+/// (owner, 1.12: bypass it). After the installer it moves to Control Panels (Disabled) - in the system's language - as
+/// Extensions Manager would. Found by its kind ('APPC' 'wnkl', the owner's disk) in any language, or by its English name.
 func disableEnergySaver(_ volume: URL) throws {
     let fm = FileManager.default
-    let system = volume.appendingPathComponent("System Folder")
-    try directory(system)
-    let from = system.appendingPathComponent("Control Panels/Energy Saver")
-    guard fm.fileExists(atPath: from.path) else { return }
-    let off = system.appendingPathComponent("Control Panels (Disabled)")
+    let folders = ClassicFolders(volume)
+    try directory(folders.system)
+    guard let from = ((try? fm.contentsOfDirectory(at: folders.controlPanels, includingPropertiesForKeys: nil)) ?? []).first(where: {
+        finderKind($0) == "APPCwnkl" || $0.lastPathComponent == "Energy Saver"
+    }) else { return }
+    let off = folders.controlPanelsDisabled
     try fm.createDirectory(at: off, withIntermediateDirectories: true)
-    try fm.moveItem(at: from, to: off.appendingPathComponent("Energy Saver"))
+    try fm.moveItem(at: from, to: off.appendingPathComponent(from.lastPathComponent))
 }
 /// Ptolemy Tools Classic (guest/tools-classic) into Mac OS 9's Extensions: an empty data fork, the extension's resource
 /// fork with its custom icon (add-icon.py), type 'INIT', creator 'ptol', hasCustomIcon (0x0400). An earlier copy of
-/// ours is overwritten. ponytail: English folder names only, as disableEnergySaver.
+/// ours is overwritten.
 func installToolsClassic(_ volume: URL, _ rsrc: URL) throws {
-    let ext = volume.appendingPathComponent("System Folder/Extensions")
+    let ext = ClassicFolders(volume).extensions
     try directory(ext)
     let fork = try Data(contentsOf: rsrc)
-    try check(fork.count >= 16 && fork.count <= 1 << 20, "Invalid Tools Classic resources")
+    try check(fork.count >= 16 && fork.count <= 1 << 20, PT("Invalid Tools Classic resources"))
     let file = ext.appendingPathComponent("Ptolemy Tools")
     try Data().write(to: file)
     try fork.write(to: file.appendingPathComponent("..namedfork/rsrc"))
     let info: [UInt8] = Array("INITptol".utf8) + [0x04, 0x00] + [UInt8](repeating: 0, count: 22)
-    try check(setxattr(file.path, "com.apple.FinderInfo", info, info.count, 0, 0) == 0, "Tools Classic: no Finder info")
+    try check(setxattr(file.path, "com.apple.FinderInfo", info, info.count, 0, 0) == 0, PT("Tools Classic: no Finder info"))
+}
+/// Ptolemy Dock (its own repository; MacBinary in the product) into Startup Items of a newly installed Mac OS 9 (owner
+/// 14.12: a question once, right after the installation and Tools): at that first start the Dock asks whether to
+/// install itself and moves to Applications either way (dock.c, firstStart). Nothing when Startup Items or Preferences
+/// already have a Dock (an installation resumed over one).
+func installClassicDock(_ volume: URL, _ bin: URL) throws {
+    let folders = ClassicFolders(volume), fm = FileManager.default
+    guard !fm.fileExists(atPath: folders.startupItems.appendingPathComponent("Ptolemy Dock").path),
+        !fm.fileExists(atPath: folders.preferences.appendingPathComponent("Ptolemy Dock Preferences").path)
+    else { return }
+    try fm.createDirectory(at: folders.startupItems, withIntermediateDirectories: true)
+    try writeClassicFile(macBinary(Data(contentsOf: bin)), "Ptolemy Dock", folders.startupItems)
+}
+/// A MacBinary file's forks and Finder info: type and creator, the flags without hasBeenInited and the desktop, so the
+/// Finder places the icon; an application also hasBundle (0x2000), or the Finder shows no icon of its own.
+func macBinary(_ d: Data) throws -> ClassicDriver {
+    let b = [UInt8](d)
+    func long(_ i: Int) -> Int { Int(b[i]) << 24 | Int(b[i + 1]) << 16 | Int(b[i + 2]) << 8 | Int(b[i + 3]) }
+    try check(b.count >= 128 && b[0] == 0 && b[74] == 0 && (1...63).contains(Int(b[1])), PT("Invalid MacBinary file"))
+    let dataEnd = 128 + long(83), resourceStart = 128 + (long(83) + 127) / 128 * 128, resourceEnd = resourceStart + long(87)
+    try check(resourceEnd <= b.count, PT("Invalid MacBinary file"))
+    var finder = [UInt8](repeating: 0, count: 32)
+    finder[0..<8] = b[65..<73]
+    finder[8] = b[73] & 0xfe | (Array(b[65..<69]) == Array("APPL".utf8) ? 0x20 : 0)
+    finder[9] = b[101] & 0xfe
+    return ClassicDriver(data: Data(b[128..<dataEnd]), resource: Data(b[resourceStart..<resourceEnd]), finder: Data(finder))
 }
 // The release pack contains both forks and the original 32-byte Finder info from the Macintosh CD.
 struct ClassicDriver: Codable {
@@ -588,22 +790,56 @@ let classicDriverNames = ["3Dfx Rave", "3dfx GlideLib2.x", "3dfx GlideLib3.x", "
 /// Extensions. Nothing is written unless every file is in the archive.
 func installClassicDrivers(_ volume: URL, _ archive: URL) throws {
     let files = try PropertyListDecoder().decode([String: ClassicDriver].self, from: Data(contentsOf: archive))
-    try check(Set(files.keys) == Set(classicDriverNames), "Incomplete 3dfx driver archive")
-    let system = volume.appendingPathComponent("System Folder")
-    let ext = system.appendingPathComponent("Extensions"), panels = system.appendingPathComponent("Control Panels")
+    try check(Set(files.keys) == Set(classicDriverNames), PT("Incomplete 3dfx driver archive"))
+    let folders = ClassicFolders(volume)
+    let ext = folders.extensions, panels = folders.controlPanels
     try directory(ext)
     try directory(panels)
     for name in classicDriverNames {
         guard let file = files[name], file.finder.count == 32, !file.data.isEmpty, !file.resource.isEmpty
-        else { throw InstallError("Invalid 3dfx driver: " + name) }
+        else { throw InstallError(PT("Invalid 3dfx driver: ") + name) }
     }
     for name in classicDriverNames { try writeClassicFile(files[name]!, name, name == "3dfx MacTools" ? panels : ext) }
+}
+let classicATINames = ["ATI 3D Accelerator", "ATI 8500 3D Accelerator", "ATI Driver Update", "ATI Graphics Accelerator",
+                        "ATI MPP Manager", "ATI Radeon 3D Accelerator", "ATI Rage 128 3D Accelerator", "ATI Resource Manager",
+                        "ATI Video Accelerator"]
+/// ATI's Mac OS 9 drivers for the Radeon from the product's archive (tools/pack-ati-classic.py: the set the eMac (ATI)
+/// shipped with, ATI Graphics Accelerator 5.6.5 and ATI Driver Update 2.4.4; owner 14.12: "по аналогии с 3Dfx") into
+/// Extensions: hardware OpenGL and RAVE on the Radeon 9000 (b6-130t: the owner's Mac OS 9 with this set). Mac OS 9.2.2's
+/// CDs bring older sets (ATI Graphics Accelerator 5.5.2 on the Chinese, 5.5.8 on the Japanese) that leave the Radeon 9000
+/// to software OpenGL and RAVE: ours replaces such a set, file for file. A system with an ATI Graphics Accelerator as new
+/// as ours or newer (GitHub #45: 5.6.9), or with ATI files turned off in Extensions Manager, is left alone (owner 14.12:
+/// no conflict with a driver the image has). The system's OpenGL is not touched.
+func installClassicATI(_ volume: URL, _ archive: URL) throws {
+    let files = try PropertyListDecoder().decode([String: ClassicDriver].self, from: Data(contentsOf: archive))
+    try check(Set(files.keys) == Set(classicATINames) && files.values.allSatisfy { $0.finder.count == 32 && !$0.resource.isEmpty },
+              PT("Incomplete ATI driver archive"))
+    let folders = ClassicFolders(volume), fm = FileManager.default
+    let marker = "ATI Graphics Accelerator"
+    for name in classicATINames where fm.fileExists(atPath: folders.extensionsDisabled.appendingPathComponent(name).path) { return }
+    if let theirs = try? Data(contentsOf: folders.extensions.appendingPathComponent(marker + "/..namedfork/rsrc")),
+        classicVersion(theirs) >= classicVersion(files[marker]!.resource)
+    {
+        return
+    }
+    try directory(folders.extensions)
+    // Publish the version marker last. A failed copy must still be retried on the next start.
+    for name in classicATINames where name != marker { try writeClassicFile(files[name]!, name, folders.extensions) }
+    try writeClassicFile(files[marker]!, marker, folders.extensions)
+}
+/// A Mac OS 9 file's version from its resource fork's 'vers' 1 - major, minor and bug fix, stage, release - 0 without one.
+func classicVersion(_ fork: Data) -> UInt32 {
+    guard let v = (try? os9Resources([UInt8](fork), ""))?.first(where: { $0.kind == "vers" && $0.id == 1 && $0.data.count >= 4 })
+    else { return 0 }
+    return v.data.prefix(4).reduce(0) { $0 << 8 | UInt32($1) }
 }
 /// Mac OS 9 keeps its main screen in "Display Preferences": a disk that was started with other cards (or, before ROM
 /// b6z-c320, with the Radeon's driver on the Voodoo5's node) put the menu bar on the Voodoo5, which the window does not
 /// show (u758zzpb, u758zzpl). Without the file Mac OS takes the boot screen - the Radeon - and writes a new one.
+/// ponytail: the English file name; a localized Mac OS 9 may name it otherwise (its kind is not known here).
 func resetClassicDisplays(_ volume: URL) throws {
-    let file = volume.appendingPathComponent("System Folder/Preferences/Display Preferences")
+    let file = ClassicFolders(volume).preferences.appendingPathComponent("Display Preferences")
     if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
 }
 /// Both forks and the Finder info of one Mac OS 9 file, put in place of an older one in a single rename.
@@ -614,8 +850,8 @@ func writeClassicFile(_ file: ClassicDriver, _ name: String, _ parent: URL) thro
     try file.resource.write(to: tmp.appendingPathComponent("..namedfork/rsrc"))
     try check(file.finder.withUnsafeBytes {
         setxattr(tmp.path, "com.apple.FinderInfo", $0.baseAddress, $0.count, 0, 0)
-    } == 0, "Could not set Finder info for " + name)
-    try check(rename(tmp.path, parent.appendingPathComponent(name).path) == 0, "Could not install " + name)
+    } == 0, PT("Could not set Finder info for ") + name)
+    try check(rename(tmp.path, parent.appendingPathComponent(name).path) == 0, PT("Could not install ") + name)
 }
 let classicOpenGLNames = ["OpenGLEngine", "OpenGLLibrary", "OpenGLMemory", "OpenGLRenderer", "OpenGLUtility"]
 /// Data forks of Apple's OpenGL 1.2.1, which beta 6's dev builds put on Mac OS 9 disks for the Voodoo 5. Mac OS 9
@@ -664,11 +900,17 @@ func ppc32Kernel(_ data: Data) -> Bool {
 }
 func validateSystemVolume(_ volume: URL, installer: Bool = true) throws -> InstallerIdentity {
     try directory(volume)
-    let version = try plist(
-        Data(contentsOf: volume.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")))
+    guard let data = try? Data(contentsOf: volume.appendingPathComponent("System/Library/CoreServices/SystemVersion.plist")) else {
+        throw InstallError(PT("No Mac OS on this disc: no Mac OS 9 System Folder and no Mac OS X SystemVersion.plist."))
+    }
+    let version = try plist(data)
     guard let v = version["ProductVersion"] as? String,
         ["10.0", "10.1", "10.2", "10.3", "10.4", "10.5"].contains(where: { v == $0 || v.hasPrefix($0 + ".") })
-    else { throw InstallError("Choose a Mac OS 9 or Mac OS X 10.0-10.5 PowerPC installer") }
+    else {
+        throw InstallError(PT("This is %@ %@ (%@). Ptolemy installs Mac OS 9 and Mac OS X 10.0-10.5 for PowerPC.",
+                              version["ProductName"] as? String ?? "Mac OS X", version["ProductVersion"] as? String ?? "?",
+                              version["ProductBuildVersion"] as? String ?? "?"))
+    }
     let kernel = volume.appendingPathComponent("mach_kernel")
     try regular(kernel)
     let file = try FileHandle(forReadingFrom: kernel)
@@ -690,7 +932,7 @@ func validateSystemVolume(_ volume: URL, installer: Bool = true) throws -> Insta
             }
         }
     }
-    try check(powerPC, "The selected system has no 32-bit PowerPC kernel")
+    try check(powerPC, PT("The selected system has no 32-bit PowerPC kernel"))
     if installer { try directory(volume.appendingPathComponent("System/Installation/Packages")) }
     return InstallerIdentity(version: v, build: version["ProductBuildVersion"] as? String ?? "")
 }
@@ -704,13 +946,13 @@ final class ImageMount {
     private var detached = false
     static func mediaID(_ device: String) throws -> UInt64 {
         guard let session = DASessionCreate(nil), let disk = DADiskCreateFromBSDName(nil, session, device) else {
-            throw InstallError("Disk Arbitration is unavailable")
+            throw InstallError(PT("Disk Arbitration is unavailable"))
         }
         let media = DADiskCopyIOMedia(disk)
-        try check(media != 0, "Image device disappeared")
+        try check(media != 0, PT("Image device disappeared"))
         defer { IOObjectRelease(media) }
         var id: UInt64 = 0
-        try check(IORegistryEntryGetRegistryEntryID(media, &id) == KERN_SUCCESS, "Cannot identify the image device")
+        try check(IORegistryEntryGetRegistryEntryID(media, &id) == KERN_SUCCESS, PT("Cannot identify the image device"))
         return id
     }
     static func requireDetached(_ image: URL, execute: (String, [String]) throws -> Data = command) throws {
@@ -720,7 +962,7 @@ final class ImageMount {
             guard let name = entry["image-path"] as? String else { return false }
             return URL(fileURLWithPath: name).resolvingSymlinksInPath().standardizedFileURL.path == path
         }
-        try check(!mounted, "Eject this image in Finder before Ptolemy uses it")
+        try check(!mounted, PT("Eject this image in Finder before Ptolemy uses it"))
     }
     /// shadow: hdiutil keeps every write in that file; the image file itself stays unchanged.
     init(
@@ -734,13 +976,23 @@ final class ImageMount {
         if readOnly { a.append("-readonly") }
         if let shadow { a += ["-shadow", shadow.path] }
         a.append(image.path)
-        let result = try plist(execute("/usr/bin/hdiutil", a))
+        let result: [String: Any]
+        do { result = try plist(execute("/usr/bin/hdiutil", a)) } catch {
+            /* A raw image hdiutil does not know by its name (.bin; b6-132l: .cdr, .iso, .img and .toast it knows): read as raw. */
+            let raw = (try? FileHandle(forReadingFrom: image)).flatMap { f -> Bool? in
+                defer { try? f.close() }
+                guard let end = try? f.seekToEnd(), end >= 512, (try? f.seek(toOffset: end - 512)) != nil else { return nil }
+                return (try? f.read(upToCount: 4)) != Data("koly".utf8)
+            } ?? false
+            guard raw else { throw error }
+            result = try plist(execute("/usr/bin/hdiutil", Array(a.dropLast()) + ["-imagekey", "diskimage-class=CRawDiskImage", image.path]))
+        }
         let entities = result["system-entities"] as? [[String: Any]] ?? []
         guard
             let dev = entities.compactMap({ $0["dev-entry"] as? String }).first(where: {
                 $0.range(of: "^/dev/disk[0-9]+$", options: .regularExpression) != nil
             })
-        else { throw InstallError("Unknown image device response; inspect attached images before recovery") }
+        else { throw InstallError(PT("Unknown image device response; inspect attached images before recovery")) }
         device = dev
         let id = try identity(dev)
         registry = id
@@ -748,7 +1000,7 @@ final class ImageMount {
         let volumes = entities.compactMap { $0["mount-point"] as? String }
         guard volumes.count == 1 else {
             detach()
-            throw InstallError("Expected exactly one Mac volume")
+            throw InstallError(PT("Expected exactly one Mac volume"))
         }
         volume = URL(fileURLWithPath: volumes[0])
         partition = (entities.first { $0["mount-point"] as? String == volumes[0] }?["dev-entry"] as? String).flatMap {
@@ -756,13 +1008,13 @@ final class ImageMount {
         }
         if volume.path == "/" {
             detach()
-            throw InstallError("Refusing the host system volume")
+            throw InstallError(PT("Refusing the host system volume"))
         }
     }
     deinit { try? close() }
     func close() throws {
         if detached { return }
-        try check(try identity(device) == registry, "Image device was replaced; automatic eject refused")
+        try check(try identity(device) == registry, PT("Image device was replaced; automatic eject refused"))
         _ = try execute("/usr/bin/hdiutil", ["detach", device])
         detached = true
     }
@@ -779,11 +1031,18 @@ func openInstaller(_ item: Installation, shadow: URL) throws -> ImageMount {
     let made = FileManager.default.createFile(
         atPath: writable.volume.appendingPathComponent("private/var/db/.AppleSetupDone").path, contents: nil)
     try writable.close()
-    try check(made, "Cannot prepare the Leopard installer")
+    try check(made, PT("Cannot prepare the Leopard installer"))
     return try ImageMount(image: image, readOnly: true, shadow: shadow)
 }
 /// The installed system's version, from the machine's disk mounted read-only (a read-only attach keeps the bundle at
 /// bundle-backingstore-version 1, which the engine needs; Finder's attach does not, t912/t925).
+/// A disk nothing has been written to yet: the first 32 KiB of its sparse bundle are absent or zero - no Apple, PC or
+/// Amiga partition map, whose blocks lie there.
+func blankDisk(_ bundle: URL) -> Bool {
+    guard let h = try? FileHandle(forReadingFrom: bundle.appendingPathComponent("bands/0")) else { return true }
+    defer { try? h.close() }
+    return ((try? h.read(upToCount: 32768)) ?? Data()).allSatisfy { $0 == 0 }
+}
 func installedIdentity(_ folder: URL) throws -> InstallerIdentity {
     let disk = try ImageMount(image: folder.appendingPathComponent("Tiger.sparsebundle"), readOnly: true)
     defer { try? disk.close() }
@@ -799,13 +1058,16 @@ func ensureBundleV1(_ bundle: URL, execute: (String, [String]) throws -> Data = 
     }
     guard try version(bundle) >= 2 else { return false }
     let fm = FileManager.default, dir = bundle.deletingLastPathComponent()
-    let copy = dir.appendingPathComponent("Tiger-v1.sparsebundle"), old = dir.appendingPathComponent("Tiger-v2.sparsebundle")
-    try? fm.removeItem(at: copy)
+    let copy = dir.appendingPathComponent(".convert-" + UUID().uuidString + ".sparsebundle")
+    let old = dir.appendingPathComponent("Tiger-v2.sparsebundle")
+    defer { try? fm.removeItem(at: copy) }
     _ = try execute("/usr/bin/hdiutil", ["convert", bundle.path, "-format", "UDSB", "-o", copy.path])
-    try check(try version(copy) == 1, "The disk was opened in Finder and could not be converted back for Ptolemy")
+    try check(try version(copy) == 1, PT("The disk was opened in Finder and could not be converted back for Ptolemy"))
     try? fm.removeItem(at: old)
-    try fm.moveItem(at: bundle, to: old)
-    try fm.moveItem(at: copy, to: bundle)
+    // Stage the verified copy at the backup name. Never unpublish the active disk.
+    try fm.moveItem(at: copy, to: old)
+    try check(renameatx_np(AT_FDCWD, bundle.path, AT_FDCWD, old.path, UInt32(RENAME_SWAP)) == 0,
+              PT("The disk was opened in Finder and could not be converted back for Ptolemy"))
     return true
 }
 /// A guest volume's HFS+ journal header in the byte order of this Mac: macOS writes it little-endian when it attaches a stopped
@@ -815,7 +1077,7 @@ func ensureBundleV1(_ bundle: URL, execute: (String, [String]) throws -> Data = 
 /// bundle; one with transactions is left alone. The machine is stopped and its disk detached. Returns true when it wrote.
 func nativeJournal(_ bundle: URL) throws -> Bool {
     let bandSize = try plist(Data(contentsOf: bundle.appendingPathComponent("Info.plist")))["band-size"] as? Int ?? 0
-    try check(bandSize >= 4096, "Unknown sparse bundle band size")
+    try check(bandSize >= 4096, PT("Unknown sparse bundle band size"))
     func band(_ offset: Int) -> (URL, UInt64) {
         (bundle.appendingPathComponent("bands/" + String(offset / bandSize, radix: 16)), UInt64(offset % bandSize))
     }
@@ -831,15 +1093,23 @@ func nativeJournal(_ bundle: URL) throws -> Bool {
     let ddm = try read(0)
     guard ddm[0] == 0x45, ddm[1] == 0x52 else { return false }  // "ER": the Apple partition map of a Mac OS X disk
     let bs = be(ddm, 2, 2)
+    guard bs >= 512, bs % 512 == 0, bandSize % 512 == 0 else { return false }
     var changed = false
     for i in 1...max(1, min(be(try read(bs), 4, 4), 64)) {
         let entry = try read(i * bs)
         guard entry[0] == 0x50, entry[1] == 0x4d, entry[48..<57].elementsEqual(Array("Apple_HFS".utf8)), entry[57] == 0 else { continue }
-        let base = be(entry, 8, 4) * bs, vh = try read(base + 1024)
+        // a0190: bound guest offsets to this partition before multiplying or adding.
+        let base = be(entry, 8, 4) * bs, length = be(entry, 12, 4) * bs
+        guard length >= 1536 else { continue }
+        let vh = try read(base + 1024)
         guard vh[0] == 0x48, vh[1] == 0x2b || vh[1] == 0x58, be(vh, 4, 4) >> 13 & 1 == 1 else { continue }  // H+ or HX, journaled
-        let jib = try read(base + be(vh, 12, 4) * be(vh, 40, 4))
+        let block = be(vh, 12, 4), unit = be(vh, 40, 4)
+        guard unit >= 512, unit % 512 == 0, block <= (length - 512) / unit else { continue }
+        let jib = try read(base + block * unit)
         guard be(jib, 0, 4) & 1 == 1 else { continue }  // the journal is in this volume
-        let at = base + be(jib, 36, 8)
+        let journal = be(jib, 36, 8)
+        guard journal >= 0, journal % 512 == 0, journal <= length - 512 else { continue }
+        let at = base + journal
         var h = try read(at)
         guard h[0..<4].elementsEqual([0x78, 0x4c, 0x4e, 0x4a]) else { continue }  // "JNLx" little-endian
         guard h[8..<16].elementsEqual(h[16..<24]) else { continue }  // start != end: transactions only a newer Mac replays
@@ -859,7 +1129,7 @@ func nativeJournal(_ bundle: URL) throws -> Bool {
     return changed
 }
 enum InstallPhase: String, Codable { case installer, toolsPending, ready }
-let cpus = [(id: "750", name: "G3 750"), (id: "7400", name: "G4 7400"), (id: "7447a", name: "G4 7447A"), (id: "7447a-dual", name: "Dual G4 7447A"), (id: "7455", name: "G4 7455")]  // a machine's processors: id, name
+let cpus = [(id: "750", name: "G3 750"), (id: "7400", name: "G4 7400"), (id: "7447a", name: "G4 7447A"), (id: "7447a-dual", name: PT("Dual G4 7447A")), (id: "7455", name: "G4 7455")]  // a machine's processors: id, name
 /* How much larger than the system asks its 3D is drawn (the engine's OPTICS_INTERNAL): "1" is as it asks. */
 let renderScales = ["1", "1.5", "2"]
 let defaultRenderScale = "1.5"
@@ -905,12 +1175,50 @@ func profileMode(_ s: HostScreen, classic: Bool, card: String, system: String = 
 /// The processors a machine of this system may choose. By boot to the desktop (u555): Mac OS 9 and Panther stop at a
 /// grey screen on the 7447A, Jaguar runs on every single processor; Leopard needs a G4. Dual G4 only under Leopard
 /// (Tiger ticks 100 Hz on every CPU in idle: a second G4 doubles its idle cost).
+/// About which G4 the guest runs like at full speed on this Mac, in MHz, for the CPU Speed marks (owner 15.12). On the M4:
+/// Mac OS 9's MacBench 5 Processor score is about 9.4 times a 533 MHz G4's (3.12), so about 5000; other Apple chips by
+/// their single-core speed. A rough guide: programs bound by memory or graphics compare differently.
+/// This Mac's processor as macOS names it ("Apple M4").
+let hostChip: String = {
+    var size = 0
+    sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+    var name = [CChar](repeating: 0, count: max(size, 1))
+    sysctlbyname("machdep.cpu.brand_string", &name, &size, nil, 0)
+    return String(cString: name)
+}()
+let hostG4MHz = [("M1", 3150), ("M2", 3500), ("M3", 4050), ("M4", 5000), ("M5", 5550)].first { hostChip.hasPrefix("Apple " + $0.0) }?.1 ?? 5000
+/// The most memory a machine's system can use, in MB: Mac OS 9 takes at most 1.5 GB (and 1 GB for one application; it turns
+/// virtual memory off from 1 GB), Mac OS X on a G4 2 GB (owner 15.12: "А для OS 9 столько можно?").
+func maxRAM(_ identity: InstallerIdentity) -> Int { identity.classic ? 1536 : 2048 }
+/// The Memory menu: sizes a real G4 Mac had, in 256 MB steps (owner 15.12: "такие, какие возможны в реальных Mac"), up to
+/// what the system uses; nil: a machine without a system. A machine saved with another size shows the next one down.
+func ramChoices(_ identity: InstallerIdentity?) -> [Int] { Array(stride(from: 512, through: identity.map(maxRAM) ?? 2048, by: 256)) }
+func mhzText(_ mhz: Int) -> String {
+    mhz < 1000 ? "\(mhz) MHz" : (NumberFormatter.localizedString(from: NSNumber(value: Double((mhz + 5) / 10) / 100), number: .decimal) + " GHz")
+}
+/// CPU Speed's steps (owner 15.12: real processors, not a G4 at 50 MHz or 4 GHz; 100% is this Mac's own; some 12 steps,
+/// not 100): clock rates real Macs had with the machine's processor, as shares of this Mac's G4 equivalent, then this Mac.
+/// The engine's CPU Speed panel shows the same (PT_CPU_STEPS).
+func cpuSpeedSteps(_ cpu: String) -> [(percent: Int, name: String)] {
+    let g3 = cpu == "750"
+    var steps = [(percent: Int, name: String)]()
+    for mhz in g3 ? [233, 266, 300, 350, 400, 450, 500, 600, 700, 800, 900] : [350, 400, 450, 500, 533, 667, 733, 867, 1000, 1250, 1420, 1670] {
+        let p = Int((Double(mhz) * 100 / Double(hostG4MHz)).rounded())
+        if p >= 1 && p <= 99 && p != steps.last?.percent { steps.append((p, (g3 ? "PowerPC G3 " : "PowerPC G4 ") + mhzText(mhz))) }
+    }
+    // Between the fastest PowerPC and the Mac's own speed, M at a half and three quarters where there is room (owner
+    // 15.12): the knob travels further to full speed, as the speed does.
+    let top = steps.last?.percent ?? 0
+    for p in [50, 75] where p > top + 10 { steps.append((p, "M · \(p)%")) }
+    return steps + [(100, "M")]
+}
 func cpuChoices(_ item: Installation) -> [(id: String, name: String)] {
     switch item.installerIdentity.system {
     case "Mac OS 9", "Panther": return cpus.filter { $0.id != "7447a" && $0.id != "7447a-dual" }
     case "Jaguar": return cpus.filter { $0.id != "7447a-dual" }
     case "Cheetah", "Puma": return Array(cpus.filter { $0.id == "7400" || $0.id == "750" }.reversed())  // their kernels know 7400 and 7450 (u758zzqv)
     case "Leopard": return cpus.filter { $0.id != "750" && $0.id != "7455" }
+    case "PtolemyBIOS": return cpus.filter { $0.id != "7447a-dual" }  // every single processor: the user's experiment
     default: return cpus.filter { $0.id != "7455" && $0.id != "7447a-dual" }
     }
 }
@@ -934,7 +1242,9 @@ func gpuChoices(_ item: Installation, all: Bool = false) -> [(id: String, name: 
             (id: "9000", name: "ATI Radeon 9000"), (id: "9000+v5500", name: "ATI Radeon 9000 + 3dfx Voodoo 5 5500"),
             (id: "v5500", name: "3dfx Voodoo 5 5500"),
         ]
-    case "Puma", "Cheetah": list = [gpus[2], gpus[0]]
+    case "Puma": list = [gpus[2], gpus[0]]
+    case "Cheetah": list = [(id: "7500", name: "ATI Radeon Mac Edition"), gpus[0]]  // the first Radeon, 1002:5144 (GitHub #34)
+    case "PtolemyBIOS": return gpus  // every card, the 7500 as 1002:5157
     case "Jaguar": list = gpus.filter { $0.id == "9000" }
     case "Leopard": list = gpus.filter { $0.id == "9700" }
     default: list = Array(gpus.prefix(2))
@@ -954,6 +1264,8 @@ func vramChoices(_ item: Installation) -> [Int] {
 /// Mac OS 9's machine identity for Open Firmware: "compatible" PowerMac3,1 first (the Mac OS ROM file knows no PowerBook5,8).
 let os9Compatible =
     #"" /" find-device " PowerMac3,1" encode-string " MacRISC" encode-string encode+ " MacRISC2" encode-string encode+ " Power Macintosh" encode-string encode+ " compatible" property device-end "#
+enum NetworkMode: Int, CaseIterable { case off, direct, gateway }
+
 struct Installation: Codable {
     var schema = 1, id = UUID(), name = "Tiger", cpu = "7447a", ram = 2048, diskGiB = 40, phase = InstallPhase.installer
     var installer: String, installerIdentity: InstallerIdentity
@@ -968,29 +1280,45 @@ struct Installation: Codable {
     var screenName: String? = nil  // the Mac display it shows on (NSScreen.localizedName); nil or not connected: the main one
     var displayCard: String? = nil  // Mac OS 9: the cards its "Display Preferences" were made with; nil: before b6-c322
     var vram: Int? = nil  // Tiger and Leopard: the Radeon's memory in MB, one of vramChoices; nil: videoMemory's default
+    var webGateway: Bool? = nil  // the web gateway for old browsers (PT_WEB, Antikythera; GitHub #27); nil: gateway's default
+    var cpuSpeed: Int? = nil  // CPU Speed from the start, 1-99 percent (PT_CPU_SPEED; owner 15.12: Zork Nemesis plays at about 35); nil: full
     var displayProfile: String { profile ?? (display == nil ? "window" : "custom") }
     var card: String { gpu ?? gpuChoices(self)[0].id }
+    /// The web gateway: on for the Mac systems, whose old browsers it serves; off for a machine without a system.
+    var networkDisabled: Bool? = nil  // Missing in existing machines. A direct connection still has Ethernet.
+    var networkMode: NetworkMode {
+        get {
+            if networkDisabled == true { return .off }
+            return (webGateway ?? !installerIdentity.bios) ? .gateway : .direct
+        }
+        set {
+            networkDisabled = newValue == .off ? true : nil
+            let web = newValue == .gateway
+            webGateway = web == !installerIdentity.bios ? nil : web
+        }
+    }
+    var gateway: Bool { networkMode == .gateway }
     /// The memory the product gives the card when the system has a choice (vramChoices): Tiger 128, Leopard 256.
     var videoMemory: Int? { vramChoices(self).isEmpty ? nil : vram ?? (installerIdentity.system == "Tiger" ? 128 : 256) }
     var shownIdentity: InstallerIdentity { systemIdentity ?? installerIdentity }  // what the window names: updates show
     func validate() throws {
         try check(
-            schema == 1 && !name.isEmpty && name.utf8.count <= 80 && !name.contains("\0"), "Invalid installation record"
+            schema == 1 && !name.isEmpty && name.utf8.count <= 80 && !name.contains("\0"), PT("Invalid installation record")
         )
         try check(
             cpus.contains(where: { $0.id == cpu }) && (512...2048).contains(ram) && ram % 64 == 0,
-            "Invalid CPU or memory settings")
-        try check(cpu != "750" || installerIdentity.system != "Leopard", "Leopard needs a G4 processor")
-        try check(cpu != "7447a-dual" || installerIdentity.system == "Leopard", "Dual G4 needs Leopard")
-        try check(cpuChoices(self).contains { $0.id == cpu }, "This processor does not run \(installerIdentity.system) here")
-        try check((8...2047).contains(diskGiB), "Disk size must be 8–2047 GiB")  // LBA48 (b6-0051, u642); APM: 2 TiB
-        try check(display.map { displayModes.contains($0) } ?? true, "Invalid display mode")
-        try check(profile.map { displayProfiles.contains($0) } ?? true, "Invalid display profile")
-        try check(renderScale.map { renderScales.contains($0) } ?? true, "Invalid 3D resolution")
+            PT("Invalid CPU or memory settings"))
+        try check(cpu != "750" || installerIdentity.system != "Leopard", PT("Leopard needs a G4 processor"))
+        try check(cpu != "7447a-dual" || installerIdentity.system == "Leopard", PT("Dual G4 needs Leopard"))
+        try check(cpuChoices(self).contains { $0.id == cpu }, PT("This processor does not run %@ here", installerIdentity.system))
+        try check((8...2047).contains(diskGiB), PT("Disk size must be 8–2047 GiB"))  // LBA48 (b6-0051, u642); APM: 2 TiB
+        try check(display.map { displayModes.contains($0) } ?? true, PT("Invalid display mode"))
+        try check(profile.map { displayProfiles.contains($0) } ?? true, PT("Invalid display profile"))
+        try check(renderScale.map { renderScales.contains($0) } ?? true, PT("Invalid 3D resolution"))
         try check(
             gpu.map { g in gpuChoices(self, all: true).contains { $0.id == g } } ?? true,
-            "This graphics card does not run \(installerIdentity.system) here")
-        try check(vram.map { vramChoices(self).contains($0) } ?? true, "Invalid video memory size")
+            PT("This graphics card does not run %@ here", installerIdentity.system))
+        try check(vram.map { vramChoices(self).contains($0) } ?? true, PT("Invalid video memory size"))
     }
     static func load(_ folder: URL) throws -> Installation {
         var r = try JSONDecoder().decode(
@@ -1007,7 +1335,7 @@ struct Installation: Codable {
         try e.encode(self).write(to: folder.appendingPathComponent("installation.json"), options: .atomic)
     }
     var diskArguments: [String] {
-        if installerIdentity.classic {  // blank: prepareOS9Disk writes the map, the drivers and the volume
+        if installerIdentity.classic || installerIdentity.bios {  // blank: prepareOS9Disk writes Mac OS 9's map, drivers and volume; the other system's installer its own
             return ["create", "-size", "\(diskGiB)g", "-type", "SPARSEBUNDLE", "-layout", "NONE", "-imagekey", "sparse-band-size=2048"]
         }
         return [
@@ -1019,7 +1347,7 @@ struct Installation: Codable {
 struct ProductResources {
     let engine: URL, rom: URL, tools: URL, legacyTools: URL, classicTools: URL
     init(root: URL) {
-        engine = root.appendingPathComponent("ptolemy-engine")
+        engine = root.appendingPathComponent("Ptolemy Engine")  // the name the Dock, the app switcher and Activity Monitor show
         rom = root.appendingPathComponent("openbios-ppc")
         tools = root.appendingPathComponent("PtolemyTools.dmg")
         legacyTools = root.appendingPathComponent("PtolemyTools-legacy.dmg")  // guest/build-legacy.sh; optional
@@ -1033,20 +1361,25 @@ struct ProductResources {
     var v5Firmware: URL { rom.deletingLastPathComponent().appendingPathComponent("openbios-ppc-v5") }
     var v5Driver: URL { rom.deletingLastPathComponent().appendingPathComponent("Voodoo5.ndrv") }
     var classicDrivers: URL { classicTools.deletingLastPathComponent().appendingPathComponent("3dfx-drivers.plist") }
+    var classicDock: URL { classicTools.deletingLastPathComponent().appendingPathComponent("PtolemyDock.bin") }  // optional
+    var classicATI: URL { classicTools.deletingLastPathComponent().appendingPathComponent("ati-drivers.plist") }  // optional
     /// The disk's own OpenGL for every card: 3dfx's renderer is patched for Mac OS 9.2.2's (tools/pack-3dfx-classic.py).
     func installClassic(_ volume: URL) throws {
         try installClassicDrivers(volume, classicDrivers)
+        if FileManager.default.fileExists(atPath: classicATI.path) { try installClassicATI(volume, classicATI) }
         try restoreClassicOpenGL(volume)
         try installToolsClassic(volume, classicTools)
     }
-    /// The bundled Tools medium's identity for this system (for Mac OS 9 with the 3dfx drivers): an installation whose
+    /// The bundled Tools medium's identity for this system (for Mac OS 9 with the 3dfx and ATI drivers): an installation whose
     /// record differs gets these Tools on its next start.
     func toolsDigest(_ identity: InstallerIdentity) throws -> String {
+        try check(!identity.bios, PT("A machine without a system has no Ptolemy Tools"))
         let base = SHA256.hash(data: try Data(contentsOf: medium(identity)))
         let digest: SHA256.Digest
         if identity.classic {
             let driver = SHA256.hash(data: try Data(contentsOf: classicDrivers))
-            digest = SHA256.hash(data: Data(base) + Data(driver))
+            let ati = (try? Data(contentsOf: classicATI)).map { Data(SHA256.hash(data: $0)) } ?? Data()
+            digest = SHA256.hash(data: Data(base) + Data(driver) + ati)
         } else {
             digest = base
         }
@@ -1054,28 +1387,36 @@ struct ProductResources {
     }
     func validate() throws {
         for p in [engine, rom, tools] { try regular(p) }
-        try check(FileManager.default.isExecutableFile(atPath: engine.path), "The bundled engine is not executable")
+        try check(FileManager.default.isExecutableFile(atPath: engine.path), PT("The bundled engine is not executable"))
     }
     func arguments(_ item: Installation, _ folder: URL, cd: String?) -> [String] {
         var a = [
             "--rom", item.installerIdentity.classic ? v5Firmware.path : rom.path, "--radeon-fast", "--disk", folder.appendingPathComponent("Tiger.sparsebundle").path,
-            "--ram-mb", String(item.ram), "--audio", "--nvram", folder.appendingPathComponent("nvram.bin").path, "--of",
-            "auto-boot?=true", "--network-user", "--window", "--seconds", "0",
-        ]  // rootless network on by default
-        if item.installerIdentity.classic { a.append("--network-gmac") }
+            "--ram-mb", String(min(item.ram, maxRAM(item.installerIdentity))), "--audio", "--nvram", folder.appendingPathComponent("nvram.bin").path, "--of",
+            "auto-boot?=true", "--window", "--seconds", "0",
+        ]
+        if item.networkMode != .off {
+            a.append("--network-user")
+            if item.installerIdentity.classic { a.append("--network-gmac") }
+        }
         // Explicit model selection leaves the engine's optimization policy independent.
         a += ["--cpu", item.cpu == "7447a-dual" ? "7447a" : item.cpu]  // Dual G4: two 7447A, PT_CPUS=2 (environment(_:_:))
-        if let cd = cd { a += ["--cd", cd, "--boot-cd"] }
+        if let cd = cd {  // a machine without a system starts from its CD until something is written to its disk
+            a += ["--cd", cd]
+            if !item.installerIdentity.bios || blankDisk(folder.appendingPathComponent("Tiger.sparsebundle")) { a.append("--boot-cd") }
+        }
         if ["Panther", "Jaguar"].contains(item.installerIdentity.system) { a += ["--vram-mb", "128"] }  // as run (u290-u328)
         if let v = item.videoMemory { a += ["--vram-mb", String(v)] }  // Tiger 128, Leopard 256, or the one chosen
         if item.installerIdentity.classic { a += ["--vram-mb", "64"] }  // Mac OS 9 maps one 256 MiB segment of a BAR (owner, 5.12; u727)
+        if item.installerIdentity.bios && item.card != "7500" { a += ["--vram-mb", "128"] }  // as the cards had
         if item.card.hasPrefix("9000") { a += ["--radeon-id", "4966"] }  // the Radeon 9000 (1002:4966); the engine's own: the 9700
         if item.card == "7500" {  // the card had 64 MB at most; Mac OS X 10.0 has a driver only for the first Radeon
             a += ["--radeon-id", item.installerIdentity.version.hasPrefix("10.0") ? "5144" : "5157", "--vram-mb", "64"]
         }
         // Jaguar has no driver for our tablet (interface 3/0/0) or the RTL8139 (b6-0019, b6-0021, b6-c95)
-        if item.installerIdentity.system == "Jaguar" || item.installerIdentity.early {  // 10.0/10.1: as Jaguar (u758zzrf)
-            a += ["--pointer-as-mouse", "--network-gmac"]
+        if item.installerIdentity.system == "Jaguar" || item.installerIdentity.early || item.installerIdentity.bios {  // 10.0/10.1: as Jaguar (u758zzrf); any system has a mouse driver
+            a.append("--pointer-as-mouse")
+            if item.networkMode != .off { a.append("--network-gmac") }
         }
         if item.installerIdentity.classic {  // from the CD, else from the disk's HFS partition; the Voodoo card for Glide (u329)
             if item.card.hasSuffix("v5500") { a += ["--voodoo5", v5Driver.path] }
@@ -1128,12 +1469,23 @@ struct ProductResources {
         if let s = screen {
             var w = 1024.0, h = 768.0
             if item.displayProfile != "custom" {
-                let fixed = item.card == "v5500" || (phase == .installer && (["Panther", "Jaguar"].contains(item.installerIdentity.system) || item.installerIdentity.early))
+                let fixed = item.card == "v5500" || item.installerIdentity.bios  // a system that may know no other mode
+                    || (phase == .installer && (["Panther", "Jaguar"].contains(item.installerIdentity.system) || item.installerIdentity.early))
                 let full = item.displayProfile == "fullscreen", classic = item.installerIdentity.classic
                 let p = profileMode(s, classic: classic, card: item.card, system: item.installerIdentity.system, fullScreen: full, fixed: fixed)
                 e["PT_EDID_MODE"] = p.mode
                 e["PT_FIT"] = "1"
+                /* The modes of both: a restart that finds the window full screen (or no longer) boots the other one, and so
+                 * does the next start after window.state (applyWindowState) - GitHub #17 */
+                for (key, f) in [("PT_FULLSCREEN_MODE", true), ("PT_WINDOW_MODE", false)] {
+                    e[key] = profileMode(s, classic: classic, card: item.card, system: item.installerIdentity.system, fullScreen: f, fixed: fixed).mode
+                }
                 if classic { e["PT_HOST_SCREEN"] = "\(Int((s.safeW / 8).rounded()) * 8)x\(Int(s.safeH))" }
+                else if !fixed, let other = e[full ? "PT_WINDOW_MODE" : "PT_FULLSCREEN_MODE"] {
+                    /* GitHub #17: the other profile's mode among the guest's own (the display driver's HOST_MODE), so that
+                     * a window made full screen, or back, can take it in Displays; "screen" as the engine rounds it */
+                    e["PT_HOST_SCREEN"] = other == "screen" ? "\(Int((s.safeW / 64).rounded()) * 64)x\(Int(s.safeH))" : other
+                }
                 if !full { e["PT_FULLSCREEN"] = nil }
                 (w, h) = (p.width, p.height)
             }
@@ -1142,14 +1494,53 @@ struct ProductResources {
             let x = s.visibleX + ((s.visibleW - w) / 2).rounded(.down), y = s.visibleY + ((s.visibleH - h) / 2).rounded(.down)
             e["PT_WINDOW_FRAME"] = "{{\(x), \(y)}, {\(w), \(h)}}"
         }
-        if item.installerIdentity.classic { e["PT_CAMERA"] = "0" }  // Mac OS 9 has no driver for it: an alert at every start (u486)
+        if item.installerIdentity.classic || item.installerIdentity.bios { e["PT_CAMERA"] = "0" }  // Mac OS 9 has no driver for it: an alert at every start (u486)
+        e["PT_CPU_STEPS"] = cpuSpeedSteps(item.cpu).map { "\($0.percent):\($0.name)" }.joined(separator: "|")  // the CPU Speed panel's steps
+        if phase == .ready, let s = item.cpuSpeed, (1...99).contains(s) { e["PT_CPU_SPEED"] = String(s) }  // installers run at full speed
+        if item.networkMode == .off {
+            e["PT_DEV_NET"] = "0"
+            e["PT_UPDATE_OFFER"] = "0"  // The host would otherwise offer a download over the agent.
+        }
+        if !item.gateway {  // GitHub #27: the guest's port 80 goes straight out, no page is laid out on the Mac
+            e["PT_WEB"] = "0"
+            e["PT_ANTIKYTHERA"] = "0"
+        }
         /* Mac OS 9 on the Radeon: the display driver built for it (modes in Monitors, hardware cursor); without it the
          * Open Firmware frame buffer of its ROM (one mode). The engine leaves it out when the Voodoo 5 is the card. */
         if item.installerIdentity.classic && item.card.hasPrefix("9000") { e["PT_DISPLAY_NDRV"] = "classic" }
+        /* Mac OS 9's installer (9.2.2's Mac OS Install) starts helper applications from the CD one after another - Disk
+         * First Aid, Drive Setup, the Installer Engine, then another helper and the Engine again - and waits for each one's
+         * first message. With a CD that answers at once a launch overlaps the previous helper's exit, and now and then the
+         * new helper never gets its launch event: the installer waits for good (b6-130i). Its session reads the CD at a
+         * 52x drive's pace (20 ms seeks) once the system has started (b6-130m, b6-130o). */
+        if phase == .installer && item.installerIdentity.classic {
+            e["PT_CD_SPEED"] = e["PT_CD_SPEED"] ?? "52"
+            e["PT_CD_SEEK_MS"] = e["PT_CD_SEEK_MS"] ?? "20"
+            e["PT_CD_AFTER_S"] = e["PT_CD_AFTER_S"] ?? "60"
+        }
         e["PT_UPSCALE"] = item.upscale ?? true ? "1" : "0"  // the engine's View > MetalFX Upscaling at the start
         e["OPTICS_INTERNAL"] = item.renderScale ?? defaultRenderScale
         return e
     }
+}
+/// The window as the engine left it at the last stop (window.state in the machine's folder, PT_WINDOW_STATE; GitHub #17,
+/// #25): "full" for full screen, else the window's frame. For a window or full screen profile the next start comes back
+/// so: full screen in its mode, or the window at that frame if it lies on the screen the settings chose (the guest's
+/// mode then the window profile's, drawn to fit). Custom keeps its own.
+func applyWindowState(_ state: String?, _ e: inout [String: String], screen: HostScreen?) {
+    guard let state, let s = screen, let full = e["PT_FULLSCREEN_MODE"], let window = e["PT_WINDOW_MODE"] else { return }
+    if state == "full" {
+        e["PT_EDID_MODE"] = full
+        e["PT_FULLSCREEN"] = "1"
+        return
+    }
+    let r = NSRectFromString(state)
+    guard r.width >= 320, r.height >= 200, r.minX >= s.visibleX - 1, r.minY >= s.visibleY - 1,
+        r.maxX <= s.visibleX + s.visibleW + 1, r.maxY <= s.visibleY + s.visibleH + 1
+    else { return }
+    e["PT_EDID_MODE"] = window
+    e["PT_FULLSCREEN"] = nil
+    e["PT_WINDOW_FRAME"] = state
 }
 final class ProductLibrary {
     let root: URL
@@ -1162,13 +1553,18 @@ final class ProductLibrary {
         try FileManager.default.createDirectory(
             at: chosen, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let canonical = realpath(chosen.path, nil) else {
-            throw InstallError("Cannot resolve the installation library")
+            throw InstallError(PT("Cannot resolve the installation library"))
         }
         defer { free(canonical) }
         self.root = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
         self.execute = execute
     }
 
+    static func packageIndex(_ url: URL, in list: [URL]) -> Int? {
+        guard url.isFileURL, url.pathExtension == "ptolemy" else { return nil }
+        let path = url.standardizedFileURL.path
+        return list.firstIndex { $0.standardizedFileURL.path == path }
+    }
     func list() throws -> [URL] {
         try FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
@@ -1179,7 +1575,7 @@ final class ProductLibrary {
     func create(_ value: Installation) throws -> URL {
         try value.validate()
         let limit = maxDiskGiB(value.installerIdentity)
-        try check(value.diskGiB <= limit, "Disk size must be at most \(limit) GiB for \(value.installerIdentity.system)")
+        try check(value.diskGiB <= limit, PT("Disk size must be at most %@ GiB for %@", limit, value.installerIdentity.system))
         let destination = root.appendingPathComponent(value.id.uuidString + ".ptolemy", isDirectory: true)
         let stage = root.appendingPathComponent(".create-" + UUID().uuidString)
         try FileManager.default.createDirectory(
@@ -1206,12 +1602,12 @@ final class ProductLibrary {
         var item = try settings ?? Installation.load(folder)
         try ImageMount.requireDetached(folder.appendingPathComponent("Tiger.sparsebundle"), execute: execute)
         let limit = maxDiskGiB(item.installerIdentity)
-        try check(size > item.diskGiB && size <= limit, "Choose a larger disk, up to \(limit) GiB")
+        try check(size > item.diskGiB && size <= limit, PT("Choose a larger disk, up to %@ GiB", limit))
         let copy = root.appendingPathComponent(".resize-" + UUID().uuidString + ".ptolemy")
         try directory(folder)
-        _ = try execute("/bin/cp", ["-c", "-R", folder.path, copy.path])
         var exchanged = false
         defer { if !exchanged { try? FileManager.default.removeItem(at: copy) } }
+        _ = try execute("/bin/cp", ["-c", "-R", folder.path, copy.path])
         _ = try execute(
             "/usr/bin/hdiutil", ["resize", "-size", "\(size)g", copy.appendingPathComponent("Tiger.sparsebundle").path])
         let copyLease = try ProductLock(copy)
@@ -1221,7 +1617,7 @@ final class ProductLibrary {
         // Publish the disk and its configuration together; retain the old bundle.
         try check(
             renameatx_np(AT_FDCWD, folder.path, AT_FDCWD, copy.path, UInt32(RENAME_SWAP)) == 0,
-            "Cannot publish resized installation")
+            PT("Cannot publish resized installation"))
         exchanged = true
         let backup = root.appendingPathComponent("Before Resize-" + UUID().uuidString + ".ptolemy-backup")
         try FileManager.default.moveItem(at: copy, to: backup)
@@ -1237,12 +1633,12 @@ final class ProductLibrary {
         try ImageMount.requireDetached(folder.appendingPathComponent("Tiger.sparsebundle"), execute: execute)
         try directory(folder)
         let stage = root.appendingPathComponent(".duplicate-" + UUID().uuidString)
-        _ = try execute("/bin/cp", ["-c", "-R", folder.path, stage.path])
         var published = false
         defer { if !published { try? FileManager.default.removeItem(at: stage) } }
+        _ = try execute("/bin/cp", ["-c", "-R", folder.path, stage.path])
         for log in ["session.log", "session-previous.log"] { try? FileManager.default.removeItem(at: stage.appendingPathComponent(log)) }
         item.id = UUID()
-        var name = item.name + " Copy"
+        var name = item.name + PT(" Copy")
         while name.utf8.count > 80 { name = String(name.dropFirst()) }
         item.name = name
         try item.save(stage)
@@ -1255,7 +1651,7 @@ final class ProductLibrary {
     func trash(_ folder: URL) throws {
         try check(
             folder.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
-            "Installation is outside this library")
+            PT("Installation is outside this library"))
         let lease = try ProductLock(folder)
         defer { withExtendedLifetime(lease) {} }
         let id = try? Installation.load(folder).id
@@ -1305,8 +1701,8 @@ struct ToolsPreinstaller {
         let manifest = medium.appendingPathComponent("manifest.sha1")
         try regular(manifest)
         let bytes = try Data(contentsOf: manifest)
-        try check(bytes.count <= 1024 * 1024, "Tools manifest is too large")
-        guard let text = String(data: bytes, encoding: .utf8) else { throw InstallError("Invalid Tools manifest") }
+        try check(bytes.count <= 1024 * 1024, PT("Tools manifest is too large"))
+        guard let text = String(data: bytes, encoding: .utf8) else { throw InstallError(PT("Invalid Tools manifest")) }
         let receipt = sha1(bytes)
         let library = volume.appendingPathComponent("Library")
         try directory(library)
@@ -1327,18 +1723,18 @@ struct ToolsPreinstaller {
         var seen = Set<String>()
         for line in text.split(separator: "\n") {
             let fields = line.split(separator: " ", maxSplits: 2)
-            try check(fields.count == 3, "Invalid Tools record")
+            try check(fields.count == 3, PT("Invalid Tools record"))
             let hash = String(fields[0])
             let mode = String(fields[1])
             let name = String(fields[2])
             _ = try checkedChild(medium, name)
             try check(
                 hash.count == 40 && hash.allSatisfy { "0123456789abcdef".contains($0) }
-                    && ["0644", "0755"].contains(mode) && seen.insert(name).inserted, "Invalid Tools entry")
-            try payload(medium, name, hash, "Link in Tools payload", "Tools checksum mismatch")
+                    && ["0644", "0755"].contains(mode) && seen.insert(name).inserted, PT("Invalid Tools entry"))
+            try payload(medium, name, hash, PT("Link in Tools payload"), PT("Tools checksum mismatch"))
             entries.append((hash, mode == "0755" ? 0o755 : 0o644, name))
         }
-        try check(!entries.isEmpty, "Empty Tools payload")
+        try check(!entries.isEmpty, PT("Empty Tools payload"))
         let fm = FileManager.default
         /* Earlier Tools of ours (their receipt is there) are replaced whole: the new set is staged beside them and takes
          * their place by rename; the login item then installs it in the guest at the next login (install.py keeps the
@@ -1355,13 +1751,13 @@ struct ToolsPreinstaller {
             {
                 for (hash, _, name) in entries {
                     try payload(
-                        dest, name, hash, "Link in installed Tools payload",
-                        "Installed Tools checksum mismatch; files preserved")
+                        dest, name, hash, PT("Link in installed Tools payload"),
+                        PT("Installed Tools checksum mismatch; files preserved"))
                 }
             } else {
                 try check(
                     fm.fileExists(atPath: dest.appendingPathComponent(".ptolemy-receipt").path),
-                    "Different Tools already exist; preserved")
+                    PT("Different Tools already exist; preserved"))
                 replace = true
             }
         }
@@ -1377,7 +1773,7 @@ struct ToolsPreinstaller {
             }
             for (hash, _, name) in entries {
                 let file = stage.appendingPathComponent("payload/" + name)
-                try check(sha1(Data(contentsOf: file)) == hash, "Tools changed while copying")
+                try check(sha1(Data(contentsOf: file)) == hash, PT("Tools changed while copying"))
             }
             for name in ["install.py", "manifest.sha1"] {
                 try regular(medium.appendingPathComponent(name))

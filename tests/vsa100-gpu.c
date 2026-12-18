@@ -25,6 +25,7 @@ enum {
 };
 static PtVsa100 card[2]; /* batches, the walk */
 static uint8_t *ram[2]; /* whole pages: the Metal backend reads the texels from the memory in place */
+static unsigned way_now; /* how the batches are drawn (main) */
 static int both(unsigned reg, uint32_t value) {
     int rc[2];
     for (unsigned i = 0; i < 2; i++) {
@@ -157,6 +158,277 @@ static void rewrite(unsigned unit, unsigned level, int port) {
                 write_both(1, at, rnd() << 16 ^ rnd());
         }
 }
+/* AA with two passes a chip (b6-0107). batched: there is a backend for the second pass (pt_vsa100_gpu_second). */
+static void passes(int batched) {
+    enum {
+        ONE = 1 << 30,
+        RGB565 = 10 << 8,
+        INSIDE = 150 * 512,
+        TWICE = 1 << 28,
+        SECOND_ONLY = 1 << 28 | 1 << 30
+    };
+    PtVsaGpuStats before, after;
+    /* Triangles and a fill, each twice - the second time into the secondary buffers, with their dither matrix -, the
+     * second pass alone (bit 30), and with SLI's bands; 16 and 32 bits, linear and tiled. */
+    for (unsigned k = 0; k < 12; k++) {
+        unsigned only = k % 3 == 1, banded = k % 3 == 2, wide = k / 3 & 1, tiled = k / 6 & 1, n = only ? 1 : 2;
+        plain();
+        both(RENDER, (wide ? 2 : 0) | 1u << 25);
+        both(FOG, 1u << 12 | 2u << 16);
+        both(COLOR1, 0xff00ff);
+        both(COLOR_STRIDE, tiled ? 0x8000 | (wide ? 8 : 4) : wide ? 1024 : 512);
+        both(AUX_STRIDE, tiled ? 0x8000 | (wide ? 8 : 4) : wide ? 1024 : 512);
+        both(COLOR_BASE, 0x80000000u | SECOND);
+        both(AUX_BASE, 0x80000000u | (SECOND + AUX_AT));
+        both(PATH, 0); /* the iterated colour */
+        both(FBZ, 1 | 16 | 7 << 5 | 512 | 1024 | 256);
+        both(AA, (only ? SECOND_ONLY : TWICE) | 5 << 21 | 3 << 14 | 2 << 7 | 6);
+        if (banded)
+            both(SLI, 1u << 26 | 1u << 24 | 3u << 16 | 4);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        assert(flat(10, 10, 150, 90, 0, 0, ONE, 0, 0) == 1 && both(FILL, 0) == 1);
+        assert(flat(30, 21, 90, 150, 0, 0, ONE, 0, 0) == 1);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        if (batched) /* a batch a pass (the fill's two passes are drawn whatever bit 30 says) */
+            assert(after.cpu[PT_VSA_CPU_AA] == before.cpu[PT_VSA_CPU_AA] &&
+                   after.triangles == before.triangles + 2 * n + 2 && after.batches == before.batches + 2);
+        else
+            assert(after.cpu[PT_VSA_CPU_AA] == before.cpu[PT_VSA_CPU_AA] + 2 * n + 2 &&
+                   after.triangles == before.triangles);
+        whole(COMPARE, 900070 + k);
+    }
+    /* The passes in each other's bytes: a triangle without AA is the first pass's, one with bit 30 the second's.
+     * 0: the secondary buffers are the primary ones - three triangles over each other, the middle one the other
+     * pass's. 1 to 3: a pass (1: the first, 2 and 3: the second) draws two triangles 200 rows apart, the other pass
+     * one in rows between them, which the copy of the two takes from the memory (3: the first of the two is drawn
+     * before the others come, a swap); the batches are drawn (a swap), then synced. */
+    for (unsigned k = 0; k < 4; k++) {
+        uint32_t primary = k >= 2 ? 100 * 512 : 0, secondary = k == 1 ? 100 * 512 : 0;
+        plain();
+        both(PATH, 0); /* the iterated colour */
+        both(FBZ, 1 | 16 | 7 << 5 | 512 | 1024);
+        both(COLOR_BASE, primary);
+        both(AUX_BASE, AUX_AT + primary);
+        both(COLOR_BASE, 0x80000000u | secondary);
+        both(AUX_BASE, 0x80000000u | (AUX_AT + secondary));
+        pt_vsa100_gpu_stats(&card[0], &before);
+        for (int turn = 0; turn < 3; turn++) {
+            both(AA, (turn == 1) != (k >= 2) ? SECOND_ONLY : 0);
+            assert(flat(10 + 20 * turn, k && turn != 1 ? 5 + 100 * turn : 5, 100, 20, 0, 0, ONE, 0, 0) == 1);
+            if (k == 3 && !turn)
+                pt_vsa100_gpu_flush_for(&card[0], PT_VSA_FLUSH_SWAP);
+        }
+        pt_vsa100_gpu_flush_for(&card[0], PT_VSA_FLUSH_SWAP);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(!batched || after.triangles == before.triangles + 3);
+        whole(COMPARE, 900090 + k);
+    }
+    /* Texels in the other pass's pixels: a map in rows 150 and on of the primary colour buffer. 0: the first pass
+     * draws over them, then the second pass reads them; 1: the second pass reads them, then the first draws over;
+     * 2: as 1, the second pass's batch submitted before (a swap). */
+    for (unsigned k = 0; k < 3; k++) {
+        plain();
+        both(COLOR_BASE, 0x80000000u | SECOND);
+        both(AUX_BASE, 0x80000000u | (SECOND + AUX_AT));
+        map(0, RGB565, INSIDE, 0, 0, 1, 0);
+        for (unsigned turn = 0; turn < 2; turn++)
+            if (turn == (k != 0)) {
+                both(AA, 0);
+                both(PATH, 0);
+                assert(flat(0, 145, 255, 20, 0, 0, ONE, 0, 0) == 1);
+            } else {
+                both(AA, SECOND_ONLY);
+                both(PATH, 1u << 27 | 1);
+                assert(flat(10, 10, 30, 30, 3 << 18, 2 << 18, ONE, 0, 0) == 1);
+                if (k == 2)
+                    pt_vsa100_gpu_flush_for(&card[0], PT_VSA_FLUSH_SWAP);
+            }
+        pt_vsa100_gpu_flush_for(&card[0], PT_VSA_FLUSH_SWAP);
+        whole(COMPARE, 900095 + k);
+    }
+}
+/* 2D operations and the batches (b6-0109). */
+static void two(unsigned reg, uint32_t value) { /* a 2D register of both cards */
+    write_both(0, 0x100000 + reg * 4, value);
+}
+static void operations(void) {
+    enum {
+        CL0 = 2,
+        DB = 4,
+        DF,
+        DK0 = 8,
+        DK1,
+        ROPS = 12,
+        EXTRA = 14,
+        CL1 = 19,
+        SF = 21,
+        SXY = 23,
+        FG = 25,
+        DS,
+        DXY,
+        CMD,
+        ONE = 1 << 30
+    };
+    PtVsaGpuStats before, after;
+    /* A fill that only stores a word - 40 rows of the memory (20 of a chip of two), columns 20..119, lines 23 and on
+     * of the screen - in the colour buffer, then in the aux buffer, between two triangles over its pixels: a record of their batch, no 2D flush, and the memory as the
+     * 2D code and the walk leave it. One chip and each chip of two (bands of 4 lines), the origin at the top and at
+     * the bottom, 16 and 32 bits, linear and tiled; the batch drawn before the fill (its copies resident) in some,
+     * the fill started through the launch area in some, dstXY moved on after it in some. */
+    for (unsigned k = 0; k < 96; k++) {
+        unsigned sli = k % 3, bottom = k / 3 & 1, wide = k / 6 & 1, tiled = k / 12 & 1, aux = k / 24 & 1,
+                 spoil = k / 48;
+        unsigned stride = tiled ? (wide ? 8 : 4) : wide ? 1024 : 512, drawn = k % 4 == 1, launch = k % 5 == 0;
+        uint32_t size = 100 | (sli ? 20 : 40) << 16, at = 20 | (bottom ? (sli ? 96 : 193) : (sli ? 12 : 23)) << 16;
+        plain();
+        both(PATH, 0);
+        both(RENDER, wide ? 2 : k & 1); /* 32 bits; 565 and 1555 */
+        both(COLOR_STRIDE, tiled ? 0x8000 | stride : stride);
+        both(AUX_STRIDE, tiled ? 0x8000 | stride : stride);
+        unsigned how = spoil ? 1 + k % 10 : 0;
+        if (how == 3 && wide)
+            how = 1; /* the 1555 mask is of 16-bit pixels */
+        /* the buffers of a chip of two at the end of the memory: the 128 rows of its 128 lines, no more */
+        uint32_t rows128 = tiled ? 4 * stride * 4096 : 128 * stride, base = aux ? AUX_AT : 0;
+        if (sli && how != 9) {
+            both(COLOR_BASE, PT_VSA_RAM - 2 * rows128);
+            both(AUX_BASE, PT_VSA_RAM - rows128);
+            base = PT_VSA_RAM - (aux ? 1 : 2) * rows128;
+        }
+        both(FBZ, 1 | 16 | 7 << 5 | 512 | 1024 | (bottom ? 1u << 17 : 0));
+        y_origin(255u << 18);
+        if (sli)
+            both(SLI, 1u << 26 | 1u << 24 | 3u << 16 | (sli == 2 ? 4 << 8 : 0) | 4);
+        unsigned clip = k % 8 < 3 ? CL0 : CL1, cut = k % 8 == 1 || k % 8 == 4; /* a clip rectangle inside the fill */
+        two(clip, cut ? at + (9 | 2 << 16) : 0);
+        two(clip + 1, cut ? at + (size & 0xffff) + (((size >> 16) - 3) << 16) - 11 : 4095 | 4095 << 16);
+        two(clip == CL0 ? CL1 : CL0, 0);
+        two((clip == CL0 ? CL1 : CL0) + 1, 0);
+        two(EXTRA, 0);
+        two(DB, base | (tiled ? 1u << 31 : 0));
+        two(DF, (wide ? 5 : 3) << 16 | stride);
+        two(FG, 0x9a3c5e71);
+        two(DS, size);
+        two(DXY, launch ? 0 : at);
+        /* spoil: the same fill with what the batches do not take - a ROP with the destination in it, a key, the 1555
+         * mask, a wait, a base between two words, another stride, columns beyond the buffer's, pixels of another
+         * size, rows of the memory that are no line's (bands of 4 lines, each in its own rows: the fill of rows 8 to
+         * 19), a pattern whose zeros leave the pixel as it is. The 2D code fills,
+         * the batch drawn first where it holds bytes of the fill's rows. */
+        static const uint32_t rop[] = {0xcc, 0x66, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+                              extra[] = {0, 0, 2, 1u << 28, 4, 0, 0, 0, 0, 0, 0};
+        two(EXTRA, extra[how]);
+        two(DK0, 0);
+        two(DK1, 0xffffffff);
+        two(ROPS, 0x55);
+        if (how == 5)
+            two(DB, base | (tiled ? 1u << 31 : 0) | 4);
+        if (how == 6)
+            two(DF, (wide ? 5 : 3) << 16 | (tiled ? stride + 1 : stride * 2));
+        if (how == 7 && !cut)
+            two(DS, size + 200);
+        if (how == 8)
+            two(DF, (wide ? 3 : 5) << 16 | stride);
+        if (how == 9) {
+            both(SLI, 1u << 26 | 3u << 16 | 4);
+            cut = 0, at = 20 | 8 << 16;
+            two(clip, 0);
+            two(clip + 1, 4095 | 4095 << 16);
+            two(DS, 100 | 12 << 16);
+            two(DXY, launch ? 0 : at);
+        }
+        two(64, 0x55aa33cc); /* the pattern */
+        two(65, 0x0ff055aa);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        assert(flat(10, 10, 150, 90, 0, 0, ONE, 0, 0) == 1);
+        if (drawn)
+            pt_vsa100_gpu_flush_for(&card[0], PT_VSA_FLUSH_SWAP);
+        two(CMD, 5 | (launch ? 0 : 256) | rop[how] << 24 | (k % 7 ? 0 : 3u << 10) | (clip == CL1 ? 1u << 23 : 0) |
+                         (how == 10 ? 1u << 13 | 1u << 16 : 0));
+        if (launch)
+            two(32, at);
+        assert(card[0].r2[DXY] == card[1].r2[DXY] && (card[0].r2[DXY] != at) == !(k % 7));
+        assert(flat(30, 21, 90, 150, 0, 0, ONE, 0, 0) == 1);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(after.triangles == before.triangles + 2 + (!how || (how == 7 && cut)));
+        assert(how >= 6 || (after.batches == before.batches + 1 + (drawn || how) &&
+                            after.flushes[PT_VSA_FLUSH_2D] == before.flushes[PT_VSA_FLUSH_2D] + (how && !drawn)));
+        whole(PT_VSA_RAM, 900200 + k);
+    }
+    /* An operation whose pixels are other bytes than the batch holds leaves the batch open: a fill far from the
+     * buffers; a host blit there. A host blit into the colour buffer has the batch drawn: one in the triangle's
+     * rows, and one that starts under them and goes up (the command's bit 15). So has a copy from the colour buffer
+     * to the place far from it. */
+    for (unsigned k = 0; k < 5; k++) {
+        plain();
+        both(PATH, 0);
+        two(EXTRA, 0);
+        two(CL0, 0);
+        two(CL0 + 1, 4095 | 4095 << 16);
+        two(DB, k == 2 || k == 3 ? 0 : SECOND);
+        two(13, 0); /* srcBaseAddr */
+        two(DF, 3 << 16 | 512);
+        two(SF, 3 << 16 | (k == 4 ? 512 : 8));
+        two(SXY, k == 4 ? 12 | 12 << 16 : 0);
+        two(FG, 0x1234);
+        two(DS, 4 | 2 << 16);
+        two(DXY, 12 | (k == 3 ? 60 : 11) << 16);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        assert(flat(10, 10, 50, 50, 0, 0, ONE, 0, 0) == 1);
+        two(CMD, (k == 4 ? 1 | 256 : k ? 3 : 5 | 256) | 0xccu << 24 | (k == 3 ? 1u << 15 : 0));
+        for (unsigned word = 0; k && k < 4 && word < 4; word++)
+            two(32, 0x1e2d3c4b * (word + 1));
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(after.batches == before.batches + (k >= 2) &&
+               after.flushes[PT_VSA_FLUSH_2D] == before.flushes[PT_VSA_FLUSH_2D] + (k >= 2));
+        whole(COMPARE, 900300 + k);
+    }
+    two(DS, 0);
+}
+/* A retrace has what the screen shows in the memory (pt_vsa100_clock): the batch that draws into it is drawn. The
+ * surface - the overlay, then the desktop - has 202 lines here; the batch draws into the buffer after its first 100
+ * rows. A chip of two that shows every other band of 4 lines, the second band its first (cfgVideoCtrl0 bit 0,
+ * cfgVideoCtrl1), holds 100 rows of it: the batch goes on. A chip alone shows 202 rows: the batch is drawn. So is
+ * the batch of the chip of two that draws into the buffer after 50 rows. */
+static void shown_rows(void) {
+    PtVsaGpuStats before, after;
+    uint64_t at[2] = {0, 0};
+    plain();
+    both(PATH, 0);
+    both(SLI, 1u << 26 | 1u << 24 | 3u << 16 | 4 << 8 | 4);
+    for (unsigned i = 0; i < 2; i++) {
+        pt_vsa100_boot_display(&card[i]);
+        pt_vsa100_clock(&card[i], 0);
+    }
+    for (unsigned k = 0; k < 6; k++) { /* bit 0: the chip alone; bit 1: the desktop; 4, 5: after 50 rows */
+        uint64_t was = card[0].retraces;
+        unsigned drawn = k & 1 || k >= 4;
+        both(COLOR_BASE, (k >= 4 ? 50 : 100) * 512);
+        assert(flat(10, 0, 100, 80, 0, 0, 1 << 30, 0, 0) == 1); /* from the buffer's first row on */
+        pt_vsa100_gpu_stats(&card[0], &before);
+        for (unsigned i = 0; i < 2; i++) {
+            PtVsa100 *v = &card[i];
+            v->io[0x5c / 4] = k & 2 || k == 5 ? 0x81 : 0x101;
+            v->io[0x98 / 4] = 256 | 202 << 12;
+            v->io[0xa0 / 4] = 255 | 201 << 12;
+            v->io[0xe8 / 4] = 512 << 16 | 512;
+            v->io[0xe4 / 4] = v->io[0xfc / 4] = 0;
+            v->pci[0x80 / 4] = (v->pci[0x80 / 4] & ~1u) | (!(k & 1) || k >= 4);
+            v->pci[0x84 / 4] = 4 << 8 | 4;
+            while (v->retraces == was) /* to the next retrace, a millisecond at a time */
+                pt_vsa100_clock(v, at[i] += 1000000);
+        }
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(card[0].retraces == was + 1 && after.batches == before.batches + drawn &&
+               after.flushes[PT_VSA_FLUSH_TOUCH] == before.flushes[PT_VSA_FLUSH_TOUCH] + drawn);
+    }
+    whole(COMPARE, 900100);
+}
 static void directed(void) {
     enum {
         ONE = 1 << 30, /* W = 1 in the gradient registers */
@@ -166,6 +438,98 @@ static void directed(void) {
         ARGB4444 = 12 << 8,
         P8 = 5 << 8
     };
+    /* 0. SLI (b6-0105): a chip draws its own lines only, into rows of its memory that lie one under the other. The
+     * triangles and the fill go into one batch - bands of 1, 2 and 4 lines (UT in Mac OS 9: 4), the first band or the
+     * second, the origin at the top or at the bottom, 16 and 32 bits, linear and tiled - and the memory is the
+     * walk's. A mapping that puts two lines into one row stays the walk's. */
+    for (unsigned k = 0; k < 48; k++) {
+        unsigned band = 1u << k % 3, second = k / 3 & 1, bottom = k / 6 & 1, wide = k / 12 & 1, tiled = k / 24 & 1;
+        PtVsaGpuStats before, after;
+        plain();
+        both(RENDER, wide ? 2 : 0);
+        both(COLOR_STRIDE, tiled ? 0x8000 | (wide ? 8 : 4) : wide ? 1024 : 512);
+        both(AUX_STRIDE, tiled ? 0x8000 | (wide ? 8 : 4) : wide ? 1024 : 512);
+        both(PATH, 0); /* the iterated colour */
+        both(FBZ, 1 | 16 | 7 << 5 | 512 | 1024 | 256 | (bottom ? 1u << 17 : 0));
+        y_origin(255u << 18);
+        both(SLI, 1u << 26 | 1u << 24 | (band - 1) << 16 | (second ? band : 0) << 8 | band);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        uint32_t out = card[1].r3[PIX_OUT];
+        assert(flat(10, 10, 150, 90, 0, 0, ONE, 0, 0) == 1);
+        both(CLIPX, 40 << 16 | 104); /* a fill of a part, over the triangle's edge */
+        both(CLIPY, 30 << 16 | 70);
+        assert(both(FILL, 0) == 1);
+        both(CLIPX, 256);
+        both(CLIPY, 256);
+        assert(flat(30, 21, 90, 150, 0, 0, ONE, 0, 0) == 1 && flat(3, 100, 5, 2, 0, 0, ONE, 0, 0) == 1);
+        pt_vsa100_gpu_flush_for(&card[0], PT_VSA_FLUSH_SWAP); /* the pixels stay in the copies ... */
+        assert(flat(60, 5, 150, 200, 0, 0, ONE, 0, 0) == 1); /* ... and the next batch draws over them */
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(after.triangles == before.triangles + 5 && after.batches == before.batches + 2);
+        assert(after.cpu[PT_VSA_CPU_SLI] == before.cpu[PT_VSA_CPU_SLI]);
+        assert(card[1].r3[PIX_OUT] - out > 6000); /* the triangles' pixels too: the fill's are 2560 a band */
+        whole(COMPARE, 900000 + k);
+    }
+    /* the mapping changes between two triangles: each in a batch of its own, by the mapping it was issued in */
+    for (unsigned k = 0; k < 3; k++) {
+        PtVsaGpuStats before, after;
+        plain();
+        both(PATH, 0); /* the iterated colour */
+        y_origin(255u << 18);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        if (k)
+            both(SLI, 1u << 26 | 1u << 24 | 3u << 16 | 4);
+        assert(flat(10, 10, 150, 90, 0, 0, ONE, 0, 0) == 1);
+        if (k == 2)
+            both(FBZ, 1 | 512 | 1u << 17); /* the same bands from the bottom: other rows of the copies */
+        else
+            both(SLI, k ? 0 : 1u << 26 | 1u << 24 | 3u << 16 | 4u << 8 | 4);
+        assert(flat(30, 21, 90, 150, 0, 0, ONE, 0, 0) == 1);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(after.triangles == before.triangles + 2 && after.batches == before.batches + 2);
+        whole(COMPARE, 900050 + k);
+    }
+    /* the rows inside the memory are counted in the chip's rows: 40 rows of memory hold lines 0-79 of a chip that
+     * draws bands of 4, and a triangle down to line 79 is a batch's; one line more is outside, the walk's to refuse */
+    for (unsigned k = 0; k < 2; k++) {
+        PtVsaGpuStats before, after;
+        plain();
+        both(PATH, 0); /* the iterated colour */
+        both(COLOR_BASE, PT_VSA_RAM - 40 * 512);
+        both(SLI, 1u << 26 | 1u << 24 | 3u << 16 | 4);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        int rc = flat(10, 10, 100, k ? 71 : 70, 0, 0, ONE, 0, 0);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(rc == (k ? PT_VSA_REJECT : 1) && after.triangles == before.triangles + !k &&
+               after.cpu[PT_VSA_CPU_RANGE] == before.cpu[PT_VSA_CPU_RANGE] + k);
+        whole(PT_VSA_RAM, 900060 + k);
+    }
+    passes(1);
+    operations();
+    /* Mappings that are the walk's: bit 0 kept and bit 1 dropped - lines 0 and 2 in row 0; then bands of 4 lines with
+     * the origin at the bottom, in line 255 (the bands whole: batches) and in line 253 (rows 2 to 5 a band, turned
+     * over in the memory: the walk's). */
+    for (unsigned k = 0; k < 3; k++) {
+        PtVsaGpuStats before, after;
+        plain();
+        both(PATH, 0);
+        both(SLI, k ? 1u << 26 | 1u << 24 | 3u << 16 | 4 : 1u << 26 | 1u << 24 | 1u << 16 | 1);
+        both(FBZ, 1 | 512 | (k ? 1u << 17 : 0));
+        y_origin((k == 2 ? 253u : 255u) << 18);
+        pt_vsa100_gpu_stats(&card[0], &before);
+        assert(flat(10, 10, 50, 50, 0, 0, ONE, 0, 0) == 1);
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(after.cpu[PT_VSA_CPU_SLI] == before.cpu[PT_VSA_CPU_SLI] + (k != 1) &&
+               after.triangles == before.triangles + (k == 1));
+        whole(COMPARE, 900048 + k);
+    }
     /* 1. The guest writes the texels a batch has still to read: through the frame buffer, through the download
      * port; of unit 0, of unit 1; a tiled map's last tile; the level the level of detail chooses out of several. */
     for (unsigned k = 0; k < 6; k++) {
@@ -222,10 +586,18 @@ static void directed(void) {
         map(0, tabled[f] << 8, MAP, 5, 0, 1, 0);
         rewrite(0, 5, 0);
         write_both(1, texel_byte(0, 5, 0, 0), 0xc8c8c8c8); /* texel (0, 0): entry 200; Y 12 */
+        PtVsaGpuStats before, after;
+        pt_vsa100_gpu_flush(&card[0]);
+        pt_vsa100_gpu_stats(&card[0], &before);
         for (unsigned k = 0; k < PT_VSA_BATCH_TABLES + 4; k++) {
             tmu(0, 0xc9 + (f < 3 ? 4 : 3), (f < 3 ? 0x80000000u | 100u << 24 : 0) | (rnd() & 0xffffff));
             assert(flat(10 + (int)k * 8, 10, 8, 8, 0, 0, ONE, 0, 0) == 1);
         }
+        /* the batch that held no more tables was drawn as a full one: no sync, nothing waited for (b6-0111) */
+        pt_vsa100_gpu_stats(&card[0], &after);
+        assert(after.batches == before.batches + 1 &&
+               after.flushes[PT_VSA_FLUSH_FULL] == before.flushes[PT_VSA_FLUSH_FULL] + 1 &&
+               after.flushes[PT_VSA_FLUSH_CHANGE] == before.flushes[PT_VSA_FLUSH_CHANGE]);
         whole(COMPARE, 900020 + f);
     }
     plain();
@@ -365,22 +737,23 @@ static void whole(size_t bytes, unsigned n) {
             }
 }
 /* A backend with its own memory that draws with the pipeline on the CPU; `fails` makes every other draw fail. */
-static void *held[2];
-static size_t held_bytes;
+/* ctx: 0, or 1 for the backend of AA's second pass (pt_vsa100_gpu_second) - each has its memory and its batches. */
+static void *held[2][2];
+static size_t held_bytes[2];
 static unsigned draws, fails;
 static int surfaces(void *ctx, unsigned width, unsigned rows, unsigned bytes, void **color, void **aux) {
     size_t need = (size_t)width * rows * bytes;
-    (void)ctx;
-    if (need > held_bytes) {
-        free(held[0]);
-        free(held[1]);
-        held[0] = malloc(need);
-        held[1] = malloc(need);
-        held_bytes = need;
+    void **mine = held[(uintptr_t)ctx];
+    if (need > held_bytes[(uintptr_t)ctx]) {
+        free(mine[0]);
+        free(mine[1]);
+        mine[0] = malloc(need);
+        mine[1] = malloc(need);
+        held_bytes[(uintptr_t)ctx] = need;
     }
-    *color = held[0];
-    *aux = held[1];
-    return held[0] && held[1];
+    *color = mine[0];
+    *aux = mine[1];
+    return mine[0] && mine[1];
 }
 /* The batch as a GPU draws it: each triangle over the pixels a rasteriser finds in pt_vsa_tri_corner's triangle - one
  * that is a sixteenth of a pixel short at every edge, the worst a GPU's own arithmetic may be - not over its box. */
@@ -444,39 +817,50 @@ static struct {
     PtVsaTri tri[PT_VSA_BATCH_TRIS];
     PtVsaState state[PT_VSA_BATCH_STATES];
     PtVsaTmuTable table[PT_VSA_BATCH_TABLES];
-} late[2];
-static unsigned late_n, late_at;
-static uint32_t late_add[PT_VSA_ADDS];
-static void late_run(void) {
-    PtVsaBatch *b = &late[late_at].b;
+} lates[2][2];
+static unsigned late_ns[2], late_ats[2];
+static uint32_t late_adds[2][PT_VSA_ADDS];
+static void late_run(unsigned c) {
+    PtVsaBatch *b = &lates[c][late_ats[c]].b;
     memset(b->add, 0, sizeof b->add);
     corners_run(b);
     for (unsigned k = 0; k < PT_VSA_ADDS; k++)
-        late_add[k] += b->add[k];
-    late_at ^= 1;
-    late_n--;
+        late_adds[c][k] += b->add[k];
+    late_ats[c] ^= 1;
+    late_ns[c]--;
 }
 static int later(void *ctx, PtVsaBatch *b) {
-    (void)ctx;
-    if (late_n == 2)
-        late_run();
-    unsigned k = (late_at + late_n++) & 1;
-    late[k].b = *b;
-    memcpy(late[k].tri, b->tri, b->tris * sizeof *b->tri);
-    memcpy(late[k].state, b->state, b->states * sizeof *b->state);
-    memcpy(late[k].table, b->table, b->tables * sizeof *b->table);
-    late[k].b.tri = late[k].tri;
-    late[k].b.state = late[k].state;
-    late[k].b.table = late[k].table;
+    unsigned c = (unsigned)(uintptr_t)ctx;
+    if (late_ns[c] == 2)
+        late_run(c);
+    unsigned k = (late_ats[c] + late_ns[c]++) & 1;
+    lates[c][k].b = *b;
+    memcpy(lates[c][k].tri, b->tri, b->tris * sizeof *b->tri);
+    memcpy(lates[c][k].state, b->state, b->states * sizeof *b->state);
+    memcpy(lates[c][k].table, b->table, b->tables * sizeof *b->table);
+    lates[c][k].b.tri = lates[c][k].tri;
+    lates[c][k].b.state = lates[c][k].state;
+    lates[c][k].b.table = lates[c][k].table;
     return 1;
 }
 static int drain(void *ctx, uint32_t add[PT_VSA_ADDS]) {
-    (void)ctx;
-    while (late_n)
-        late_run();
+    unsigned c = (unsigned)(uintptr_t)ctx;
+    while (late_ns[c])
+        late_run(c);
     for (unsigned k = 0; k < PT_VSA_ADDS; k++)
-        add[k] += late_add[k];
-    memset(late_add, 0, sizeof late_add);
+        add[k] += late_adds[c][k];
+    memset(late_adds[c], 0, sizeof late_adds[c]);
+    return 1;
+}
+/* The backend of AA's second pass, of the kind the way's first is. */
+static int second_backend(PtVsaGpuBackend *b) {
+#if defined PT_VSA_GPU && PT_VSA_GPU == 2
+    if (way_now == 3)
+        return pt_vsa100_metal(b);
+#endif
+    *b = (PtVsaGpuBackend){.ctx = (void *)1, .surfaces = surfaces, .draw = way_now == 1 ? NULL : draw};
+    if (way_now == 1)
+        b->submit = later, b->wait = drain;
     return 1;
 }
 int main(int argc, char **argv) {
@@ -506,6 +890,8 @@ int main(int argc, char **argv) {
             assert(pt_vsa100_metal(&backend));
 #endif
         assert(pt_vsa100_gpu_attach(&card[0], way ? &backend : NULL));
+        way_now = way;
+        pt_vsa100_gpu_second(&card[0], way ? second_backend : NULL);
         directed();
         for (unsigned end = n + cases / 3; n < end; n++) {
             if (n % 16 == 0) {
@@ -516,6 +902,11 @@ int main(int argc, char **argv) {
                     both(PATH, card[1].r3[PATH] | 1u << 27);
                 if (pick(6)) /* the colour buffer where the textures are */
                     both(COLOR_BASE, TEXELS + (rnd() % 0x40000 & ~15u));
+                if (pick(25)) { /* SLI proper: bands of 1, 2 or 4 lines, the first or the second (vsa100-random.h's
+                                   mappings mostly put two lines into one row and go to the walk) */
+                    unsigned band = 1u << rnd() % 3;
+                    both(SLI, 1u << 26 | 1u << 24 | (band - 1) << 16 | (pick(50) ? band : 0) << 8 | band);
+                }
             } else if (pick(15)) /* another texture, palette or NCC table inside a batch */
                 texture(rnd() & 1);
             else if (pick(60)) { /* a new state inside a batch: none of these registers ends one */
@@ -597,6 +988,13 @@ int main(int argc, char **argv) {
             total.cpu[i] += s.cpu[i];
         pt_vsa100_gpu_detach(&card[0]);
     }
+    assert(pt_vsa100_gpu_attach(&card[0], NULL)); /* no backend for the second pass: both passes are the walk's */
+    passes(0);
+    shown_rows();
+    PtVsaGpuStats walked;
+    pt_vsa100_gpu_stats(&card[0], &walked);
+    total.cpu[PT_VSA_CPU_AA] += walked.cpu[PT_VSA_CPU_AA];
+    pt_vsa100_gpu_detach(&card[0]);
     /* the triangles of these scenes fill about half of their boxes */
     printf("vsa100-gpu: %llu pixels in the corners' triangles, %llu in the boxes\n", (unsigned long long)corner_pixels,
            (unsigned long long)box_pixels);
@@ -610,8 +1008,8 @@ int main(int argc, char **argv) {
            (unsigned long long)total.cpu[PT_VSA_CPU_SLI], (unsigned long long)total.cpu[PT_VSA_CPU_RANGE]);
     for (unsigned i = 1; i < PT_VSA_CPU_REASONS; i++)
         assert(total.cpu[i]);
-    free(held[0]);
-    free(held[1]);
+    for (unsigned i = 0; i < 4; i++)
+        free(held[i / 2][i % 2]);
     puts("vsa100-gpu: pass");
     return 0;
 }

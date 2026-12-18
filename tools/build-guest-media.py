@@ -199,6 +199,9 @@ def main():
         if agent.is_dir():
             shutil.copyfile(icon, agent / 'Resources/PtolemyAgent.icns')
             info = plistlib.loads((agent / 'Info.plist').read_bytes())
+            version = plistlib.loads((root / 'guest/agent/Info.plist').read_bytes())['CFBundleShortVersionString']
+            if info.get('CFBundleShortVersionString') != version:
+                p.error('Stale Ptolemy Agent version in --binaries. Rebuild the matching guest bundle.')
             info['CFBundleIconFile'] = 'PtolemyAgent'
             (agent / 'Info.plist').write_bytes(plistlib.dumps(info))
         shutil.copyfile(icon, media / '.VolumeIcon.icns')

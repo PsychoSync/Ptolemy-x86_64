@@ -19,6 +19,6 @@ typedef struct {
     uint32_t secondary[2], overlay[2];
     uint32_t swap[2][4];
     unsigned swaps, pending, irq_wait;
-    uint64_t last_swap, enqueue_retrace[2], swaps_done;
+    uint64_t last_swap, enqueue_retrace[2], swaps_done, w24_approx;
 } PtVsa1003D;
 #endif

@@ -27,10 +27,10 @@ CFLAGS = [
     '-Werror',
 ]
 DATE = 0xE706EB80  # 2026-10-28 in Mac OS seconds since 1904 (IONDRV refuses containers before March 2001)
-IMAGE_END = 400 + 64 * 64 * 4 + 8 + 256 * 4 + 4 + 256 * 4 + 780 + 4 + 64 + 320 + 20 + 40  # struct Data in display.c
+IMAGE_END = 400 + 64 * 64 * 4 + 8 + 256 * 4 + 4 + 256 * 4 + 780 + 4 + 64 + 320 + 20 + 40 + 4  # struct Data in display.c
 #                         (cursor, mode, depth, colour table, base, gamma, GammaTbl, the logical address map, a property
-#                         name, the VBL service, registers, handler TVector, interrupt set members)
-CLASSIC_END = IMAGE_END + 12 + 15 * 4 + 8 + 32 + 24 + 1024 + 2056 + 16  # three more imports and Mac OS 9's state
+#                         name, the VBL service, registers, handler TVector, interrupt set members, HOST_MODE's size)
+CLASSIC_END = IMAGE_END + 12 + 14 * 4 + 8 + 32 + 24 + 1024 + 2056 + 16  # three more imports and Mac OS 9's state
 
 
 def code_bytes(tmp, classic):

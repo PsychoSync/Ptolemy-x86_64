@@ -305,10 +305,23 @@ static int crossed(uint64_t phase, uint64_t ticks, uint64_t edge, uint64_t perio
     uint64_t d = (edge + period - phase) % period;
     return ticks >= (d ? d : period);
 }
+/* The rows this chip holds of a shown surface of `lines` lines: all of them, or - two chips share the lines
+ * (cfgVideoCtrl0 bit 0, cfgVideoCtrl1: SLI, pt_vsa100_pair_rgba) - those of its own lines, row under row. */
+static uint64_t held_rows(const PtVsa100 *v, uint64_t lines) {
+    uint64_t rows = 0;
+    if (!(CFG(0x80) & 1))
+        return lines;
+    for (uint64_t y = 0; y < lines; y++)
+        rows += ((y & (CFG(0x84) & 255)) == (CFG(0x84) >> 8 & 255)) ^ (CFG(0x80) >> 8 & 1);
+    return rows;
+}
 /* The bytes of a shown surface from its start: rows of the stride, or bands of 32 rows of tiles (tiled() below). */
 static uint32_t shown(uint32_t stride, uint64_t rows, unsigned tile) {
     uint64_t n = tile ? (rows + 31) / 32 * stride * 4096 : rows * stride;
     return n < PT_VSA_RAM ? (uint32_t)n : PT_VSA_RAM;
+}
+int pt_vsa100_retracing(const PtVsa100 *v) {
+    return (IO(VID) & 1) && !(IO(MISC0) & 0x90) && vstart(v) < vtotal(v);
 }
 void pt_vsa100_clock(PtVsa100 *v, uint64_t ns) {
     if (!v->clock_started) {
@@ -321,8 +334,10 @@ void pt_vsa100_clock(PtVsa100 *v, uint64_t ns) {
     uint64_t dt = ns - v->now_ns;
     v->now_ns = ns;
     pt_vsa100_fifo_clock(v, dt, pll_hz(IO(0x44)));
-    if (!(IO(VID) & 1) || (IO(MISC0) & 0x90))
+    if (!(IO(VID) & 1) || (IO(MISC0) & 0x90)) {
+        pt_vsa100_swap_tick(v); /* no retrace will come: a swap that waited for one is done (pt_vsa100_retracing) */
         return;
+    }
     unsigned h = htotal(v), total = vtotal(v), s = vstart(v);
     uint64_t period = (uint64_t)h * total;
     /* Divide in wide arithmetic so a long pause cannot wrap before reducing the beam phase. */
@@ -337,13 +352,16 @@ void pt_vsa100_clock(PtVsa100 *v, uint64_t ns) {
         if (v->retraces != before) {
             /* What the screen shows is in the memory once a frame, swap or no swap: a batch drawing into a shown
              * surface - the desktop, the overlay - is drawn. Double-buffered 3D draws into the back buffer and its batch
-             * goes on (UT 348: 796 of 1 239 batches ended at a retrace, u758zzj4's trace). */
+             * goes on (UT 348: 796 of 1 239 batches ended at a retrace, u758zzj4's trace) - in SLI too, where the back
+             * buffer begins after half the lines (UT in SLI: 591 of 736 batches ended here, b6-135b's trace). */
             uint32_t mode = IO(VID), from = IO(0x9c), to = IO(0xa0), dy = (mode & (1u << 15)) ? IO(0xac) & 0xfffff : 1u << 20;
             uint64_t last = (uint64_t)((to >> 12 & 4095) - (from >> 12 & 4095)) * dy + ((IO(0xe0) & 0x7ffffu) << 1);
             if (mode & 128)
-                pt_vsa100_gpu_touch(v, IO(DESKTOP), shown(IO(STRIDE) & 32767, IO(SIZE) >> 12 & 2047, mode >> 24 & 1));
+                pt_vsa100_gpu_touch(v, IO(DESKTOP),
+                                    shown(IO(STRIDE) & 32767, held_rows(v, IO(SIZE) >> 12 & 2047), mode >> 24 & 1));
             if (mode & 256) /* the overlay's rows to the last one its window samples (overlay()) */
-                pt_vsa100_gpu_touch(v, IO(0xfc), shown(IO(STRIDE) >> 16 & 0x7fff, (last >> 20) + 1, mode >> 25 & 1));
+                pt_vsa100_gpu_touch(v, IO(0xfc),
+                                    shown(IO(STRIDE) >> 16 & 0x7fff, held_rows(v, (last >> 20) + 1), mode >> 25 & 1));
         }
         pt_vsa100_swap_tick(v);
         uint64_t n = ticks >= period ? period : (uint64_t)ticks;
@@ -769,25 +787,8 @@ typedef struct {
     unsigned owned, aa, depth, linear;
 } LfbAddress;
 
-/* Where a linear frame buffer byte lives: its chip's memory address (and its alternate in an AA buffer), whether this
- * chip owns it (SLI), the buffer it is in - after the lfbMemoryConfig tiling and the miscInit1 address swizzle. 0:
- * outside the card's memory. */
-static int locate_lfb(const PtVsa100 *v, uint32_t x, int write, LfbAddress *m) {
-    unsigned ctrl = v->tile_ctrl;
-    uint32_t start = ((ctrl & 8191) | ((ctrl >> 23 & 3) << 13)) << 12;
-    if (IO(MISC1) & (1u << 22)) {
-        unsigned select = 28 - (IO(MISC1) >> 20 & 3);
-        static const unsigned swizzle[] = {0, 3, 2, 1};
-        x = (x & ~(3u << select)) ^ swizzle[(x >> select) & 3];
-    }
-    /* An address past the installed memory wraps by its size (32 MiB a chip): a PCI memory cycle inside the BAR
-     * completes. Napalm r1.13 does not say what lies past the installed SGRAM; the wrap is an assumption. u609:
-     * Carmageddon follows a stale pointer to 0x02fe07xx and, refused, quit with a bus error. */
-    x &= PT_VSA_RAM - 1;
-    uint32_t edge = v->tile_compare & 32768 ? (v->tile_compare & 32767) << 12 : start;
-    *m = (LfbAddress){.physical = x, .alternate = x, .owned = 1, .linear = x < edge};
-    if (x < edge)
-        return x < PT_VSA_RAM;
+static int tiled_lfb(const PtVsa100 *v, uint32_t ctrl, uint32_t start, uint32_t x, int write, LfbAddress *m) {
+    *m = (LfbAddress){.owned = 1};
     unsigned code = ctrl >> 13 & 7;
     if (code > 4 || x < start)
         return 0;
@@ -814,6 +815,28 @@ static int locate_lfb(const PtVsa100 *v, uint32_t x, int write, LfbAddress *m) {
             return 0;
         m->alternate = (uint32_t)secondary;
     }
+    return 1;
+}
+/* Where a linear frame buffer byte lives: its chip's memory address (and its alternate in an AA buffer), whether this
+ * chip owns it (SLI), the buffer it is in - after the lfbMemoryConfig tiling and the miscInit1 address swizzle. 0:
+ * outside the card's memory. */
+static int locate_lfb(const PtVsa100 *v, uint32_t x, int write, LfbAddress *m) {
+    unsigned ctrl = v->tile_ctrl;
+    uint32_t start = ((ctrl & 8191) | ((ctrl >> 23 & 3) << 13)) << 12;
+    if (IO(MISC1) & (1u << 22)) {
+        unsigned select = 28 - (IO(MISC1) >> 20 & 3);
+        static const unsigned swizzle[] = {0, 3, 2, 1};
+        x = (x & ~(3u << select)) ^ swizzle[(x >> select) & 3];
+    }
+    uint32_t edge = v->tile_compare & 32768 ? (v->tile_compare & 32767) << 12 : start;
+    /* In the endian windows BAR1 rows may be wider than the stored tile rows.
+     * Decode those rows first. Keep the old wrap for plain aliases and out-of-range tiles. */
+    if (x >= PT_VSA_RAM && (IO(MISC1) & (1u << 22)) && x >= edge && tiled_lfb(v, ctrl, start, x, write, m))
+        return 1;
+    x &= PT_VSA_RAM - 1;
+    if (x >= edge)
+        return tiled_lfb(v, ctrl, start, x, write, m);
+    *m = (LfbAddress){.physical = x, .alternate = x, .owned = 1, .linear = 1};
     return 1;
 }
 /* The fast linear frame buffer. Below the tiled aperture a byte of BAR1 is a byte of the card's memory, the same
@@ -1598,34 +1621,61 @@ static void desktop_rgb(const PtVsa100 *v, const PtVsaDisplay *d, uint32_t pix, 
     rgb[1] = pix >> 8 & 255;
     rgb[2] = pix & 255;
 }
-/* The displayed pixel at x on a scan line of display d, desktop and overlay; 0 outside the picture or where overlay()
- * gives up. */
-static int sample_at(const PtVsa100 *v, const PtVsaDisplay *d, unsigned x, unsigned physical_y, unsigned screen_y, unsigned rgb[3]) {
+/* The desktop's pixel at x on a scan line of display d - black when the desktop is off - and its bytes; 0 outside
+ * the picture or the memory. */
+static int desktop_at(const PtVsa100 *v, const PtVsaDisplay *d, unsigned x, unsigned physical_y, unsigned screen_y,
+                      unsigned rgb[3], uint32_t *pix) {
     static const unsigned sizes[] = {1, 2, 3, 4, 2};
     if (!rgb || !d->enabled || x >= d->width || screen_y >= d->height || physical_y >= d->height)
         return 0;
-    if (!(IO(VID) & 128)) {
-        rgb[0] = rgb[1] = rgb[2] = 0;
-        return overlay(v, x, physical_y, screen_y, 0, rgb);
-    }
+    *pix = rgb[0] = rgb[1] = rgb[2] = 0;
+    if (!(IO(VID) & 128))
+        return 1;
     if (d->format >= 5)
         return 0;
     unsigned bytes = sizes[d->format], row = d->half ? physical_y / 2 : physical_y;
-    uint32_t pix = 0;
     for (unsigned i = 0; i < bytes; i++) {
         unsigned bx = x * bytes + i;
         uint64_t pos = d->start + (d->tiled ? tiled(d->stride, bx, row) : (uint64_t)d->stride * row + bx);
         if (pos >= PT_VSA_RAM)
             return 0;
-        pix |= (uint32_t)v->ram[pos] << (8 * i);
+        *pix |= (uint32_t)v->ram[pos] << (8 * i);
     }
-    desktop_rgb(v, d, pix, rgb);
-    return overlay(v, x, physical_y, screen_y, pix, rgb);
+    desktop_rgb(v, d, *pix, rgb);
+    return 1;
+}
+/* The displayed pixel at x on a scan line of display d, desktop and overlay; 0 outside the picture or where overlay()
+ * gives up. */
+static int sample_at(const PtVsa100 *v, const PtVsaDisplay *d, unsigned x, unsigned physical_y, unsigned screen_y,
+                     unsigned rgb[3]) {
+    uint32_t pix;
+    return desktop_at(v, d, x, physical_y, screen_y, rgb, &pix) && overlay(v, x, physical_y, screen_y, pix, rgb);
 }
 int pt_vsa100_sample(const PtVsa100 *v, unsigned x, unsigned physical_y, unsigned screen_y, unsigned rgb[3]) {
     PtVsaDisplay d;
     pt_vsa100_display(v, &d);
     return sample_at(v, &d, x, physical_y, screen_y, rgb);
+}
+int pt_vsa100_line(const PtVsa100 *v, unsigned physical_y, unsigned screen_y, unsigned width, unsigned (*rgb)[3]) {
+    PtVsaDisplay d;
+    OverlayRows o;
+    pt_vsa100_display(v, &d);
+    uint32_t start = IO(0x9c), end = IO(0xa0), pix;
+    /* An overlay whose rows are the memory's - Glide's full screen on two chips: alone (SLI, vidProcCfg 0x02ee0101)
+     * or added to the desktop (4 samples, 0x032401a1) -: its row of texels decoded once (overlay_rows). Any other
+     * overlay pixel by pixel. */
+    int rows = screen_y >= (start >> 12 & 4095) && screen_y <= (end >> 12 & 4095) && overlay_rows(v, &o) &&
+               o.filter != 1 && !o.y0 && o.dy == 1u << 20 && !o.t0 && overlay_row(v, &o, physical_y);
+    for (unsigned x = 0; x < width; x++) {
+        if (!desktop_at(v, &d, x, physical_y, screen_y, rgb[x], &pix))
+            return 0;
+        if (!rows) {
+            if (!overlay(v, x, physical_y, screen_y, pix, rgb[x]))
+                return 0;
+        } else if (x >= (start & 4095) && x <= (end & 4095))
+            overlay_pixel(v, &o, x, rgb[x]);
+    }
+    return 1;
 }
 
 /* The hardware cursor (64 x 64, two bit planes; Windows style with inversion, or X11 style) drawn over rgb at x, y of

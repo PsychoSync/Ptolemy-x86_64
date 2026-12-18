@@ -85,6 +85,7 @@ def main():
         'usb-uvc',
         'devices-late',
         'classic-hit',
+        'classic-watch',
         'classic-motion',
         'i2c',
         'of-spd',

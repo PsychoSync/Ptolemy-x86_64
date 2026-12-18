@@ -57,6 +57,9 @@ on. Settings opened with Option held also offer the Radeon 9000 to Tiger and Pan
 | Voodoo 5 5500 | Two VSA-100 chips in one slot; 3dfx's own Mac OS 9 drivers drive it | `src/vsa100*.c`, `include/pt_vsa100*.h` |
 | Voodoo Graphics | The original SST-1: an engine option (`--voodoo`) for Mac OS 9 that the app does not use | `src/voodoo1.c` |
 
+A machine without a system (File › New Machine Without a System…) gets the same board with a blank disk. Like a Mac,
+it starts from its CD or disk, and without a system shows a folder with a question mark over Open Firmware's prompt.
+
 Disks are sparse bundles, so a copy is an APFS clone that costs almost no space. `--overlay` keeps the guest's
 writes in memory instead (tests). CD and DVD images are inserted from the window's Media menu.
 
@@ -81,7 +84,8 @@ Mac's MMU does the PowerPC's address translation through page tables that mirror
 registers, the hashed page table), so a guest load or store is an ARM64 load or store and a byte swap. Translated
 code checks its assumptions and leaves for the interpreter for rare instructions and corner cases. Floating point
 follows PowerPC rounding and FPSCR rules; AltiVec runs on NEON. Device accesses leave the vCPU as stage-2 faults or
-hypercalls and are handled on the host. [`epicycle/README.md`](../epicycle/README.md) has the details.
+hypercalls and are handled on the host. A machine's CPU Speed setting paces the processor to a real G3 or G4 clock
+without slowing its clocks (`include/cpu_pace.h`). [`epicycle/README.md`](../epicycle/README.md) has the details.
 
 ## Graphics
 
@@ -119,7 +123,9 @@ engine checks every guest buffer page by page before it reads or answers (`src/a
 - **The DrawSprocket shim** (`guest/dsp/`), which lets full-screen games of the Mac OS 9 era show their windows.
 - **Ptolemy Tools Classic** (`guest/tools-classic/`), an extension for Mac OS 9: clipboard, files and shut down.
 
-Ptolemy.app installs them with each machine and updates them when a newer Ptolemy starts the machine. Tests drive
+Ptolemy.app installs them with each machine and updates them when a newer Ptolemy starts the machine. A new Mac OS 9
+also gets ATI's drivers for the Radeon 9000 and, with the card, 3dfx's for the Voodoo 5 ([THIRD-PARTY.md](../THIRD-PARTY.md)).
+The app and the engine's menus speak seven languages (`product/Resources/*.lproj`). Tests drive
 the systems through the same channel: `tools/agentctl.py` talks to the engine's development bridge (`src/agent.c`),
 which runs commands in Mac OS X once its user allows it in the agent's menu.
 

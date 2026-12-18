@@ -28,16 +28,15 @@ static int coord(double f, int *out) {
     *out = signbits((uint32_t)(int64_t)floor(f * 16 + 0.5), 16);
     return 1;
 }
-/* The fraction bits a plane is kept with, and those the hardware iterator has: Z has 4 at 32 bpp. S and T keep 32
- * as W does (Napalm converts the start, fstart and slope registers into its internal fixed point, 8.6-8.12); the
- * texture units take 18 at the pixel (pt_vsa_tri_tex). With 18 a slope lost up to 2^-18 per pixel: across 264 pixels
- * at W 2138 (UT's recorded trace, 9.12) 1.4 texels at the far vertex, and Unreal's distant mountains swam as the camera
- * turned (owner 9.12). */
+/* The fraction bits a plane is kept with. Z keeps 12 at 32 bpp too, though its registers take 4 there: the 3dfx GL
+ * offsets Quake 3's marks by 3 units of the 24-bit depth (zaColor fffffd), and with 4 the setup put a mark and the wall
+ * under it further apart than that, so the marks broke into pieces (owner 16.12, b6-137l). S and T keep 32 as W does
+ * (Napalm converts the start, fstart and slope registers into its internal fixed point, 8.6-8.12); the texture units
+ * take 18 at the pixel (pt_vsa_tri_tex). With 18 a slope lost up to 2^-18 per pixel: across 264 pixels at W 2138 (UT's
+ * recorded trace, 9.12) 1.4 texels at the far vertex, and Unreal's distant mountains swam as the camera turned (owner
+ * 9.12). */
 static unsigned kept(unsigned k) {
     return k < 5 ? 12 : 32;
-}
-static unsigned attr_frac(unsigned k, const PtVsa100 *v) {
-    return k == 4 && (v->r3[RENDER] & 3) == 2 ? 4 : kept(k);
 }
 /* A value truncated to frac fraction bits, as plane k keeps it; what 64 bits cannot hold saturates (only the W of
  * a parameter the pipeline does not use gets there). */
@@ -107,11 +106,8 @@ static int walk_once(PtVsa100 *v, Point a, Point b, Point c, int sign) {
                   .flags = v->raster.secondary_pass ? PT_VSA_TRI_SECONDARY : 0};
     if (s.path & (1u << 26)) { /* the start values move from the vertex to the pixel centre, in sixteenths */
         int dx = t.ax * 16 + 8 - a.x, dy = t.ay * 16 + 8 - a.y;
-        for (unsigned j = 0; j < 12; j++) {
-            unsigned drop = 4 + kept(j) - attr_frac(j, v);
-            p[0][j] = (int64_t)((uint64_t)p[0][j] +
-                                ((uint64_t)(pt_vsa_plane(0, p[1][j], p[2][j], dx, dy) >> drop) << (drop - 4)));
-        }
+        for (unsigned j = 0; j < 12; j++)
+            p[0][j] = (int64_t)((uint64_t)p[0][j] + (uint64_t)(pt_vsa_plane(0, p[1][j], p[2][j], dx, dy) >> 4));
     }
     for (unsigned d = 0; d < 3; d++)
         memcpy(t.plane[d], p[d], sizeof t.plane[d]);
@@ -225,7 +221,7 @@ static int setup(PtVsa100 *v, int begin) {
         if (!(m & mode))
             continue;
         double p = b.attr[i] - a.attr[i], q = c.attr[i] - a.attr[i];
-        unsigned frac = attr_frac(i, v);
+        unsigned frac = kept(i);
         g->plane[0][i] = fixed(a.attr[i], frac, i);
         g->plane[1][i] = fixed((p * ey - q * dy) / area, frac, i);
         g->plane[2][i] = fixed((q * dx - p * ex) / area, frac, i);
@@ -249,8 +245,9 @@ void pt_vsa100_swap_tick(PtVsa100 *v) {
                 tick = interval;
         } else if (tick < g->last_swap)
             tick = g->last_swap;
-        if (v->retraces < tick)
+        if (v->retraces < tick && pt_vsa100_retracing(v))
             break;
+        tick = v->retraces < tick ? v->retraces : tick; /* no retrace to wait for (b6-0106): now */
         uint64_t since = tick - g->last_swap;
         v->r3[HISTORY] = (v->r3[HISTORY] << 4) | (since > 15 ? 15 : (unsigned)since);
         if (cmd & 1024)
